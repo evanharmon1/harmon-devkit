@@ -2686,6 +2686,9 @@ function finderSelection(policy) {
 
 // The pins planPolicy derives from a resolution's gate-budget disclosures.
 export const GATE_PIN = /^gate (?:full_gate_runs|max_concurrent_full_gates)=/
+const gatePins = (policy) => (Array.isArray(policy?.disclosures) ? policy.disclosures : [])
+  .filter((entry) => entry?.code === 'gate-budget-override')
+  .map((entry) => `gate ${entry.setting}=${entry.value} (baseline ${entry.baseline}; source ${entry.source})`)
 
 export function lanePolicyProjection(plan, lane, policyFile) {
   if (typeof policyFile !== 'string' || !policyFile) throw new UsageError('--policy is required (resolved-policy JSON)')
@@ -2710,6 +2713,16 @@ export function lanePolicyProjection(plan, lane, policyFile) {
   }
   if (canonicalJson(projected) !== canonicalJson(expected)) {
     throw new Refusal('--policy does not match the lane profile in the last validated plan revision')
+  }
+  // The projection above starts from the profile's own pins, so it cannot see a
+  // gate disclosure that was taken out of the file after resolution. The file
+  // itself has to state every gate pin the profile holds for its current
+  // values (harmon-devkit#2541). A pin for a value the profile no longer has is
+  // one an earlier resolution left behind.
+  const current = [`gate full_gate_runs=${expected.caps.full_gate_runs} (`, `gate max_concurrent_full_gates=${expected.gates?.max_concurrent_full_gates} (`]
+  const recorded = profile.operator_pins.filter((pin) => current.some((start) => pin.startsWith(start)))
+  if (canonicalJson([...recorded].sort()) !== canonicalJson(gatePins(policy).sort())) {
+    throw new Refusal('--policy does not state the gate disclosures of the lane profile in the last validated plan revision')
   }
   // The rendered policy-disclosure section reads disclosures[], so the lane's operator pins go
   // there. A gate-budget pin does not: the resolution states the current budget in it already,
@@ -2909,9 +2922,7 @@ export function planPolicy(policy, { strategySource = policy?.strategy?.chosen_b
         max_concurrent_full_gates: policy.gates.max_concurrent_full_gates ?? null,
       }
     : undefined
-  const gateOverridePins = (Array.isArray(policy?.disclosures) ? policy.disclosures : [])
-    .filter((entry) => entry?.code === 'gate-budget-override')
-    .map((entry) => `gate ${entry.setting}=${entry.value} (baseline ${entry.baseline}; source ${entry.source})`)
+  const gateOverridePins = gatePins(policy)
   const mergedPins = [...operatorPins]
   for (const pin of gateOverridePins) {
     if (!mergedPins.includes(pin)) mergedPins.push(pin)

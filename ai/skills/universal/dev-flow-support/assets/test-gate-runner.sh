@@ -155,6 +155,14 @@ nested-busy)
     printf '9.00 0.00 0.00 1/100 1\n' >"$DEVFLOW_GATE_PROBE_ROOT/proc/loadavg"
     STUB_MODE=ok node "$RUNNER" run check --wait-max 0
     ;;
+# A gate that leaves a file behind, one that moves the commit, and one that
+# starts a counted gate inside itself (harmon-devkit#2541).
+dirty) : >left-behind ;;
+moved) git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m moved ;;
+nested-counted)
+    # NESTED_ARGS are the inner runner's arguments, split into words on purpose.
+    STUB_MODE=ok node "$RUNNER" run verify --wait-max 0 $NESTED_ARGS
+    ;;
 esac
 STUB
 chmod +x "$tmp/bin/task"
@@ -296,6 +304,11 @@ console.log(result.signal ?? result.status);' "$runner" "$@" || true
 launch() {
     local name=$1
     shift
+    # The files of an earlier launch under this name are emptied first, here
+    # and not in the child: a case that waits for a line must not find the
+    # earlier one. With the shell's own means, for a launch under a bare PATH.
+    : >"$tmp/$name.out"
+    : >"$tmp/$name.err"
     (cd "$work" && DEVFLOW_GATE_PROBE_ROOT="$machine_root" exec setsid node "$runner" "$@") >"$tmp/$name.out" 2>"$tmp/$name.err" &
     launched=$!
     started+=("$launched")
@@ -1470,5 +1483,1339 @@ grep -qF "more than one container should mount one shared directory" "$guide" ||
     fail "the guide does not say that a host with more than one container should mount a shared directory"
 grep -qF "DEVFLOW_GATE_DIR" "$guide" || fail "the guide does not name the setting for the shared directory"
 pass "the guide says a host running orchestrations in more than one container should mount a shared directory"
+
+# ── Counted gates: the budget of an issue and the ceiling of a slate ────────
+# (harmon-devkit#2541). A counted gate is told one thing, the record of its
+# run: `run <gate> --record DIR`. The full gate, the budget and the branch are
+# read from that record, the issue and the slate's ceiling from the slate's
+# plan, and the attempts lie in the record's own root. Every case here works in
+# a repository of its own. The ten numbered cases are the ten constraints of
+# that issue: each one fails when its mechanism is taken out.
+
+# Stand-ins. The stub gate ends 0 on a stop signal, and takes its own result's
+# name. The flock runs AT_ADMISSION once, at the moment a runner takes the
+# admission lock: that is how another runner wins at a chosen moment, never by
+# hoping for milliseconds. It also writes a line into ADMISSION_LOOKS for each
+# look of the runner, so a case can wait for looks and not for the clock. The git says when it is called while that lock is held.
+mkdir "$tmp/at-admission" "$tmp/watched-git"
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'case "$(readlink "/proc/$$/fd/3" 2>/dev/null || true)" in\n'
+    printf '*/admission.lock)\n'
+    printf '    [ -z "${ADMISSION_LOOKS:-}" ] || echo look >>"$ADMISSION_LOOKS"\n'
+    printf '    if [ ! -e "$AT_ADMISSION_DONE" ]; then\n'
+    printf '        : >"$AT_ADMISSION_DONE"\n'
+    printf '        eval "$AT_ADMISSION"\n'
+    printf '    fi\n'
+    printf '    ;;\n'
+    printf 'esac\n'
+    printf 'exec %q "$@"\n' "$(command -v flock)"
+} >"$tmp/at-admission/flock"
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'if ! %q -n "$ADMISSION_LOCK" true 2>/dev/null; then echo "git $*" >>"$GIT_UNDER_LOCK"; fi\n' "$(command -v flock)"
+    printf 'exec %q "$@"\n' "$(command -v git)"
+} >"$tmp/watched-git/git"
+chmod +x "$tmp/at-admission/flock" "$tmp/watched-git/git"
+# A counted gate reads its checkout: the two bare PATH directories get git.
+# A runner that waits where no slots are taken is launched with setsid.
+ln -s "$(command -v git)" "$tmp/no-task/git"
+ln -s "$(command -v git)" "$tmp/no-flock/git"
+ln -s "$(command -v setsid)" "$tmp/no-flock/setsid"
+mkdir "$tmp/stops"
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'echo "ran $*" >>"$STUB_DIR/ran"\n'
+    printf 'case "$STUB_MODE" in\n'
+    printf 'stop-zero)\n'
+    printf '    trap "exit 0" TERM INT HUP\n'
+    printf '    : >"$STUB_DIR/entered.$$"\n'
+    printf '    while [ -d "$STUB_DIR" ]; do sleep 0.05; done\n'
+    printf '    ;;\n'
+    printf 'steal-result) printf "%%s\\n" "$STOLEN_RESULT" >"$STOLEN_FILE" ;;\n'
+    printf 'lock-dir) chmod a-w "$LOCKED_DIR" ;;\n'
+    printf 'esac\n'
+} >"$tmp/stops/task"
+chmod +x "$tmp/stops/task"
+
+# count_repo: a new repository with the version 2 policy, committed and clean,
+# as the work directory, on a machine with room for six heavy gates at once.
+count_number=0
+count_repo() {
+    fresh
+    machine 200000 0.00 262144 64
+    count_number=$((count_number + 1))
+    work="$tmp/count.$count_number"
+    mkdir "$work"
+    cp "$fixtures/policy.toml" "$work/.devflow.toml"
+    git -C "$work" init -q -b main
+    git -C "$work" add .devflow.toml
+    git -C "$work" -c user.name=test -c user.email=test@example.invalid commit -q -m policy
+    return 0
+}
+# record <run> [slate=ID] [budget=N] [ceiling=N] [gate=NAME] [issue=N]
+# [repo=OWNER/NAME] [branch=NAME]: the record directory of a run of the work
+# repository, as the run-record writer leaves it: the resolved policy with the
+# run's budget, the slate and the branch. The run's lane goes into the slate's
+# plan, with the ceiling in its profile. Prints the directory.
+record() {
+    local run=$1 slate=one budget=null ceiling=null gate=verify issue=7 repo=owner/repo branch="" pair dir
+    shift
+    for pair in "$@"; do
+        case "$pair" in
+        slate=*) slate=${pair#slate=} ;;
+        budget=*) budget=${pair#budget=} ;;
+        ceiling=*) ceiling=${pair#ceiling=} ;;
+        gate=*) gate=${pair#gate=} ;;
+        issue=*) issue=${pair#issue=} ;;
+        repo=*) repo=${pair#repo=} ;;
+        branch=*) branch=${pair#branch=} ;;
+        *) fail "record: unknown value $pair" ;;
+        esac
+    done
+    [ -n "$branch" ] || branch="$(git -C "$work" symbolic-ref --short HEAD)"
+    dir="$work/.git/dev-flow-v2/runs/$run"
+    mkdir -p "$dir"
+    printf '{"rounds":{"full_gate_runs":%s},"gates":{"round_code":"%s","round_docs":"check"}}\n' "$budget" "$gate" >"$dir/policy.json"
+    printf '%s\n' "$slate" >"$dir/owner-slate"
+    printf '{"version":1,"run_id":"%s","branch":"%s"}\n' "$run" "$branch" >"$dir/branch.json"
+    plan_lane "$work/.git/dev-flow-v2/slates/$slate/plan.json" "$run" "$issue" "$repo" "$ceiling"
+    printf '%s\n' "$dir"
+}
+# plan_lane <plan file> <run> <issue> <repo> <ceiling>: name a run, with its
+# issue and its profile, in the newest revision of a slate's plan.
+plan_lane() {
+    mkdir -p "$(dirname "$1")"
+    [ -e "$1" ] || printf '{"schema":1,"revisions":[{"seq":1,"plan":{"lanes":[],"lane_profiles":[]}}]}\n' >"$1"
+    jq --arg run "$2" --argjson issue "$3" --arg repo "$4" --argjson ceiling "$5" '.revisions[-1].plan |= (
+        .lanes = [.lanes[] | select(.run_id != $run)] + [{lane: $run, issue: $issue, repo: $repo, run_id: $run}]
+        | .lane_profiles = [.lane_profiles[] | select(.lane != $run)] + [{lane: $run, policy: {gates: {max_concurrent_full_gates: $ceiling}}}])' \
+        "$1" >"$1.new"
+    mv "$1.new" "$1"
+    return 0
+}
+# for_issue <issue> <record>: the record of another run of the same slate, with
+# the same policy, branch and profile, for the issue given. Two runs of one
+# issue share that issue's attempts. Prints the directory.
+for_issue() {
+    local issue=$1 base=$2 root run dir plan
+    root="$(dirname "$(dirname "$base")")"
+    run="$(basename "$base").i$issue"
+    dir="$root/runs/$run"
+    plan="$root/slates/$(<"$base/owner-slate")/plan.json"
+    mkdir -p "$dir"
+    cp "$base/policy.json" "$base/owner-slate" "$dir/"
+    jq --arg run "$run" '.run_id = $run' "$base/branch.json" >"$dir/branch.json"
+    jq --arg base "$(basename "$base")" --arg run "$run" --argjson issue "$issue" '.revisions[-1].plan |= (
+        (.lanes[] | select(.run_id == $base)) as $lane | (.lane_profiles[] | select(.lane == $base)) as $profile
+        | .lanes = [.lanes[] | select(.run_id != $run)] + [$lane + {lane: $run, run_id: $run, issue: $issue}]
+        | .lane_profiles = [.lane_profiles[] | select(.lane != $run)] + [$profile + {lane: $run}])' "$plan" >"$plan.new"
+    mv "$plan.new" "$plan"
+    printf '%s\n' "$dir"
+}
+# attempts <number>: the directory of the attempt files of an issue of owner/repo.
+attempts() {
+    printf '%s/.git/dev-flow-v2/gate-attempts/owner/repo/%s\n' "$work" "$1"
+}
+# issue_status <record>: what status says of the issue of a run, as JSON.
+issue_status() {
+    status_of --record "$1" --json
+}
+# counted <expected status> <record> [more arguments]: one counted full gate in
+# reserved mode.
+counted() {
+    local want=$1 rec=$2
+    shift 2
+    DEVFLOW_GATE_DIR="$gates" expect "$want" run verify --record "$rec" "$@"
+}
+ran_count() {
+    if [ -e "$STUB_DIR/ran" ]; then wc -l <"$STUB_DIR/ran"; else echo 0; fi
+}
+# release_gates <pid>...: let every holding stub gate end and wait for its runner.
+release_gates() {
+    local pid
+    : >"$STUB_DIR/release"
+    for pid in "$@"; do ended "$pid"; done
+    rm -f "$STUB_DIR/release"
+}
+
+# Without --record nothing is counted and nothing is written.
+count_repo
+DEVFLOW_GATE_DIR="$gates" expect 0 run verify
+[ ! -e "$work/.git/dev-flow-v2" ] || fail "a gate without --record wrote into the git directory"
+pass "a gate without --record leaves no file in the git directory"
+
+# Usage. A counted gate names its record and nothing else: the issue and the
+# limits are no options, and the operator's word goes with a record only.
+count_repo
+r="$(record run-a budget=1 ceiling=1)"
+for arguments in "run verify --issue 7 --record $r" "run verify --record" "run verify --record $r --budget 1" "run verify --record $r --slate one" \
+    "run verify --record $r --ceiling 1" "run verify --spent-budget-permission word" "status --issue 7" "status --record $r --spent-budget-permission word" \
+    "reopen" "reopen --issue 7 --record $r" "reopen --record $r --spent-budget-permission word"; do
+    # shellcheck disable=SC2086 # the arguments are words
+    DEVFLOW_GATE_DIR="$gates" expect 125 $arguments
+done
+said err "usage: gate-runner.mjs run <gate>" || fail "a refused counted gate printed no usage"
+# Only the record's full gate is counted, whatever the directory's own policy says.
+DEVFLOW_GATE_DIR="$gates" expect 125 run check --record "$r"
+said err "--record counts the full gate of its run only (verify), not check" || fail "another gate than the full gate was not refused by name: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 0 ] || fail "a refused counted gate ran"
+[ ! -e "$work/.git/dev-flow-v2/gate-attempts" ] || fail "a refused counted gate wrote attempt files"
+pass "a counted gate names its record and nothing else, and only the record's full gate is counted"
+
+# Everything comes from the record: the full gate of a run whose profile names
+# another one, its class, and the place of the attempts. The directory's own
+# policy and GIT_DIR decide nothing.
+count_repo
+sed 's/^round_code .*/round_code = "check"/' "$fixtures/policy.toml" >"$work/.devflow.toml"
+git -C "$work" -c user.name=test -c user.email=test@example.invalid commit -q -a -m "the branch renames its full gate"
+r="$(record run-deep gate=deep-verify budget=2)"
+DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r"
+said err "(deep-verify), not verify" || fail "the full gate did not come from the record: $(<"$tmp/err")"
+DEVFLOW_GATE_DIR="$gates" expect 125 run check --record "$r"
+DEVFLOW_GATE_DIR="$gates" expect 0 run deep-verify --record "$r"
+said err "deep-verify is heavy (the run's record: its full gate): 4 core(s), 8192 MB" || fail "the class of a counted gate did not come from the record: $(<"$tmp/err")"
+jq -e '.gate == "deep-verify" and .exit == null and .issue == "owner/repo#7" and .branch == "main" and (.id | type) == "string"' "$(attempts 7)/1.start.json" >/dev/null ||
+    fail "the attempt does not name the record's full gate, the issue, the branch and an id of its own: $(cat "$(attempts 7)/1.start.json")"
+# GIT_DIR names another repository, on the same branch name: its checkout is
+# not this clean commit, so the gate is refused and nothing is spent, and
+# nothing is written there.
+git init -q -b main "$tmp/count.$count_number.other"
+GIT_DIR="$tmp/count.$count_number.other/.git" DEVFLOW_GATE_DIR="$gates" expect 125 run deep-verify --record "$r"
+said err "a counted gate checks one clean commit" || fail "a gate under GIT_DIR was not refused by its checkout: $(<"$tmp/err")"
+[ ! -e "$(attempts 7)/2.start.json" ] || fail "a gate under GIT_DIR spent an attempt"
+[ ! -e "$tmp/count.$count_number.other/.git/dev-flow-v2" ] || fail "GIT_DIR sent attempt files into another repository"
+pass "the full gate, its class and the place of the attempts come from the record"
+
+# The issue comes from the slate's plan: from the newest revision that names
+# the run, and there from the lane's repository, else the plan's, as the
+# plan's own writer reads it. Only where the plan names none, the issue's
+# address does. Owner, repository and number each are a directory of the
+# attempts, in lower case. A run that no revision names is refused, and so is
+# a lane without a repository or without a whole number for its issue.
+count_repo
+r="$(record run-a budget=1)"
+plan="$work/.git/dev-flow-v2/slates/one/plan.json"
+write_plan() { # write_plan <jq program>: the plan the next status reads
+    jq "$1" "$plan" >"$plan.next"
+    cp "$plan.next" "$plan"
+    return 0
+}
+write_plan '.revisions[0].plan.lanes[0].repo = "Managed_Owner/Lane.Repo"'
+[ "$(status_of --record "$r" --json | jq -r '.issue, (.directory | split("/gate-attempts/") | last)' | tr '\n' ' ')" = "managed_owner/lane.repo#7 managed_owner/lane.repo/7 " ] ||
+    fail "the lane's repository does not name the issue, in lower case and in a directory each: $(status_of --record "$r" --json)"
+# The same number in two repositories, the foreign one first: the lane names
+# no repository, so its issue is the plan's, whatever the list of issues holds.
+write_plan '.revisions[0].plan |= (del(.lanes[0].repo) | .repo = "plan/repo" |
+    .issues = [{number: 7, repo: "foreign/repo", url: "https://github.com/foreign/repo/issues/7"}, {number: 7, url: "https://github.com/plan/repo/issues/7"}])'
+[ "$(status_of --record "$r" --json | jq -r .issue)" = "plan/repo#7" ] || fail "an issue of another repository with the same number gave the lane its repository: $(status_of --record "$r" --json | jq -r .issue)"
+write_plan 'del(.revisions[0].plan.repo) | .revisions[0].plan.issues = [{number: 7, url: "https://github.com/url/repo/issues/7"}]'
+[ "$(status_of --record "$r" --json | jq -r .issue)" = "url/repo#7" ] || fail "the issue's address does not name the repository where the plan names none"
+# The newest revision that names the run decides, also when the newest of all does not.
+write_plan '.revisions += [(.revisions[0] | .seq = 2 | .plan.lanes[0].issue = 8 | .plan.issues[0].number = 8 | .plan.issues[0].url = "https://github.com/url/repo/issues/8"), {seq: 3, plan: {lanes: [], lane_profiles: []}}]'
+[ "$(status_of --record "$r" --json | jq -r .issue)" = "url/repo#8" ] || fail "the issue does not come from the newest revision that names the run"
+# A retained lane names its run too.
+write_plan '.revisions += [{seq: 4, plan: {repo: "kept/repo", lanes: [], retained_lanes: [{lane: {lane: "run-a", issue: 9, run_id: "run-a"}, state: "working"}]}}]'
+[ "$(status_of --record "$r" --json | jq -r .issue)" = "kept/repo#9" ] || fail "a retained lane does not name the issue of its run"
+for broken in 'del(.revisions[].plan.repo) | del(.revisions[].plan.issues)' '.revisions[-1].plan.repo = "owner/.."' '.revisions[-1].plan.repo = "owner/."' '.revisions[-1].plan.repo = "no-slash"' \
+    '.revisions[-1].plan.policy = {gates: {max_concurrent_full_gates: 0}}' '.revisions[-1].plan.policy = {gates: {max_concurrent_full_gates: 101}}' \
+    '.revisions[-1].plan.retained_lanes[0].policy = {gates: {max_concurrent_full_gates: "many"}}' '.revisions[-1].plan.retained_lanes[0].policy = {gates: {max_concurrent_full_gates: 1.5}}' \
+    '.revisions[-1].plan.retained_lanes[0].lane.issue = "9"' '.revisions[-1].plan.retained_lanes[0].lane.issue = 0' '.revisions |= map(.plan.lanes = [] | .plan.retained_lanes = [])' \
+    '.revisions = {}' '[]'; do
+    cp "$plan" "$plan.kept"
+    write_plan "$broken"
+    DEVFLOW_GATE_DIR="$gates" expect 125 status --record "$r"
+    said err "the plan of slate one does not name this run with its issue and the issue's repository" || fail "a plan with '$broken' was not refused: $(<"$tmp/err")"
+    DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r"
+    cp "$plan.kept" "$plan"
+done
+rm "$plan"
+DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r"
+said err "the plan of slate one does not name this run" || fail "a run without a plan was not refused: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 0 ] || fail "a gate ran for a run that its plan does not name"
+[ ! -e "$work/.git/dev-flow-v2/gate-attempts" ] || fail "a run that its plan does not name left attempt files"
+pass "the issue comes from the newest revision of the slate's plan that names the run, with the lane's or the plan's repository, and a ceiling that is no number from 1 to 100 is refused"
+
+# A counted gate starts only on the branch of its run: not in another checkout
+# of the repository, not on a detached commit, and not where GIT_DIR points.
+# Nothing is asked for and nothing is written.
+count_repo
+r="$(record run-a budget=1)"
+git -C "$work" worktree add -q "$tmp/count.$count_number.conductor" -b conductor
+lane_work=$work
+work="$tmp/count.$count_number.conductor"
+DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r"
+said err "a counted gate starts on the branch of its run, main: this checkout is on conductor" || fail "a gate in another checkout was not refused by its branch: $(<"$tmp/err")"
+work=$lane_work
+git -C "$work" checkout -q --detach
+DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r"
+said err "this checkout is on no branch" || fail "a gate on a detached commit was not refused: $(<"$tmp/err")"
+git -C "$work" checkout -q main
+git init -q -b elsewhere "$tmp/count.$count_number.other"
+GIT_DIR="$tmp/count.$count_number.other/.git" DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r"
+said err "this checkout is on elsewhere" || fail "GIT_DIR was not answered by the branch of the run: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 0 ] || fail "a gate ran away from the branch of its run"
+[ ! -e "$work/.git/dev-flow-v2/gate-attempts" ] || fail "a gate away from its branch left a hold or an attempt"
+# status and reopen are the conductor's, from any checkout.
+work="$tmp/count.$count_number.conductor"
+issue_status "$r" | jq -e '.state == "available" and .branch == "main"' >/dev/null || fail "status does not read a run from another checkout"
+work=$lane_work
+counted 0 "$r"
+pass "a counted gate starts only on the branch of its run"
+
+# A record of another shape is refused, and nothing is guessed.
+count_repo
+r="$(record run-a)"
+refused_record() { # refused_record <why>: the record is refused before anything runs
+    DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r"
+    said err "--record" || fail "$1: the record was not refused: $(<"$tmp/err")"
+    DEVFLOW_GATE_DIR="$gates" expect 125 status --record "$r"
+}
+for policy in '{"policy_schema_version":3,"rounds":{},"gates":{"round_code":"verify"}}' '{"rounds":{},"gates":{}}' '{"gates":{"round_code":"verify"}}' \
+    '{"rounds":null,"gates":{"round_code":"verify"}}' '{"rounds":[],"gates":{"round_code":"verify"}}' '{"rounds":{"full_gate_runs":1}}' \
+    '{"rounds":{"full_gate_runs":"1"},"gates":{"round_code":"verify"}}' '{"rounds":{"full_gate_runs":0},"gates":{"round_code":"verify"}}' \
+    '{"rounds":{"full_gate_runs":101},"gates":{"round_code":"verify"}}' '{"rounds":{},"gates":{"round_code":7}}' 'not json' '[]' 'null'; do
+    printf '%s\n' "$policy" >"$r/policy.json"
+    refused_record "policy $policy"
+done
+rm "$r/policy.json"
+refused_record "no policy.json"
+r="$(record run-b)"
+for slate in '' 'two words' '..' '../up'; do
+    printf '%s\n' "$slate" >"$r/owner-slate"
+    refused_record "slate '$slate'"
+done
+rm "$r/owner-slate"
+refused_record "no owner-slate"
+r="$(record run-c)"
+for branch in '{"version":1,"run_id":"run-c"}' '{"branch":7}' 'not json' '[]'; do
+    printf '%s\n' "$branch" >"$r/branch.json"
+    refused_record "branch file $branch"
+done
+rm "$r/branch.json"
+refused_record "no branch.json"
+mkdir -p "$work/.git/dev-flow-v2/elsewhere"
+cp -R "$(record run-d)" "$work/.git/dev-flow-v2/elsewhere/run-d"
+r="$work/.git/dev-flow-v2/elsewhere/run-d"
+refused_record "a directory that is no run"
+[ "$(ran_count)" -eq 0 ] || fail "a gate ran on a refused record"
+[ ! -e "$work/.git/dev-flow-v2/gate-attempts" ] || fail "a refused record left attempt files"
+# A ceiling in the run's own policy is not the slate's: the plan is its one source.
+r="$(record run-e slate=two)"
+printf '{"rounds":{},"gates":{"round_code":"verify","max_concurrent_full_gates":"many"}}\n' >"$r/policy.json"
+issue_status "$r" | jq -e '.ceiling == null and .budget == null' >/dev/null || fail "a ceiling was read from the run's own policy"
+pass "a record of another shape, without a slate, without a branch or outside the runs is refused"
+
+# 1. A budget belongs to the issue. A lane that is replaced works in another
+# worktree, under a fresh run with a record of its own: the count is still
+# spent, and a spent budget with a red gate stays blocked there.
+count_repo
+run_a="$(record run-a budget=1)"
+run_b="$(record run-b budget=1 branch=lane-b)"
+counted 0 "$run_a"
+git -C "$work" worktree add -q "$tmp/count.$count_number.lane-b" -b lane-b
+first_work=$work
+work="$tmp/count.$count_number.lane-b"
+DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$run_b"
+said err "owner/repo#7: the budget is spent (1 of 1)" || fail "a fresh run in a second worktree did not find the budget spent: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 1 ] || fail "a fresh run refilled a spent budget"
+STUB_MODE=exit:3 DEVFLOW_GATE_DIR="$gates" expect 3 run verify --record "$(for_issue 8 "$run_b")"
+said err "attempt 1 of verify is red: exit 3" || fail "the runner's last line does not say how the attempt ended: $(<"$tmp/err")"
+work=$first_work
+counted 125 "$(for_issue 8 "$run_a")"
+said err "owner/repo#8: the budget is spent (1 of 1) and the last full gate is red: exit 3" || fail "a red gate under a spent budget was not blocked from the first run: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 2 ] || fail "a spent red budget ran the gate again from another run"
+# Another issue has its own count.
+counted 0 "$(for_issue 9 "$run_a")"
+pass "1: the budget is counted for the issue, over every worktree and run"
+
+# Criterion 2: a spent budget with a red gate is reported as blocked, and
+# status always says how the last attempt ended.
+issue_status "$(for_issue 8 "$run_a")" | jq -e '.state == "blocked" and .attempts == 1 and .budget == 1 and .last.outcome == "red" and .last.detail == "exit 3" and .full_gate == "verify" and .slate == "one"' >/dev/null ||
+    fail "status does not report a spent red budget as blocked: $(issue_status "$(for_issue 8 "$run_a")")"
+[ "$(status_of --record "$(for_issue 8 "$run_a")")" = "owner/repo#8: blocked: the budget is spent (1 of 1) and the last full gate is red: exit 3" ] ||
+    fail "the status line of a spent red budget: $(status_of --record "$(for_issue 8 "$run_a")")"
+issue_status "$run_a" | jq -e '.state == "spent-green" and .last.outcome == "green"' >/dev/null || fail "a spent green budget is not reported as such"
+# A higher budget from the operator, in the record of a later run, allows the
+# next attempt. While budget is left a red gate is not hidden.
+run_c="$(record run-c budget=2)"
+issue_status "$run_c" | jq -e '.state == "available" and .next == 2' >/dev/null || fail "a higher budget does not allow the next attempt"
+issue_status "$(for_issue 8 "$run_c")" | jq -e '.state == "available" and (.reason | endswith("the last full gate is red: exit 3"))' >/dev/null ||
+    fail "status hides a red gate while budget is left: $(issue_status "$(for_issue 8 "$run_c")")"
+issue_status "$(record run-d)" | jq -e '.state == "available" and .budget == null' >/dev/null || fail "without a budget the count does not stay open"
+pass "a spent budget with a red gate is blocked in status and in the runner, and status always says how the last attempt ended"
+
+# 2. One scope per value. The budget is the run's own, from its policy. The
+# ceiling is the slate's, from the plan: the lowest among the profiles of the
+# lanes in its newest revision. A ceiling is no budget, a budget is no ceiling,
+# no lane can raise the ceiling of its slate, and a lane whose profile knows no
+# ceiling is held by it like any other. A slot carries its slate and no ceiling.
+count_repo
+ceiling_one="$(record run-a ceiling=1)"
+no_ceiling="$(record run-b)"
+for _ in 1 2 3; do counted 0 "$ceiling_one"; done
+[ "$(ran_count)" -eq 3 ] || fail "a ceiling of 1 was taken for a budget"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$no_ceiling" --poll 0.1
+holder=$launched
+wait_for "the gate of the lane without a ceiling to start" entered 1
+jq -e '.slate == "one" and .issue == "owner/repo#7" and (has("ceiling") | not)' "$(slot_files)" >/dev/null || fail "a counted slot does not carry its slate and its issue, and nothing else: $(cat "$(slot_files)")"
+# A lane of another slate with a budget only is not held by this ceiling.
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch other-slate run verify --record "$(for_issue 8 "$(record run-c slate=two budget=1)")" --poll 0.1
+other_slate=$launched
+wait_for "a gate of another slate to start beside it" entered 2
+# The lane with the ceiling of 1 is held by the gate of the lane without one.
+DEVFLOW_GATE_DIR="$gates" launch held run verify --record "$(for_issue 9 "$ceiling_one")" --poll 0.1
+held=$launched
+wait_for "the lane with the ceiling to be held" said held.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+[ "$(ran_count)" -eq 5 ] || fail "a gate without a ceiling did not count for its slate's ceiling"
+release_gates "$holder" "$other_slate" "$held"
+[ "$(ran_count)" -eq 6 ] || fail "the held request did not run once the place was free"
+# A lane with a higher ceiling in its profile, or with none, does not raise the ceiling of its slate.
+rm -f "$STUB_DIR"/entered.*
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$ceiling_one" --poll 0.1
+holder=$launched
+wait_for "the gate with the ceiling of 1 to start" entered 1
+DEVFLOW_GATE_DIR="$gates" launch higher run verify --record "$(for_issue 9 "$(record run-d ceiling=5)")" --poll 0.1
+higher=$launched
+wait_for "the lane with the higher ceiling to wait" said higher.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+DEVFLOW_GATE_DIR="$gates" launch none run verify --record "$(for_issue 10 "$no_ceiling")" --poll 0.1
+none=$launched
+wait_for "the lane without a ceiling to wait" said none.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+[ "$(ran_count)" -eq 7 ] || fail "a lane raised the ceiling of its slate"
+release_gates "$holder" "$higher" "$none"
+# The newest revision of the plan decides: once it gives every lane of the
+# slate a ceiling of 2, two full gates of the slate run at once, and a third waits.
+plan="$work/.git/dev-flow-v2/slates/one/plan.json"
+jq '.revisions += [(.revisions[-1] | .seq = 2 | .plan.lane_profiles |= map(.policy.gates.max_concurrent_full_gates = 2))]' "$plan" >"$plan.next"
+cp "$plan.next" "$plan"
+issue_status "$ceiling_one" | jq -e '.ceiling == 2 and .slate == "one"' >/dev/null || fail "the ceiling does not come from the newest revision of the plan: $(issue_status "$ceiling_one")"
+rm -f "$STUB_DIR"/entered.*
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch first run verify --record "$ceiling_one" --poll 0.1
+first_gate=$launched
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch second run verify --record "$(for_issue 9 "$ceiling_one")" --poll 0.1
+second_gate=$launched
+wait_for "two gates of the slate to run at once under a ceiling of 2" entered 2
+DEVFLOW_GATE_DIR="$gates" launch third run verify --record "$(for_issue 10 "$no_ceiling")" --poll 0.1
+third_gate=$launched
+wait_for "the third gate to be held by the ceiling of 2" said third.err "the ceiling of slate one: 2 of 2 full gate(s) running"
+release_gates "$first_gate" "$second_gate" "$third_gate"
+# The ceiling is read again before each look. Two gates run under the ceiling
+# of 2 and a third waits. A lane with a ceiling of 1 joins the plan; when one
+# of the two ends, the third is still held, now by the ceiling of 1.
+rm -f "$STUB_DIR"/entered.*
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch lower-first run verify --record "$ceiling_one" --poll 0.1
+first_gate=$launched
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch lower-second run verify --record "$(for_issue 9 "$ceiling_one")" --poll 0.1
+second_gate=$launched
+wait_for "two gates of the slate to run at once" entered 2
+third_record="$(for_issue 13 "$no_ceiling")"
+: >"$tmp/lower-third.looks"
+ADMISSION_LOOKS="$tmp/lower-third.looks" AT_ADMISSION_DONE="$tmp" PATH="$tmp/at-admission:$PATH" STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" \
+    launch lower-third run verify --record "$third_record" --wait-max 3600 --poll 0.1
+third_gate=$launched
+wait_for "the third gate to be held by the ceiling of 2" said lower-third.err "the ceiling of slate one: 2 of 2 full gate(s) running"
+record run-low ceiling=1 issue=12 >/dev/null
+kill -TERM "$first_gate"
+ended "$first_gate"
+# The runner says a wait line of one kind once a minute, so the case does not
+# wait for the line with the new numbers. It waits until the third runner has
+# looked twice more, which it does at its poll: the second of those looks
+# began after a whole look with one gate of the slate running. Under the
+# ceiling of 2 that look would have started the gate.
+looks_before="$(wc -l <"$tmp/lower-third.looks")"
+third_looked_again() {
+    [ "$(wc -l <"$tmp/lower-third.looks")" -ge "$((looks_before + 2))" ]
+}
+wait_for "the third runner to look twice more" third_looked_again
+entered 2 || fail "a gate started over the ceiling that joined the plan while it waited"
+[ ! -e "$(attempts 13)/1.start.json" ] || fail "the third gate started under the ceiling it was called with, not the slate's of that moment"
+issue_status "$third_record" | jq -e '.ceiling == 1' >/dev/null || fail "status does not show the lower ceiling that joined the plan: $(issue_status "$third_record")"
+# A plan that no longer names the run ends the waiting runner like at the call.
+jq --arg run "$(basename "$no_ceiling").i13" '.revisions[-1].plan.lanes |= map(select(.run_id != $run))' "$plan" >"$plan.next"
+cp "$plan.next" "$plan"
+ended "$third_gate"
+[ "$ended_status" -eq 125 ] || fail "a waiting runner whose plan no longer names its run ended $ended_status, expected 125: $(cat "$tmp/lower-third.err")"
+said lower-third.err "the plan of slate one does not name this run" || fail "the waiting runner did not say that its plan no longer names it: $(cat "$tmp/lower-third.err")"
+release_gates "$second_gate"
+# A retained lane's own profile counts for the slate too, and where no lane has
+# a profile the plan's policy is every lane's.
+jq '.revisions += [{seq: 3, plan: {repo: "owner/repo", lanes: [{lane: "run-a", issue: 7, run_id: "run-a"}], policy: {gates: {max_concurrent_full_gates: 4}},
+    retained_lanes: [{lane: {lane: "kept", issue: 5, run_id: "run-kept"}, policy: {gates: {max_concurrent_full_gates: 3}}, state: "working"}]}}]' "$plan" >"$plan.next"
+cp "$plan.next" "$plan"
+issue_status "$ceiling_one" | jq -e '.ceiling == 3' >/dev/null || fail "a retained lane's profile and the plan's policy are not read for the ceiling: $(issue_status "$ceiling_one")"
+pass "2: the budget is the run's and the ceiling is the slate's, each from one source, and no lane raises a ceiling"
+
+# One issue has one full gate at a time, whatever budget is left: with a
+# budget of 2 and with none. While an attempt runs, a second request for the
+# issue is refused, also from another run. Nothing is spent and no hold is made.
+count_repo
+for pair in "2 21" "null 22"; do
+    budget=${pair% *}
+    issue=${pair#* }
+    rm -f "$STUB_DIR"/entered.*
+    r="$(record "run-first-$issue" "budget=$budget" "issue=$issue" "slate=slate-$issue")"
+    STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch running run verify --record "$r" --poll 0.1
+    running=$launched
+    wait_for "the first gate of the issue to start" entered 1
+    counted 125 "$r"
+    said err "owner/repo#$issue: attempt 1 is running, and one issue has one full gate at a time" || fail "budget $budget: a second gate of one issue was not refused while the first runs: $(<"$tmp/err")"
+    counted 125 "$(record "run-second-$issue" "budget=$budget" "issue=$issue" "slate=slate-$issue")"
+    [ "$(find "$(attempts "$issue")" -name '2.*' | wc -l)" -eq 0 ] || fail "budget $budget: a refused second gate left a hold or a start: $(ls "$(attempts "$issue")")"
+    release_gates "$running"
+    [ "$ended_status" -eq 0 ] || fail "budget $budget: the first gate ended $ended_status"
+done
+[ "$(ran_count)" -eq 2 ] || fail "a second gate of an issue ran beside the first"
+pass "one issue has one full gate at a time, whatever budget is left"
+
+# 3. A finish names its attempt. Attempt 1 ends green and attempt 2 red: each
+# end is written into its own files.
+count_repo
+r="$(record run-a budget=3)"
+counted 0 "$r"
+STUB_MODE=exit:3 counted 3 "$r"
+jq -e '.attempt == 1 and .exit == 0' "$(attempts 7)/1.result.json" >/dev/null || fail "attempt 1 did not get its own result"
+jq -e '.attempt == 2 and .exit == 3' "$(attempts 7)/2.result.json" >/dev/null || fail "the end of attempt 2 is not in its own file"
+# A second end for one attempt writes nothing, and says so.
+(cd "$work" && node --input-type=module -e '
+const { openLedger } = await import(process.argv[1] + "/lib/gate-ledger.mjs");
+const ledger = openLedger({ root: process.argv[2], issue: "owner/repo#7", gate: "verify", budget: undefined }, () => true);
+const finish = ledger.start(ledger.request(Date.now() + 60000).attempt, {}, {});
+if (finish(3, null, null).outcome !== "red") throw new Error("the first end was not read back as red");
+const second = finish(0, null, null);
+if (second.outcome !== "unknown" || !second.detail.includes("there already")) throw new Error("a second end was accepted: " + JSON.stringify(second));' \
+    "$asset_dir" "$work/.git/dev-flow-v2") || fail "an attempt took a second result"
+jq -e '.attempt == 3 and .exit == 3' "$(attempts 7)/3.result.json" >/dev/null || fail "a late second end replaced the result of attempt 3"
+pass "3: the end of an attempt is written by the runner that started it, into that attempt's file, once"
+
+# 4. A slot can always be released, because there is nothing to release: the
+# place under the ceiling is the runner's slot. A runner that is killed leaves
+# it free, whatever a plan says about its lane, and its attempt is not green.
+count_repo
+r="$(record run-a budget=1 ceiling=1)"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch killed run verify --record "$r" --poll 0.1
+killed=$launched
+wait_for "the gate to start" entered 1
+kill -KILL "$killed"
+ended "$killed"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch after run verify --record "$(for_issue 8 "$r")" --poll 0.1
+after=$launched
+wait_for "the next gate of the slate to start" entered 2
+release_gates "$after"
+[ "$ended_status" -eq 0 ] || fail "the gate after a killed runner ended $ended_status"
+issue_status "$r" | jq -e '.state == "blocked" and .last.outcome == "unknown" and (.last.detail | contains("its runner died"))' >/dev/null ||
+    fail "the attempt of a killed runner is not unknown: $(issue_status "$r")"
+# The lane leaves the plan while its gate runs: the attempt is still written
+# down as it ended, and the slot is free afterwards.
+rm -f "$STUB_DIR"/entered.*
+r="$(record run-leaves budget=1 ceiling=1 slate=leaves issue=31)"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch leaving run verify --record "$r" --poll 0.1
+leaving=$launched
+wait_for "the gate of the lane that leaves to start" entered 1
+jq '.revisions |= map(.plan.lanes = [])' "$work/.git/dev-flow-v2/slates/leaves/plan.json" >"$tmp/plan.left"
+cp "$tmp/plan.left" "$work/.git/dev-flow-v2/slates/leaves/plan.json"
+release_gates "$leaving"
+[ "$ended_status" -eq 0 ] || fail "the gate of a lane that left its plan ended $ended_status: $(cat "$tmp/leaving.err")"
+said leaving.err "attempt 1 of verify is green" || fail "the attempt of a lane that left its plan was not written down as green: $(cat "$tmp/leaving.err")"
+jq -e '.exit == 0 and .signal == null' "$(attempts 31)/1.result.json" >/dev/null || fail "the result of a lane that left its plan is missing"
+[ -z "$(slot_files)" ] || fail "the slot of a lane that left its plan was not freed"
+pass "4: a killed runner frees its slate's place, and its attempt is unknown; a lane that leaves the plan while its gate runs still ends it and frees its place"
+
+# 5. Green only by an explicit zero. Every other result is red or unknown.
+count_repo
+r="$(record run-a budget=1)"
+counted 0 "$r"
+said err "attempt 1 of verify is green: exit 0 on $(git -C "$work" rev-parse HEAD)" || fail "the last line of a green run does not say so: $(<"$tmp/err")"
+issue_status "$r" | jq -e '.state == "spent-green"' >/dev/null || fail "an exit status of 0 on a clean commit is not green"
+result="$(attempts 7)/1.result.json"
+head_commit="$(git -C "$work" rev-parse HEAD)"
+start_id="$(jq -r .id "$(attempts 7)/1.start.json")"
+jq -e --arg id "$start_id" '.start == $id' "$result" >/dev/null || fail "the result does not repeat the id of its start: $(cat "$result")"
+for content in '"exit":"0","signal":null,"stopped":null' '"signal":null,"stopped":null' '"exit":null,"signal":null,"stopped":null' '"exit":0,"stopped":null' \
+    '"exit":0,"signal":"SIGTERM","stopped":null' '"exit":true,"signal":null,"stopped":null' '"exit":0.0001,"signal":null,"stopped":null' \
+    '"exit":0,"signal":null' '"exit":0,"signal":null,"stopped":"SIGTERM"'; do
+    rm -f "$result"
+    printf '{"format":1,"issue":"owner/repo#7","attempt":1,"start":"%s",%s,"commit":"%s","clean":true}\n' "$start_id" "$content" "$head_commit" >"$result"
+    issue_status "$r" | jq -e '.state == "blocked" and .last.outcome != "green"' >/dev/null || fail "a result with $content reads as green: $(issue_status "$r")"
+done
+# The same result in the format this runner writes is green; in another format it is not.
+printf '{"format":1,"issue":"owner/repo#7","attempt":1,"start":"%s","exit":0,"signal":null,"stopped":null,"commit":"%s","clean":true}\n' "$start_id" "$head_commit" >"$result"
+issue_status "$r" | jq -e '.state == "spent-green"' >/dev/null || fail "the written form of a green result is not green: $(issue_status "$r")"
+printf '{"format":2,"issue":"owner/repo#7","attempt":1,"start":"%s","exit":0,"signal":null,"stopped":null,"commit":"%s","clean":true}\n' "$start_id" "$head_commit" >"$result"
+issue_status "$r" | jq -e '.state == "blocked" and (.last.detail | contains("another format"))' >/dev/null || fail "a result in another format reads as green"
+# A result belongs to its start: one that names another start, or none, is not green.
+for start in '"start":"00000000-0000-4000-8000-000000000000",' ''; do
+    printf '{"format":1,"issue":"owner/repo#7","attempt":1,%s"exit":0,"signal":null,"stopped":null,"commit":"%s","clean":true}\n' "$start" "$head_commit" >"$result"
+    issue_status "$r" | jq -e '.state == "blocked" and (.last.detail | contains("does not belong to this start"))' >/dev/null ||
+        fail "a result with '$start' reads as the result of this start: $(issue_status "$r")"
+done
+rm -f "$result"
+: >"$result"
+issue_status "$r" | jq -e '.state == "blocked" and .last.outcome == "unknown"' >/dev/null || fail "an empty result reads as green"
+rm -f "$result"
+issue_status "$r" | jq -e '.state == "blocked" and .last.outcome == "unknown"' >/dev/null || fail "a missing result reads as green"
+# A gate that died by a signal is red.
+STUB_MODE=die:TERM DEVFLOW_GATE_DIR="$gates" ending run verify --record "$(for_issue 8 "$r")" >/dev/null
+issue_status "$(for_issue 8 "$r")" | jq -e '.state == "blocked" and .last.outcome == "red" and .last.detail == "signal SIGTERM"' >/dev/null || fail "a gate that died by a signal is not red: $(issue_status "$(for_issue 8 "$r")")"
+# A gate that could not be started is red too.
+PATH="$tmp/no-task" DEVFLOW_GATE_DIR="$gates" expect 127 run verify --record "$(for_issue 9 "$r")"
+issue_status "$(for_issue 9 "$r")" | jq -e '.state == "blocked" and .last.outcome == "red" and .last.detail == "exit 127"' >/dev/null || fail "a gate that never started is not red: $(issue_status "$(for_issue 9 "$r")")"
+pass "5: only a result with the number 0 and no signal, which belongs to its start, is green"
+
+# A gate that cannot become green does not start, and spends nothing. Called
+# on a tree that is not clean it is refused at once: no hold and no start. The
+# next request on the clean commit gets attempt 1.
+count_repo
+r="$(record run-a budget=1)"
+: >"$work/untracked"
+counted 125 "$r"
+said err "a counted gate checks one clean commit, and this checkout has changes that are not committed, or no commit: nothing was spent" || fail "a gate on a tree that was not clean was not refused: $(<"$tmp/err")"
+[ ! -e "$work/.git/dev-flow-v2/gate-attempts" ] || fail "a gate on a tree that was not clean left a hold or a start"
+rm "$work/untracked"
+# The same for a checkout that changes while the gate waits for room: the
+# runner looks once more before it asks, ends with 125 and writes no start.
+r8="$(for_issue 8 "$(record run-held budget=1 ceiling=1 slate=held)")"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$(for_issue 9 "$(record run-held budget=1 ceiling=1 slate=held)")" --poll 0.1
+holder=$launched
+wait_for "the slate's one gate to start" entered 1
+called_on="$(git -C "$work" rev-parse HEAD)"
+DEVFLOW_GATE_DIR="$gates" launch waiting run verify --record "$r8" --wait-max 3600 --poll 0.1
+waiting=$launched
+wait_for "the second gate of the slate to be held" said waiting.err "the ceiling of slate held: 1 of 1 full gate(s) running"
+git -C "$work" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m "moved while the gate waited"
+ended "$waiting"
+[ "$ended_status" -eq 125 ] || fail "a gate whose commit moved while it waited ended $ended_status, expected 125: $(cat "$tmp/waiting.err")"
+said waiting.err "the checkout changed while verify waited: a counted gate checks the one clean commit it was called on ($called_on), and nothing was spent" ||
+    fail "the runner did not say that the checkout changed: $(cat "$tmp/waiting.err")"
+[ -z "$(find "$(attempts 8)" -name '*.start.json')" ] || fail "a gate whose commit moved while it waited wrote a start"
+release_gates "$holder"
+counted 0 "$r8"
+said err "attempt 1 of verify is green" || fail "after a refusal that spent nothing the next request did not get attempt 1: $(<"$tmp/err")"
+counted 0 "$r"
+said err "attempt 1 of verify is green" || fail "after a tree that was not clean the next request did not get attempt 1: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 3 ] || fail "the gates of the refusals ran $(ran_count) times, expected 3"
+pass "a counted gate on a tree that is not clean, or whose checkout changes while it waits, does not start and spends nothing"
+
+# A counted run ends 0 only when its own attempt then reads as green. A gate
+# that leaves a file behind or that moves the commit while it runs is unknown,
+# and the runner ends with 125 and says why.
+count_repo
+r="$(record run-a budget=1)"
+STUB_MODE=dirty counted 125 "$(for_issue 8 "$r")"
+said err "attempt 1 of verify is unknown: the gate ended 0, but not on one clean commit that stayed in place" || fail "a gate that left a file behind did not end with its reason: $(<"$tmp/err")"
+rm "$work/left-behind"
+STUB_MODE=moved counted 125 "$(for_issue 9 "$r")"
+for issue in 8 9; do
+    issue_status "$(for_issue "$issue" "$r")" | jq -e '.state == "blocked" and .last.outcome == "unknown" and (.last.detail | contains("not on one clean commit"))' >/dev/null ||
+        fail "issue $issue: an exit status of 0 without one clean, unmoved commit is green: $(issue_status "$(for_issue "$issue" "$r")")"
+done
+[ "$(ran_count)" -eq 2 ] || fail "the two gates did not both run"
+counted 0 "$(for_issue 10 "$r")"
+issue_status "$(for_issue 10 "$r")" | jq -e --arg commit "$(git -C "$work" rev-parse HEAD)" '.state == "spent-green" and .last.commit == $commit' >/dev/null ||
+    fail "a green attempt does not name its commit"
+# An attempt counted under another gate name is not green for this full gate.
+r_other="$(record run-b budget=1 gate=other-gate)"
+issue_status "$(for_issue 10 "$r_other")" | jq -e '.state == "blocked" and (.last.detail | contains("and not the full gate other-gate"))' >/dev/null ||
+    fail "a green run of another gate reads as green for this record's full gate: $(issue_status "$(for_issue 10 "$r_other")")"
+# A gate that was told to stop has shown nothing, also when it then ends 0.
+for number in 11 12 13; do
+    rm -f "$STUB_DIR"/entered.*
+    case "$number" in 11) signal=TERM ;; 12) signal=INT ;; *) signal=HUP ;; esac
+    PATH="$tmp/stops:$PATH" STUB_MODE=stop-zero DEVFLOW_GATE_DIR="$gates" launch stopped run verify --record "$(for_issue "$number" "$r")" --poll 0.1
+    wait_for "the gate that ends 0 on a signal to start" entered 1
+    kill -s "$signal" "$launched"
+    ended "$launched"
+    [ "$ended_status" -eq 125 ] || fail "a gate that ended 0 after SIG$signal ended the runner with $ended_status, expected 125: $(cat "$tmp/stopped.err")"
+    said stopped.err "attempt 1 of verify is unknown: the gate ended 0 after a stop signal (SIG$signal) was sent on to it" || fail "the runner did not say that SIG$signal was sent on: $(cat "$tmp/stopped.err")"
+    issue_status "$(for_issue "$number" "$r")" | jq -e '.state == "blocked" and .last.outcome == "unknown"' >/dev/null || fail "a gate stopped by SIG$signal reads as green: $(issue_status "$(for_issue "$number" "$r")")"
+done
+# A result that the runner could not write is not green, whatever is found in its place.
+mkdir -p "$(attempts 14)"
+stolen="{\"format\":1,\"issue\":\"owner/repo#14\",\"attempt\":1,\"exit\":0,\"signal\":null,\"stopped\":null,\"commit\":\"$(git -C "$work" rev-parse HEAD)\",\"clean\":true}"
+STOLEN_FILE="$(attempts 14)/1.result.json" STOLEN_RESULT="$stolen" PATH="$tmp/stops:$PATH" STUB_MODE=steal-result DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$(for_issue 14 "$r")"
+said err "attempt 1 of verify is unknown: a result of this attempt was there already" || fail "a run whose result it could not write ended as green: $(<"$tmp/err")"
+# The attempt is bound to the commit the runner read when it was called. A
+# commit made between that moment and the start of the gate (here: when the
+# runner takes the admission lock) leaves the attempt unknown, though the tree
+# is clean at the start and at the end.
+r15="$(for_issue 15 "$r")"
+AT_ADMISSION='git -C "$AT_WORK" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m "moved before the start"' \
+    AT_WORK="$work" AT_ADMISSION_DONE="$tmp/at-admission.15" PATH="$tmp/at-admission:$PATH" DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r15"
+said err "attempt 1 of verify is unknown: the gate ended 0, but not on one clean commit that stayed in place" || fail "a commit made before the gate started left the attempt green: $(<"$tmp/err")"
+jq -e --arg now "$(git -C "$work" rev-parse HEAD)" '.commit != $now and .clean == true' "$(attempts 15)/1.start.json" >/dev/null || fail "the start does not hold the commit the runner was called on"
+# No git command runs while the admission lock is held.
+ADMISSION_LOCK="$gates/admission.lock" GIT_UNDER_LOCK="$tmp/git-under-lock" PATH="$tmp/watched-git:$PATH" counted 0 "$(for_issue 16 "$r")"
+[ ! -e "$tmp/git-under-lock" ] || fail "git ran under the admission lock: $(cat "$tmp/git-under-lock")"
+pass "a counted run ends 0 only when its attempt reads as green: one clean commit from call to end, the record's gate, no stop sent on, its own result"
+
+# 6 and criterion 1. The ceiling holds a full gate back, the hold has a
+# deadline that is fixed when it starts, and a retry or a new head does not
+# move it.
+count_repo
+r="$(record run-a ceiling=1)"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
+holder=$launched
+wait_for "the slate's one gate to start" entered 1
+DEVFLOW_GATE_DIR="$gates" launch held run verify --record "$(for_issue 8 "$r")" --wait-max 3600 --poll 0.1
+held=$launched
+wait_for "the second gate of the slate to be held" said held.err "waiting for room to run verify (heavy): the ceiling of slate one: 1 of 1 full gate(s) running"
+[ "$(ran_count)" -eq 1 ] || fail "a gate over the ceiling ran"
+hold="$(attempts 8)/1.hold.1.json"
+jq -e '.deadline_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$")' "$hold" >/dev/null || fail "the hold has no deadline: $(cat "$hold" 2>&1)"
+cp "$hold" "$tmp/hold.first"
+issue_status "$(for_issue 8 "$r")" | jq -e --slurpfile hold "$hold" '.state == "available" and .hold.expired == false and .hold.deadline_at == $hold[0].deadline_at and
+    (.reason | endswith("; attempt 1 is asked for, and its hold runs until " + $hold[0].deadline_at))' >/dev/null ||
+    fail "status does not report the open hold with its deadline: $(issue_status "$(for_issue 8 "$r")")"
+# The machine's status names the gate that holds the slate's place.
+DEVFLOW_GATE_DIR="$gates" status_json | jq -e '.slots.held | length == 1 and .[0].slate == "one"' >/dev/null || fail "status does not show the slate of the held slot"
+# The waiting runner is stopped; a retry with a longer wait, on a new head,
+# reads the same deadline.
+kill -TERM "$held"
+ended "$held"
+git -C "$work" -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m "a new head"
+DEVFLOW_GATE_DIR="$gates" launch retry run verify --record "$(for_issue 8 "$r")" --wait-max 7200 --poll 0.1
+retry=$launched
+wait_for "the retry to be held" said retry.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+cmp -s "$hold" "$tmp/hold.first" || fail "a retry on a new head moved the deadline of the hold"
+[ "$(find "$(attempts 8)" -name '*.hold.*' | wc -l)" -eq 1 ] || fail "a retry made a second hold"
+kill -TERM "$retry"
+ended "$retry"
+# A hold that ends at once: its maker looks once, is held and ends with 124.
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --record "$(for_issue 9 "$r")" --wait-max 0
+said err "verify was not admitted within 0 s and did not start: the ceiling of slate one: 1 of 1 full gate(s) running" || fail "a hold that ran out was not reported: $(<"$tmp/err")"
+# 7. The timed-out hold is visible in status at once, as blocked.
+issue_status "$(for_issue 9 "$r")" | jq -e '.state == "blocked" and .hold.expired == true and (.reason | startswith("the hold of attempt 1 expired at "))' >/dev/null ||
+    fail "status does not report the expired hold as blocked: $(issue_status "$(for_issue 9 "$r")")"
+case "$(status_of --record "$(for_issue 9 "$r")")" in "owner/repo#9: blocked: the hold of attempt 1 expired at "*) ;; *) fail "the status line of an expired hold: $(status_of --record "$(for_issue 9 "$r")")" ;; esac
+# The place becomes free. A request after the deadline is still not admitted,
+# with any wait and from any run, and the hold is as it was.
+cp "$(attempts 9)/1.hold.1.json" "$tmp/hold.expired"
+release_gates "$holder"
+[ -z "$(slot_files)" ] || fail "the slate's place was not freed"
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --record "$(for_issue 9 "$r")" --wait-max 3600
+said err "owner/repo#9: the hold of attempt 1 expired at " || fail "a request after the deadline was not refused by the hold: $(<"$tmp/err")"
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --record "$(for_issue 9 "$(record run-b)")" --wait-max 3600
+cmp -s "$(attempts 9)/1.hold.1.json" "$tmp/hold.expired" || fail "a request after the deadline changed the hold"
+[ "$(ran_count)" -eq 1 ] || fail "a request was admitted after the deadline of its hold"
+[ ! -e "$(attempts 9)/1.start.json" ] || fail "a request after the deadline started an attempt"
+pass "6: the ceiling holds a full gate, and the hold's deadline is fixed at its start for every retry and head"
+pass "7: a hold that ran out is blocked in status at once"
+
+# Reopen sets an expired hold aside, and nothing else. It refuses a hold that
+# has not expired and an issue without one. Nothing is removed or renamed, so
+# reopening the same hold twice is one reopening, and a later reopen cannot
+# touch the hold that came after it.
+DEVFLOW_GATE_DIR="$gates" expect 125 reopen --record "$(for_issue 8 "$r")"
+said err "owner/repo#8 has no expired hold" || fail "reopen did not refuse an open hold: $(<"$tmp/err")"
+DEVFLOW_GATE_DIR="$gates" expect 125 reopen --record "$r"
+DEVFLOW_GATE_DIR="$gates" expect 0 reopen --record "$(for_issue 9 "$r")"
+said err "set aside: $(attempts 9)/1.hold.1.json" || fail "reopen did not say which hold it set aside: $(<"$tmp/err")"
+cmp -s "$(attempts 9)/1.hold.1.json" "$tmp/hold.expired" || fail "reopen changed the hold it set aside"
+[ -e "$(attempts 9)/1.reopen.1.json" ] || fail "reopen left no mark of its own"
+issue_status "$(for_issue 9 "$r")" | jq -e '.state == "available" and .hold == null and .attempts == 0' >/dev/null || fail "after reopen the issue is not available: $(issue_status "$(for_issue 9 "$r")")"
+DEVFLOW_GATE_DIR="$gates" expect 125 reopen --record "$(for_issue 9 "$r")"
+rm -f "$STUB_DIR"/entered.*
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
+holder=$launched
+wait_for "the slate's gate to start again" entered 1
+DEVFLOW_GATE_DIR="$gates" launch second-hold run verify --record "$(for_issue 9 "$r")" --wait-max 3600 --poll 0.1
+second_hold=$launched
+wait_for "the request after reopen to be held under a new hold" test -e "$(attempts 9)/1.hold.2.json"
+cp "$(attempts 9)/1.hold.2.json" "$tmp/hold.second"
+DEVFLOW_GATE_DIR="$gates" expect 125 reopen --record "$(for_issue 9 "$r")"
+cmp -s "$(attempts 9)/1.hold.2.json" "$tmp/hold.second" || fail "a late reopen touched the hold that came after it"
+[ ! -e "$(attempts 9)/1.reopen.2.json" ] || fail "a late reopen set a hold aside that has not expired"
+release_gates "$holder" "$second_hold"
+[ "$(ran_count)" -eq 3 ] || fail "the request after reopen did not run"
+pass "reopen sets an expired hold aside once, and only an expired one"
+
+# A request is never admitted after its deadline, also when the machine slept.
+# The monotonic clock stands still then, so a waiting runner looks at the wall
+# clock too. Here a preload adds six hours to the runner's wall clock once a
+# file exists: the runner, held by the ceiling with an hour to wait, ends with
+# 124 at its next look and starts nothing.
+count_repo
+r="$(record run-a budget=1 ceiling=1)"
+printf '%s\n' 'import { existsSync } from "node:fs";' 'const now = Date.now;' \
+    'Date.now = () => now() + (existsSync(process.env.CLOCK_JUMPED) ? Number(process.env.CLOCK_JUMP_MINUTES ?? 360) * 60000 : 0);' >"$tmp/clock.mjs"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
+holder=$launched
+wait_for "the slate's one gate to start" entered 1
+NODE_OPTIONS="--import $tmp/clock.mjs" CLOCK_JUMPED="$tmp/clock.jumped" DEVFLOW_GATE_DIR="$gates" \
+    launch asleep run verify --record "$(for_issue 8 "$r")" --wait-max 3600 --poll 0.1
+asleep=$launched
+wait_for "the second gate of the slate to be held" said asleep.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+: >"$tmp/clock.jumped"
+ended "$asleep"
+[ "$ended_status" -eq 124 ] || fail "a runner whose hold ran out on the wall clock ended $ended_status, expected 124: $(cat "$tmp/asleep.err")"
+said asleep.err "verify was not admitted within 3600 s and did not start" || fail "the runner did not say that it was not admitted: $(cat "$tmp/asleep.err")"
+[ ! -e "$(attempts 8)/1.start.json" ] || fail "a gate was admitted after the wall-clock deadline of its hold"
+release_gates "$holder"
+[ "$(ran_count)" -eq 1 ] || fail "a gate ran after the deadline of its hold"
+pass "a waiting runner ends when the wall clock has passed the deadline of its hold, also after the machine slept"
+
+# A retry has the rest of the hold and no more, whatever its own --wait-max.
+# The first request makes the hold with an hour to wait and is stopped. The
+# retry asks with two hours and is held by the ceiling. Then its wall clock
+# moves 90 minutes ahead: past the deadline of the hold, before its own. It
+# ends with 124 and starts nothing, and no second hold was made.
+count_repo
+rm -f "$tmp/clock.jumped"
+r="$(record run-a budget=1 ceiling=1)"
+r8="$(for_issue 8 "$r")"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
+holder=$launched
+wait_for "the slate's one gate to start" entered 1
+DEVFLOW_GATE_DIR="$gates" launch first-ask run verify --record "$r8" --wait-max 3600 --poll 0.1
+wait_for "the first request to be held" said first-ask.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+kill -TERM "$launched"
+ended "$launched"
+NODE_OPTIONS="--import $tmp/clock.mjs" CLOCK_JUMPED="$tmp/clock.jumped" CLOCK_JUMP_MINUTES=90 DEVFLOW_GATE_DIR="$gates" \
+    launch retry-ask run verify --record "$r8" --wait-max 7200 --poll 0.1
+retry_ask=$launched
+wait_for "the retry to be held" said retry-ask.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+: >"$tmp/clock.jumped"
+ended "$retry_ask"
+[ "$ended_status" -eq 124 ] || fail "a retry with a longer wait than the rest of its hold ended $ended_status, expected 124: $(cat "$tmp/retry-ask.err")"
+said retry-ask.err "verify was not admitted within" || fail "the retry did not say that it was not admitted: $(cat "$tmp/retry-ask.err")"
+[ ! -e "$(attempts 8)/1.start.json" ] || fail "a retry was admitted after the deadline of the hold it joined"
+[ "$(find "$(attempts 8)" -name '*.hold.*' | wc -l)" -eq 1 ] || fail "the retry made a hold of its own"
+release_gates "$holder"
+[ "$(ran_count)" -eq 1 ] || fail "a gate ran after the deadline of its hold"
+pass "a retry has the rest of the hold and no more, whatever its own wait"
+
+# One process asks for one attempt, once. This runner asks for attempt 1 and
+# has all the time it wants. While it decides for the first time, another
+# runner starts that attempt: the stand-in flock writes the start at the
+# moment this runner takes the admission lock. It ends with 125 and says so.
+# The budget would allow two more attempts, and it asks for neither: no hold
+# of attempt 2 is left behind.
+count_repo
+r="$(record run-a budget=3 ceiling=1)"
+r8="$(for_issue 8 "$r")"
+AT_ADMISSION='mkdir -p "$(dirname "$OTHER_START")" && printf "%s\n" "$OTHER_START_TEXT" >"$OTHER_START"' AT_ADMISSION_DONE="$tmp/at-admission.first" \
+    OTHER_START="$(attempts 8)/1.start.json" OTHER_START_TEXT='{"format":1,"issue":"owner/repo#8","attempt":1,"gate":"verify","id":"other","commit":"x","clean":true}' \
+    PATH="$tmp/at-admission:$PATH" DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r8" --wait-max 3600
+said err "attempt 1 of owner/repo#8 was started by another runner, and this one asks for no other" || fail "a runner whose attempt was taken did not say so: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 0 ] || fail "a runner whose attempt was taken ran a gate"
+[ -z "$(find "$(attempts 8)" -name '2.*')" ] || fail "a runner whose attempt was taken asked for the next one: $(ls "$(attempts 8)")"
+[ -z "$(slot_files)" ] || fail "a runner whose attempt was taken kept a slot"
+# The same while it waits for room: it is held by the ceiling, the other runner
+# takes the attempt at its second look, and it ends at that look.
+r9="$(for_issue 9 "$r")"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
+holder=$launched
+wait_for "the slate's one gate to start" entered 1
+DEVFLOW_GATE_DIR="$gates" launch waiting run verify --record "$r9" --wait-max 3600 --poll 0.1
+waiting=$launched
+wait_for "the second gate of the slate to be held" said waiting.err "the ceiling of slate one: 1 of 1 full gate(s) running"
+printf '{"format":1,"issue":"owner/repo#9","attempt":1,"gate":"verify","id":"other","commit":"x","clean":true}\n' >"$(attempts 9)/1.start.json"
+ended "$waiting"
+[ "$ended_status" -eq 125 ] || fail "a waiting runner whose attempt was taken ended $ended_status, expected 125: $(cat "$tmp/waiting.err")"
+said waiting.err "attempt 1 of owner/repo#9 was started by another runner" || fail "the waiting runner did not say that its attempt was taken: $(cat "$tmp/waiting.err")"
+[ "$(find "$(attempts 9)" -name '*.hold.*' | wc -l)" -eq 1 ] || fail "a waiting runner made a hold for a later attempt: $(ls "$(attempts 9)")"
+release_gates "$holder"
+[ "$(ran_count)" -eq 1 ] || fail "a runner whose attempt was taken ran a gate"
+pass "one process asks for one attempt, once: when another runner takes it, it ends and asks for no other"
+
+# The way out of a spent budget is the operator's word for one more attempt.
+# It is accepted only when the budget is spent and no attempt is running, the
+# start keeps the words, status shows them, and the count goes on.
+count_repo
+r="$(record run-a budget=1)"
+word="maintainer, 2026-12-26: one more full gate after the fix"
+DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r" --spent-budget-permission "$word"
+said err "--spent-budget-permission gives one more attempt only when the budget is spent" || fail "a permission with budget left was not refused: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 0 ] || fail "a refused permission ran a gate"
+STUB_MODE=exit:3 counted 3 "$r"
+counted 125 "$r"
+said err "owner/repo#7: the budget is spent (1 of 1) and the last full gate is red: exit 3" || fail "a spent red budget was not refused: $(<"$tmp/err")"
+for blank in "" " " "	" "two
+lines"; do
+    DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r" --spent-budget-permission "$blank"
+done
+[ "$(ran_count)" -eq 1 ] || fail "a permission without a printed character, or of two lines, ran a gate"
+counted 0 "$r" --spent-budget-permission "$word"
+said err "attempt 2 of verify is green" || fail "the permitted attempt did not end green: $(<"$tmp/err")"
+jq -e --arg word "$word" '.permission == $word' "$(attempts 7)/2.start.json" >/dev/null || fail "the start does not keep the operator's words: $(cat "$(attempts 7)/2.start.json")"
+issue_status "$r" | jq -e --arg word "$word" '.state == "spent-green" and .attempts == 2 and .budget == 1 and .last.permission == $word and (.reason | endswith("permitted by: " + $word))' >/dev/null ||
+    fail "status does not show the permitted attempt with its words: $(issue_status "$r")"
+jq -e 'has("permission") | not' "$(attempts 7)/1.start.json" >/dev/null || fail "an attempt within the budget holds a permission"
+# The count goes on: the next attempt needs the operator's word again.
+counted 125 "$r"
+said err "the budget is spent (2 of 1)" || fail "after a permitted attempt the budget is open again: $(<"$tmp/err")"
+# While an attempt is running the word is refused.
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch permitted run verify --record "$r" --spent-budget-permission "$word" --poll 0.1
+permitted=$launched
+wait_for "the second permitted attempt to start" entered 1
+DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r" --spent-budget-permission "$word"
+said err "attempt 3 is running, and one issue has one full gate at a time" || fail "a permission while an attempt runs was not refused: $(<"$tmp/err")"
+release_gates "$permitted"
+[ "$(ran_count)" -eq 3 ] || fail "the gates of the permission case ran $(ran_count) times, expected 3"
+pass "the operator's word gives one more attempt over a spent budget, and is kept and shown"
+
+# Readers do not disturb each other: a reader asks with a shared lock, so
+# another reader's lock on the start of a dead attempt does not make it running.
+count_repo
+r="$(record run-a budget=1)"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch dead run verify --record "$r" --poll 0.1
+dead=$launched
+wait_for "the gate to start" entered 1
+issue_status "$r" | jq -e '.state == "running"' >/dev/null || fail "a live runner's attempt is not running: $(issue_status "$r")"
+kill -KILL "$dead"
+ended "$dead"
+# The other reader ends when it is told to, or when this test's directory is
+# gone: a failing case leaves no process behind.
+flock -s "$(attempts 7)/1.start.json" sh -c ': >"$1"; while [ -d "$3" ] && [ ! -e "$2" ]; do sleep 0.05; done' sh "$tmp/reader.in" "$tmp/reader.out" "$tmp" >/dev/null 2>&1 &
+reader=$!
+wait_for "the other reader to hold its lock" test -e "$tmp/reader.in"
+issue_status "$r" | jq -e '.state == "blocked" and .last.outcome == "unknown"' >/dev/null || fail "another reader's lock made a dead attempt read as running: $(issue_status "$r")"
+: >"$tmp/reader.out"
+wait "$reader"
+: >"$STUB_DIR/release"
+# A lock that cannot be asked tells nothing: status says that it could not
+# tell, and a request is refused and makes no hold. Here the helper fails for
+# a reader's shared lock.
+mkdir "$tmp/failing-reader"
+{
+    printf '#!/usr/bin/env bash\n'
+    printf 'case "$1" in -sn) exit 3 ;; esac\n'
+    printf 'exec %q "$@"\n' "$(command -v flock)"
+} >"$tmp/failing-reader/flock"
+chmod +x "$tmp/failing-reader/flock"
+# An attempt with a start and no result: whether it runs is what the lock tells.
+r="$(record run-b budget=2 issue=17)"
+mkdir -p "$(attempts 17)"
+printf '{"format":1,"issue":"owner/repo#17","attempt":1,"gate":"verify","id":"a","commit":"x","clean":true}\n' >"$(attempts 17)/1.start.json"
+PATH="$tmp/failing-reader:$PATH" DEVFLOW_GATE_DIR="$gates" expect 125 status --record "$r"
+said err "owner/repo#17: whether attempt 1 is running could not be told, because its lock could not be asked" || fail "status did not say that it could not tell: $(<"$tmp/err")"
+PATH="$tmp/failing-reader:$PATH" DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r"
+said err "whether attempt 1 is running could not be told" || fail "a request was not refused when the lock could not be asked: $(<"$tmp/err")"
+[ -z "$(find "$(attempts 17)" -name '2.*')" ] || fail "a request that could not ask the lock left a hold or a start"
+issue_status "$r" | jq -e '.state == "available" and .last.outcome == "unknown" and (.last.detail | contains("its runner died"))' >/dev/null || fail "with the helper back, the attempt is not read as left behind: $(issue_status "$r")"
+pass "a reader asks with a shared lock, only a live runner's lock says that an attempt is running, and a lock that cannot be asked tells nothing"
+
+# The race of two lanes of one slate, run, not argued: six runners, six
+# issues, one slate with a ceiling of 1, on a machine with room for all six.
+# The stub gate reports an overlap itself.
+slate_race() { # slate_race <record>
+    local i
+    race_pids=()
+    for i in 1 2 3 4 5 6; do
+        STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch "race$i" run verify --record "$(for_issue "$i" "$1")" --poll 0.1
+        race_pids+=("$launched")
+    done
+}
+five_held() {
+    [ "$(grep -lF 'the ceiling of slate one: 1 of 1 full gate(s) running' "$tmp"/race?.err 2>/dev/null | wc -l)" -eq 5 ]
+}
+count_repo
+slate_race "$(record run-a budget=1 ceiling=1)"
+wait_for "one gate of the slate to start" entered 1
+wait_for "the other five to be held by the ceiling" five_held
+entered 1 || fail "more than one full gate of a slate with a ceiling of 1 was running"
+race_finish
+[ "$(ran_count)" -eq 6 ] || fail "not every gate of the slate ran"
+[ ! -e "$STUB_DIR/overlap" ] || fail "two full gates of one slate ran at once under a ceiling of 1"
+# The same six with a ceiling of 6 are all inside at once: the machine has the
+# room, so the ceiling is what held them, and the harness sees an overlap.
+count_repo
+slate_race "$(record run-a budget=1 ceiling=6)"
+wait_for "all six gates to be inside at once" entered 6
+race_finish
+[ -s "$STUB_DIR/overlap" ] || fail "the harness did not report the overlap of six gates under a ceiling of 6"
+pass "six lanes of one slate under a ceiling of 1 run one at a time, and all at once under a ceiling of 6"
+
+# One attempt is taken by one runner: four runners ask for the only attempt of
+# one issue at the same moment. One runs, the others are refused.
+count_repo
+r="$(record run-a budget=1)"
+race_pids=()
+for i in 1 2 3 4; do
+    STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch "same$i" run verify --record "$r" --poll 0.1
+    race_pids+=("$launched")
+done
+wait_for "one runner to start the attempt" entered 1
+three_refused() {
+    [ "$(grep -lE 'attempt 1 of owner/repo#7 was started by another runner|owner/repo#7: attempt 1 is running, and one issue has one full gate at a time' "$tmp"/same?.err 2>/dev/null | wc -l)" -eq 3 ]
+}
+wait_for "the other three to be refused" three_refused
+# While its one gate runs, the issue is running: neither blocked nor passing.
+issue_status "$r" | jq -e '.state == "running" and .spent == true and .last.outcome == "running"' >/dev/null ||
+    fail "a running gate under a spent budget is not reported as running: $(issue_status "$r")"
+: >"$STUB_DIR/release"
+refused=0
+for pid in "${race_pids[@]}"; do
+    ended "$pid"
+    [ "$ended_status" -eq 0 ] || refused=$((refused + 1))
+done
+[ "$refused" -eq 3 ] || fail "$refused of four runners were refused, expected three"
+[ "$(ran_count)" -eq 1 ] || fail "the one attempt of an issue ran $(ran_count) times"
+[ "$(find "$(attempts 7)" -name '*.start.json' | wc -l)" -eq 1 ] || fail "one attempt left more than one start file"
+[ -z "$(slot_files)" ] || fail "a refused runner kept a slot"
+pass "four runners asking for the one attempt of an issue start it once"
+
+# 8. A damaged file is refused and never repaired. The count comes from the
+# names: no content frees a spent attempt, and no request rewrites a file.
+count_repo
+r="$(record run-a budget=1)"
+counted 0 "$r"
+start="$(attempts 7)/1.start.json"
+for content in 'not json' '' '{"format":1,"issue":"owner/repo#7","attempt":"1"}' '{"format":1,"issue":"owner/repo#8","attempt":1,"id":"x","commit":"x","clean":true}' '{"format":"1","issue":"owner/repo#7","attempt":1}' '[]' 'null'; do
+    rm -f "$start"
+    printf '%s' "$content" >"$start"
+    cp "$start" "$tmp/start.damaged"
+    issue_status "$r" | jq -e '.attempts == 1 and .state == "blocked" and .last.outcome == "unknown"' >/dev/null || fail "a start file holding '$content' freed its attempt: $(issue_status "$r")"
+    counted 125 "$r"
+    cmp -s "$start" "$tmp/start.damaged" || fail "a request rewrote a damaged start file"
+done
+[ "$(ran_count)" -eq 1 ] || fail "a damaged start file gave the attempt back"
+# A hold that cannot be read has expired.
+mkdir -p "$(attempts 8)"
+printf 'not json' >"$(attempts 8)/1.hold.1.json"
+counted 124 "$(for_issue 8 "$r")"
+issue_status "$(for_issue 8 "$r")" | jq -e '.state == "blocked" and .hold.expired == true and .hold.deadline_at == null' >/dev/null || fail "a hold that cannot be read is not expired: $(issue_status "$(for_issue 8 "$r")")"
+[ "$(cat "$(attempts 8)/1.hold.1.json")" = "not json" ] || fail "a request rewrote a damaged hold"
+# A name that is not the ledger's refuses everything, and is left alone.
+mkdir -p "$(attempts 9)"
+printf 'a note\n' >"$(attempts 9)/notes.txt"
+counted 125 "$(for_issue 9 "$r")"
+said err "$(attempts 9)/notes.txt is no file of the attempts of owner/repo#9" || fail "a foreign file was not named: $(<"$tmp/err")"
+DEVFLOW_GATE_DIR="$gates" expect 125 status --record "$(for_issue 9 "$r")"
+DEVFLOW_GATE_DIR="$gates" expect 125 reopen --record "$(for_issue 9 "$r")"
+[ "$(cat "$(attempts 9)/notes.txt")" = "a note" ] || fail "a foreign file was changed"
+# So does a file of an attempt that never started.
+mkdir -p "$(attempts 10)"
+printf '{"format":1,"issue":"owner/repo#10","attempt":5,"exit":0,"signal":null}\n' >"$(attempts 10)/5.result.json"
+counted 125 "$(for_issue 10 "$r")"
+said err "holds a file of attempt 5, which never started" || fail "a result without a start was not refused: $(<"$tmp/err")"
+# A name of the moment that a crash left behind blocks nothing.
+mkdir -p "$(attempts 11)"
+: >"$(attempts 11)/.00000000-0000-4000-8000-000000000000.tmp"
+counted 0 "$(for_issue 11 "$r")"
+[ "$(ran_count)" -eq 2 ] || fail "only the two gates with whole files should have run, $(ran_count) did"
+pass "8: a damaged or foreign file is refused, counts by its name and is never rewritten"
+
+# 9. Identifiers are data. A slate may be named like a property every object
+# has: its held gates are counted, and a slate without a held gate has none.
+count_repo
+r="$(record run-a slate=constructor ceiling=1)"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
+holder=$launched
+wait_for "the gate of the slate named constructor to start" entered 1
+DEVFLOW_GATE_DIR="$gates" launch second run verify --record "$(for_issue 8 "$r")" --poll 0.1
+second=$launched
+wait_for "the second gate of that slate to be held" said second.err "the ceiling of slate constructor: 1 of 1 full gate(s) running"
+for name in toString __proto__ hasOwnProperty; do
+    counted 0 "$(for_issue 9 "$(record "run-$name" "slate=$name" ceiling=1)")"
+done
+[ "$(ran_count)" -eq 4 ] || fail "a slate named like an inherited property was not counted as data"
+release_gates "$holder" "$second"
+pass "9: a slate named constructor, toString or __proto__ is counted like any other"
+
+# A counted gate does not start inside another gate: a nested gate takes no
+# slot, so its slate could not count it. An uncounted gate nests as before.
+count_repo
+r="$(record run-a budget=5 ceiling=1)"
+STUB_MODE=nested-counted NESTED_ARGS="--record $r" DEVFLOW_GATE_DIR="$gates" expect 125 run verify
+said err "a counted gate (--record) cannot start inside another gate" || fail "a nested counted gate was not refused: $(<"$tmp/err")"
+[ ! -e "$(attempts 7)" ] || fail "a refused nested gate was counted"
+r8="$(for_issue 8 "$r")"
+STUB_MODE=nested-counted NESTED_ARGS="--record $r8" counted 125 "$r8"
+[ ! -e "$(attempts 8)/2.start.json" ] || fail "a counted gate started inside the gate of its own slate"
+jq -e '.attempt == 1 and .exit == 125' "$(attempts 8)/1.result.json" >/dev/null || fail "the outer gate's own end was not written down"
+[ "$(ran_count)" -eq 2 ] || fail "a nested counted gate ran"
+STUB_MODE=nested-counted NESTED_ARGS="" counted 0 "$(for_issue 9 "$r")"
+[ "$(ran_count)" -eq 4 ] || fail "an uncounted gate did not start inside a counted one"
+pass "a counted gate does not start inside another gate"
+
+# Where no slots can be taken a ceiling cannot be kept: a gate whose record has
+# one is refused. A gate without a ceiling still runs and is still counted.
+count_repo
+r="$(record run-a budget=1 ceiling=1)"
+PATH="$tmp/no-flock" expect 125 run verify --record "$r"
+said err "the ceiling of slate one cannot be counted here" || fail "a ceiling without slots was not refused: $(<"$tmp/err")"
+[ "$(ran_count)" -eq 0 ] || fail "a gate ran whose ceiling could not be kept"
+[ ! -e "$(attempts 7)/1.start.json" ] || fail "a refused count left a start file"
+r="$(record run-b slate=two budget=1)"
+PATH="$tmp/no-flock" expect 0 run verify --record "$r"
+said err "attempt 1 of verify is green" || fail "a counted gate without slots did not end green: $(<"$tmp/err")"
+PATH="$tmp/no-flock" expect 125 run verify --record "$r"
+[ "$(ran_count)" -eq 1 ] || fail "the budget was not kept where no slots are taken"
+work="$tmp/work-v2"
+# The same is asked at each look, with the ceiling that is read there. The
+# machine has too little memory, so the gate waits; a lane with a ceiling joins
+# the plan; at its next look the gate ends, because that ceiling cannot be kept.
+count_repo
+machine 100 0.00 262144 64
+r="$(record run-a budget=1 slate=late)"
+PATH="$tmp/no-flock" launch unkept run verify --record "$r" --wait-max 3600 --poll 0.1
+unkept=$launched
+wait_for "the gate to wait for memory where no slots are taken" said unkept.err "MB are available"
+record run-low ceiling=1 issue=12 slate=late >/dev/null
+ended "$unkept"
+[ "$ended_status" -eq 125 ] || fail "a gate that waited where no slots are taken went on under a ceiling that joined its plan (ended $ended_status): $(cat "$tmp/unkept.err")"
+said unkept.err "the ceiling of slate late cannot be counted here" || fail "the waiting gate did not say that the ceiling cannot be kept: $(cat "$tmp/unkept.err")"
+[ ! -e "$(attempts 7)/1.start.json" ] || fail "a gate started under a ceiling that could not be kept"
+work="$tmp/work-v2"
+pass "without slots a ceiling is refused, at the call and at each look, and a gate without one is still counted"
+
+# Two repositories can each have a slate of one name, as two solo runs do. A
+# slot carries the root of its slate beside the name: a gate of the one does
+# not count under the ceiling of the other, in the one gate directory.
+count_repo
+r="$(record run-a budget=1 ceiling=1 slate=solo-run)"
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
+holder=$launched
+wait_for "the gate of the first repository to start" entered 1
+jq -e --arg root "$work/.git/dev-flow-v2" '.slate == "solo-run" and .slate_root == $root' "$(slot_files)" >/dev/null || fail "a counted slot does not carry the root of its slate: $(cat "$(slot_files)")"
+first_repo=$work
+work="$tmp/count.$count_number.second"
+mkdir "$work"
+cp "$fixtures/policy.toml" "$work/.devflow.toml"
+git -C "$work" init -q -b main
+git -C "$work" add .devflow.toml
+git -C "$work" -c user.name=test -c user.email=test@example.invalid commit -q -m policy
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch second-repo run verify --record "$(record run-a budget=1 ceiling=1 slate=solo-run)" --poll 0.1
+second_repo=$launched
+wait_for "the gate of the other repository's slate of that name to start beside it" entered 2
+release_gates "$holder" "$second_repo"
+work="$tmp/work-v2"
+pass "a slate of one name in two repositories is two slates under the ceiling"
+
+# A process that may not write the attempts, as an agent in a sandbox may not
+# write the git directory, is refused in words: which directory, and that
+# nothing was spent. The next request, with the directory writable, gets attempt 1.
+if [ "$(id -u)" -ne 0 ]; then
+    count_repo
+    r="$(record run-a budget=1)"
+    mkdir -p "$work/.git/dev-flow-v2/gate-attempts"
+    chmod a-w "$work/.git/dev-flow-v2/gate-attempts"
+    counted 125 "$r"
+    chmod u+w "$work/.git/dev-flow-v2/gate-attempts"
+    said err "owner/repo#7: its attempts cannot be written, because this process may not write in $(attempts 7) (EACCES); nothing was spent" ||
+        fail "a process that may not write the attempts was not refused in words: $(<"$tmp/err")"
+    if said err "the runner could not run"; then fail "a process that may not write the attempts got a stack trace: $(<"$tmp/err")"; fi
+    [ "$(ran_count)" -eq 0 ] || fail "a gate ran whose attempt could not be written"
+    counted 0 "$r"
+    said err "attempt 1 of verify is green" || fail "after a refusal for the directory the next request did not get attempt 1: $(<"$tmp/err")"
+    # A result that cannot be written belongs to an attempt that is spent: the
+    # runner says that it is unknown, and not that nothing was spent. Here the
+    # gate itself takes the directory away while it runs.
+    r9="$(for_issue 9 "$r")"
+    mkdir -p "$(attempts 9)"
+    LOCKED_DIR="$(attempts 9)" PATH="$tmp/stops:$PATH" STUB_MODE=lock-dir DEVFLOW_GATE_DIR="$gates" expect 125 run verify --record "$r9"
+    chmod u+w "$(attempts 9)"
+    said err "attempt 1 of verify is unknown: its result could not be written down" || fail "a result that could not be written did not leave the attempt unknown: $(<"$tmp/err")"
+    if said err "nothing was spent"; then fail "the runner said that nothing was spent of an attempt whose gate ran: $(<"$tmp/err")"; fi
+    [ -e "$(attempts 9)/1.start.json" ] && [ ! -e "$(attempts 9)/1.result.json" ] || fail "the attempt whose result could not be written is not a start without a result"
+    work="$tmp/work-v2"
+    pass "attempts that cannot be written are refused in words; nothing is spent where a hold or a start could not be made"
+fi
+
+# ── Nobody starts a heavy gate directly (harmon-devkit#2541) ────────────────
+# The skills, the briefs and the agent files start a heavy gate through the
+# runner. This scan does not look for the forms a direct start can take
+# (a prefix, a wrapper, `bash -c`, a full path, an argument list over two
+# lines): it lists every line that could be one, and every listed line needs
+# a reason below. A new such line anywhere, or one more in a listed file,
+# fails until it is listed with its reason.
+#   - In a script, outside comment lines and with continued lines joined: a
+#     line with the word `task` and either a heavy target, a variable anywhere
+#     after it (`task "$x"`, `task --dir here "$x"`, `task ${x}`), a target
+#     that is put together (`"task " + x`), or `task` as a quoted word that
+#     ends an argument or a statement (`spawn("task", ...`, `'task',` on its
+#     own line).
+#   - In a text: the same for every line of a code block, fenced or indented,
+#     and for every code span that holds more than `task <target>`. A bare
+#     `task verify` in a sentence names the gate and is allowed.
+# A heavy target here is this repository's full gate and its CI mirror.
+grep -qE '^round_code[[:space:]]*=[[:space:]]*"verify"' "$repo_root/.devflow.toml" ||
+    fail "the policy's full gate is no longer verify: name the new one in this scan"
+task_word='(^|[^A-Za-z0-9_])task([^A-Za-z0-9_]|$)'
+heavy_target='(^|[^A-Za-z0-9_:.-])(verify|ci)([^A-Za-z0-9_:.-]|$)'
+open_target='task[[:space:]]+["'"'"']?[[:space:]]*[$`+{]|["'"'"']task["'"'"'][[:space:]]*(,|;|$)'
+variable_after='(^|[^A-Za-z0-9_])task([^A-Za-z0-9_].*)?[$]'
+# possible_starts <root holding skills/ and agents/>: one line for each file
+# with such lines (kind path|lines).
+possible_starts() {
+    local root=$1 file found
+    while IFS= read -r -d '' file; do
+        case "$(basename "$file")" in test-*) continue ;; esac
+        found="$(sed -e ':join' -e '/\\$/{N;s/\\\n[[:space:]]*/ /;b join' -e '}' "$file" | grep -vE '^[[:space:]]*(#|//|\*)' |
+            grep -E "$task_word" | grep -cE "$heavy_target|$open_target|$variable_after" || true)"
+        [ "$found" -eq 0 ] || printf 'script %s|%s\n' "${file#"$root"/}" "$found"
+    done < <(find "$root/skills" "$root/agents" -type f \( -name '*.sh' -o -name '*.mjs' -o -name '*.js' -o -name '*.py' \) -print0 | sort -z)
+    while IFS= read -r -d '' file; do
+        found="$({
+            awk '/^[[:space:]]*(```|~~~)/ { inside = !inside; next } inside || /^(    |\t)/ { print }' "$file"
+            awk '/^[[:space:]]*(```|~~~)/ { inside = !inside; next } !inside && !/^(    |\t)/ { print }' "$file" |
+                grep -oE '`[^`]+`' | sed 's/^`//; s/`$//' | grep -vxE 'task [A-Za-z0-9:_-]+' || true
+        } | grep -E "$task_word" | grep -cE "$heavy_target|$open_target" || true)"
+        [ "$found" -eq 0 ] || printf 'text %s|%s\n' "${file#"$root"/}" "$found"
+    done < <(find "$root/skills" "$root/agents" -type f -name '*.md' -print0 | sort -z)
+}
+# Every line the scan lists today, by file, and below why each is right.
+cat >"$tmp/starts.expected" <<'STARTS'
+script skills/compound-engineering/ce-code-review/scripts/cross-model-adversarial-review.sh|1
+script skills/repo/standardize-repo/assets/fleet-report.py|2
+script skills/repo/standardize-repo/assets/fleet-run.py|1
+script skills/repo/standardize-repo/assets/reconcile-apply.sh|2
+script skills/repo/standardize-repo/assets/skills-sync-preflight.sh|1
+script skills/repo/standardize-repo/assets/verify-applied.sh|11
+script skills/universal/dev-flow-support/assets/advance-to-integration.mjs|3
+script skills/universal/dev-flow-support/assets/devflow-policy.mjs|1
+script skills/universal/dev-flow-support/assets/gate-runner.mjs|2
+script skills/universal/groom/assets/groom-apply.sh|2
+script skills/universal/groom/assets/validate-plan-row.sh|2
+script skills/universal/orchestrate/assets/lane-brief-values.mjs|3
+script skills/universal/orchestrate/assets/provision-lane.mjs|2
+script skills/universal/review/assets/push-fix-round.sh|3
+script skills/universal/review/assets/round-push.sh|2
+script skills/universal/triage/assets/triage-report.sh|1
+text skills/repo/standardize-repo/references/mode-adopt-existing.md|2
+text skills/repo/standardize-repo/references/mode-audit.md|2
+text skills/repo/standardize-repo/references/mode-update-handoff.md|1
+text skills/repo/standardize-repo/references/post-generation-checklist.md|2
+text skills/universal/integrate/SKILL.md|2
+STARTS
+# Why each is right:
+#   cross-model-adversarial-review.sh  a permission named "task" in another
+#                             tool's configuration; no command
+#   fleet-report.py           Python: a variable named task and a pattern with "$"
+#   fleet-run.py              composes a `task triage` line for a person to run
+#   reconcile-apply.sh        runs a repository's own write and audit targets, never a gate
+#   skills-sync-preflight.sh  the skills:status target
+#   verify-applied.sh         one start of `task verify`, for a repository where
+#                             the runner is not beside the skill, after the start
+#                             through the runner; the other lines are messages
+#                             that name a gate, the listing of the targets that
+#                             the workflows call, and the checks of what
+#                             `task check` reaches
+#   advance-to-integration.mjs  the pre_pr gate, medium by its role, its message,
+#                             and the closing-keywords guard; that start is left
+#                             for a follow-up (the file came with harmon-devkit#793,
+#                             which is merged)
+#   devflow-policy.mjs, provision-lane.mjs  list the targets; provision-lane.mjs
+#                             also runs worktree:new
+#   gate-runner.mjs           the runner itself, and its message when task cannot start
+#   groom-apply.sh, validate-plan-row.sh  a pattern of title prefixes that holds
+#                             both words; no command
+#   lane-brief-values.mjs     the names of the three gates in the brief's text
+#   push-fix-round.sh         lists the targets of the merge base's Taskfile, and
+#                             two lines that hold the option --task-targets
+#   round-push.sh             a target that is not the full gate: the light gate
+#                             of a docs push, and the lighter gate after a spent
+#                             budget; the full gate goes through the runner. And
+#                             the option --task-targets
+#   triage-report.sh          the words `task triage` in the text of a report
+#   standardize-repo's references  no line of them starts a gate with task any
+#                             more. What is listed starts nothing: the listing
+#                             of the targets that the workflows call
+#                             (mode-adopt-existing.md, mode-audit.md), a
+#                             sentence in a list that names the gate
+#                             (mode-adopt-existing.md, post-generation-checklist.md),
+#                             a line that says "verify" as a verb
+#                             (post-generation-checklist.md), and a table row
+#                             that holds both words (mode-update-handoff.md)
+#   integrate/SKILL.md        its two recipes start verify through the runner and
+#                             the secret scan with task, on one line
+possible_starts "$repo_root/ai" >"$tmp/starts.found"
+diff "$tmp/starts.expected" "$tmp/starts.found" >"$tmp/starts.diff" ||
+    fail "a skill, brief or agent file has a line that could start a heavy gate with task, and the list has no reason for it (< expected, > found): $(cat "$tmp/starts.diff")"
+# The scan lists a direct start in the forms nobody wrote a pattern for: behind
+# an assignment and behind wrappers, inside `bash -c`, by a full path, over a
+# continued line, as a command string, as an argument list over two lines,
+# with a target in a variable, also behind an option, and in a text behind a
+# prompt, in an indented block and in a code span with more in it than the
+# gate's name.
+mkdir -p "$tmp/planted"
+cp -R "$repo_root/ai/skills" "$repo_root/ai/agents" "$tmp/planted/"
+mkdir -p "$tmp/planted/skills/universal/planted/assets"
+cat >"$tmp/planted/skills/universal/planted/assets/run.sh" <<'PLANTED'
+#!/usr/bin/env bash
+CI=1 task verify
+setsid nohup timeout 3600 command task ci
+bash -c "cd here && task verify"
+/usr/local/bin/task verify
+task \
+    verify
+task --dir "$here" "$target"
+# task verify in a comment is no start
+task check
+PLANTED
+cat >"$tmp/planted/skills/universal/planted/assets/run.mjs" <<'PLANTED'
+execSync('task verify')
+const gate = spawn(
+  'task',
+  ['verify'], { stdio: 'inherit' })
+PLANTED
+printf 'timeout 60 task "$required_target"\n' >>"$tmp/planted/skills/universal/review/assets/round-push.sh"
+printf '\n```sh\n$ task verify\nbash -c '"'"'task ci'"'"'\n```\n' >>"$tmp/planted/skills/universal/implement/SKILL.md"
+printf '\nA step:\n\n    task verify\n' >>"$tmp/planted/skills/universal/orchestrate/assets/cloud-lane-brief.md"
+printf '\nThen run `task verify && git push` at once.\n' >>"$tmp/planted/skills/universal/orchestrate/assets/lane-brief.md"
+printf '\nThe gate is `task verify`, and `task verify:skills` checks the links.\n' >>"$tmp/planted/agents/implementer.md"
+possible_starts "$tmp/planted" >"$tmp/starts.planted"
+diff "$tmp/starts.expected" "$tmp/starts.planted" >"$tmp/starts.diff" && fail "the scan missed every planted direct start"
+for planted in '> script skills/universal/planted/assets/run.mjs|2' '> script skills/universal/planted/assets/run.sh|6' \
+    '> script skills/universal/review/assets/round-push.sh|3' '> text skills/universal/implement/SKILL.md|2' \
+    '> text skills/universal/orchestrate/assets/cloud-lane-brief.md|1' '> text skills/universal/orchestrate/assets/lane-brief.md|1'; do
+    grep -qxF "$planted" "$tmp/starts.diff" || fail "the scan did not report '$planted': $(cat "$tmp/starts.diff")"
+done
+[ "$(grep -c '^>' "$tmp/starts.diff")" -eq 6 ] ||
+    fail "the scan took a comment, a light gate or a sentence that names the gate for a start: $(cat "$tmp/starts.diff")"
+pass "every line that could start a heavy gate with task has its reason, and the scan lists such a line in any form"
+
+# How a gate starts is stated once, in the support skill, and the other texts
+# point there. The texts name the one command of a counted gate, send the
+# reader to the runner's last line and to status, and keep none of the options
+# that a counted gate once took.
+support_skill="$repo_root/ai/skills/universal/dev-flow-support/SKILL.md"
+starting="$(awk '/^## Starting a gate$/ { inside = 1; next } /^## / { inside = 0 } inside { print }' "$support_skill")"
+[ -n "$starting" ] || fail "the support skill has no section on starting a gate"
+for stated in 'node <support-dir>/gate-runner.mjs run <gate>' 'node <runner> run <gate> --record <record directory>' \
+    'gate-runner.mjs status --record <record directory>' 'gate-runner.mjs reopen --record <record directory>' \
+    "The runner's last line says how a counted run ended" 'but its attempt does not read as green' \
+    "--spent-budget-permission '<the operator's instruction>'" 'No record is edited and no command raises a budget'; do
+    grep -qF -- "$stated" <<<"$starting" || fail "the section on starting a gate does not give: $stated"
+done
+for text in skills/universal/implement/SKILL.md skills/universal/integrate/SKILL.md skills/universal/orchestrate/SKILL.md \
+    skills/universal/implement/assets/implementer-brief.md skills/universal/orchestrate/assets/lane-brief.md \
+    skills/universal/orchestrate/assets/cloud-lane-brief.md skills/universal/orchestrate/references/cloud-lanes.md agents/implementer.md; do
+    grep -qF 'Starting a gate' "$repo_root/ai/$text" || fail "$text does not point to the section on starting a gate"
+    # A gate that is started with nohup still gets a hangup from the runner,
+    # and that can cost an issue its only attempt.
+    if grep -qE '(^|[^A-Za-z])nohup ' "$repo_root/ai/$text"; then fail "$text starts a gate with nohup"; fi
+done
+for text in "$support_skill" "$repo_root/ai/skills/universal/orchestrate/SKILL.md" "$repo_root/ai/skills/universal/review/SKILL.md" \
+    "$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md"; do
+    if grep -qE -- '--budget|--slate-file|--ceiling|--gate-slate|DEVFLOW_GATE_POLICY|(gate-runner\.mjs|push-fix-round\.sh)[^|]*--issue|--issue <n> --record' "$text"; then
+        fail "${text#"$repo_root"/} still names an option that a counted gate no longer takes"
+    fi
+done
+# Nothing in the tree changes from the start of the command until the runner
+# has ended: the skill and the brief say so in these words, not "while it waits".
+for text in "$support_skill" "$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md"; do
+    grep -qF 'until the runner has ended' <(tr '\n' ' ' <"$text") || fail "${text#"$repo_root"/} does not say that the tree stays as it is until the runner has ended"
+done
+# The usage example of the marker script compares HEAD with the gated commit
+# after the gate, before the marker, as the recipes of the integrate skill do.
+grep -qF '[ "$(git rev-parse HEAD)" = "$sha" ]' "$repo_root/ai/skills/universal/integrate/assets/require-marker.sh" ||
+    fail "the usage example of require-marker.sh writes the marker without comparing HEAD with the gated commit"
+# A lane in a sandbox: the brief and the section say which route there is.
+for text in "$support_skill" "$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md"; do
+    grep -qF 'outside the sandbox' <(tr '\n' ' ' <"$text") || fail "${text#"$repo_root"/} does not say what a lane in a sandbox does"
+done
+# What a lane does when only one of the two values is set: the same command.
+grep -qF 'a value that is not set bounds nothing' <(tr '\n' ' ' <<<"$starting") || fail "the section on starting a gate does not say what a value that is not set means"
+grep -qF 'not set bounds nothing' <(tr '\n' ' ' <"$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md") || fail "the lane brief does not say what a value that is not set means"
+# Inside a run nobody is sent to the plain command, and the recipes of the
+# integrate skill name the runner that the section defines, not the skills' own copy.
+if grep -qF 'or else the plain one' "$repo_root/ai/agents/implementer.md"; then fail "the agent file sends work inside a run to the plain command"; fi
+grep -qF 'is a gap to report' "$repo_root/ai/agents/implementer.md" || fail "the agent file does not say what a brief without the command is"
+if grep -qF '<support-dir>/gate-runner.mjs run verify' "$repo_root/ai/skills/universal/integrate/SKILL.md"; then fail "the integrate skill's recipes name the skills' own copy of the runner"; fi
+grep -qF '`<runner>` is the gate runner' <<<"$starting" || fail "the section on starting a gate does not say which runner <runner> is"
+# The brief points to the table of endings and keeps none of its own.
+if grep -qE '\b12[45]\b' "$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md"; then fail "the lane brief explains the runner's endings itself"; fi
+pass "how a gate starts is stated once, with the one command of a counted gate, and the other texts point to it"
 
 echo "test-gate-runner: all cases passed"

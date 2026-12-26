@@ -93,9 +93,36 @@ Usage:
     --against REF --closure-base SHA \
     --policy FILE --devflow-policy-script FILE \
     --gitleaks-script FILE --gitleaks-config FILE \
+    --gate-runner-script FILE \
     [--rigor LEVEL] [--strategy NAME] \
     [--registry FILE] [--task-targets FILE] [--taskfile-dir DIR] \
+    --run-record DIR [--spent-budget-permission TEXT] \
     [-c NAME=VALUE]...
+
+The policy's full gate is its round_code target. Whenever that is the target
+push runs, also for a docs diff, push starts it through --gate-runner-script:
+the closure's copy of dev-flow-support's gate-runner.mjs, beside
+--devflow-policy-script and verified against --closure-base like every other
+closure member. The runner waits until the machine has room.
+
+--run-record DIR is the record directory of the run this push belongs to.
+Every push has one, and the full gate is always counted for the issue of
+that run: the runner reads the full gate, the budget of full gate runs
+([rounds.*].full_gate_runs) and the branch from DIR, and the issue and the
+slate's ceiling ([gates].max_concurrent_full_gates) from the slate's plan,
+and ends 0 only
+when the attempt it wrote reads as green. Before any gate, for every diff,
+push refuses when DIR names another full gate than the merge base's policy,
+or another branch than the one that is pushed.
+
+When the budget is spent, push refuses and never runs the full gate. Only
+with --spent-budget-permission TEXT, the operator's instruction in words, and
+only after a green last full gate on a commit of this push with no merge
+after it, it runs round_docs (where that is another target) and the secret
+scan, and prints `ROUND-LIGHT-<sha>: ...` with the gate it ran, the commit of
+the last full gate and TEXT. It runs no targeted tests and cannot tell
+whether required CI will run the full gate on that commit: both stay the
+caller's.
 
 preflight is read-only, identical to the older gauntlet helper: it requires
 the forge to report push permission and prints the remote branch's current
@@ -287,6 +314,10 @@ task_targets=
 taskfile_dir=
 rigor=
 strategy=
+gate_runner_script=
+run_record=
+spent_budget_permission=
+permission_given=0
 want_json=0
 git_args=()
 git_arg_count=0
@@ -387,6 +418,22 @@ while [ "$#" -gt 0 ]; do
     --strategy)
         [ "$#" -ge 2 ] || die_usage "--strategy needs a value"
         strategy=$2
+        shift 2
+        ;;
+    --gate-runner-script)
+        [ "$#" -ge 2 ] || die_usage "--gate-runner-script needs a value"
+        gate_runner_script=$2
+        shift 2
+        ;;
+    --run-record)
+        [ "$#" -ge 2 ] || die_usage "--run-record needs a value"
+        run_record=$2
+        shift 2
+        ;;
+    --spent-budget-permission)
+        [ "$#" -ge 2 ] || die_usage "--spent-budget-permission needs a value"
+        spent_budget_permission=$2
+        permission_given=1
         shift 2
         ;;
     --json)
@@ -966,7 +1013,8 @@ if [ "$mode" = preflight ]; then
     # (Codex cloud review, confirmed).
     { [ -z "$sha$expect$against$closure_base$policy$devflow_policy_script" ] &&
         [ -z "$gitleaks_script$gitleaks_config$registry$task_targets$taskfile_dir" ] &&
-        [ -z "$rigor$strategy" ] && [ "$want_json" -eq 0 ]; } ||
+        [ -z "$rigor$strategy" ] && [ "$want_json" -eq 0 ] &&
+        [ -z "$gate_runner_script$run_record" ] && [ "$permission_given" -eq 0 ]; } ||
         die_usage "plan/push-only arguments are not valid in preflight mode"
     [ -n "$remote" ] || die_usage "--remote is required"
     [ -n "$branch" ] || die_usage "--branch is required"
@@ -1015,6 +1063,8 @@ if [ "$mode" = plan ]; then
     # preflight/push-only options are rejected the same way preflight
     # rejects plan/push-only ones (Codex cloud review, confirmed).
     [ -z "$remote$branch$host$repo$expect$gitleaks_script$gitleaks_config" ] ||
+        die_usage "preflight/push-only arguments are not valid in plan mode"
+    { [ -z "$gate_runner_script$run_record" ] && [ "$permission_given" -eq 0 ]; } ||
         die_usage "preflight/push-only arguments are not valid in plan mode"
     [ -n "$against" ] || die_usage "plan requires --against"
     require_against_is_ref
@@ -1082,6 +1132,17 @@ require_closure_base_is_full_sha
 [ -n "$devflow_policy_script" ] || die_usage "push requires --devflow-policy-script"
 [ -n "$gitleaks_script" ] || die_usage "push requires --gitleaks-script"
 [ -n "$gitleaks_config" ] || die_usage "push requires --gitleaks-config"
+[ -n "$gate_runner_script" ] || die_usage "push requires --gate-runner-script"
+# Every push is the push of a run: there is no uncounted way through here.
+[ -n "$run_record" ] || die_usage "push requires --run-record"
+# The permission is repeated in the evidence line: one line of text that says something.
+if [ "$permission_given" -eq 1 ]; then
+    case "$spent_budget_permission" in
+    *[[:cntrl:]]*) die_usage "--spent-budget-permission must be one line of text" ;;
+    *[[:graph:]]*) ;;
+    *) die_usage "--spent-budget-permission needs the operator's instruction in words" ;;
+    esac
+fi
 
 # --branch only shapes the destination refspec; nothing above ties it to
 # what is actually checked out. A stale or mistyped --branch main in a
@@ -1158,6 +1219,16 @@ verify_closure_member "$devflow_policy_script" "$devflow_policy_canonical"
 # directory at --closure-base rather than a fixed `scripts/lib/` guess.
 verify_closure_member "$(dirname "$devflow_policy_script")/lib/toml-lite.mjs" \
     "$(dirname "$devflow_policy_canonical")/lib/toml-lite.mjs"
+# The gate runner (harmon-devkit#2541) is the merge base's copy too: a branch
+# may not supply the program that admits and counts its own gate. It imports
+# the policy reader and its own library by relative path, so it has to sit
+# beside the reader that was verified just above, and both files are checked
+# against that same directory at --closure-base.
+[ "$(cd "$(dirname "$gate_runner_script")" 2>/dev/null && pwd -P)" = "$(cd "$(dirname "$devflow_policy_script")" && pwd -P)" ] ||
+    refuse "--gate-runner-script is not beside --devflow-policy-script, so the reader it imports is not the verified one"
+verify_closure_member "$gate_runner_script" "$(dirname "$devflow_policy_canonical")/gate-runner.mjs"
+verify_closure_member "$(dirname "$gate_runner_script")/lib/gate-ledger.mjs" \
+    "$(dirname "$devflow_policy_canonical")/lib/gate-ledger.mjs"
 [ -z "$registry" ] || verify_closure_member "$registry" "agent-registry.json"
 rm -f "$closure_verify_tmp"
 
@@ -1173,6 +1244,21 @@ resolve_policy
 jq -r '.gates.docs_only_paths[]' <<<"$resolved_json" >"$patterns_file"
 diff_class="$(classify_diff "$patterns_file" "$paths_file")"
 required_target="$(required_target_for "$diff_class")"
+
+# The run's record and the merge base's policy have to name the same full
+# gate, and the record the branch that is pushed, for every diff and before
+# any gate runs: the runner counts the record's, and this push is gated on
+# the merge base's. What the attempts of
+# the run's issue say is read here as JSON, once: a gate may exit with any
+# status, so no status of the runner is ever taken for "the budget is spent".
+full_target="$(required_target_for code)"
+attempts="$(node "$gate_runner_script" status --record "$run_record" --json)" ||
+    refuse "the full gate attempts of this run could not be read from --run-record; the operator decides how this fix is pushed"
+[ "$(jq -r '.full_gate' <<<"$attempts")" = "$full_target" ] ||
+    refuse "the run's record names another full gate ($(jq -r '.full_gate' <<<"$attempts")) than the merge base's policy (${full_target})"
+[ "$(jq -r '.branch' <<<"$attempts")" = "$branch" ] ||
+    refuse "the run's record names another branch ($(jq -r '.branch' <<<"$attempts")) than the one that is pushed (${branch})"
+issue="$(jq -r '.issue' <<<"$attempts")"
 
 # The push destination and its transport settings are snapshotted BEFORE
 # the gate runs, not only afterward: `task "$required_target"` right
@@ -1218,8 +1304,71 @@ transport_before="$(transport_fingerprint "$push_url")"
 # nothing captured left to leak or to clean up.
 # env -u GIT_NO_REPLACE_OBJECTS so the gate target never inherits this
 # script's replace-ref suppression (harmon-devkit#1310).
-if ! env -u GIT_NO_REPLACE_OBJECTS task "$required_target"; then
-    refuse "required target '${required_target}' failed"
+#
+# The policy's full gate is its round_code target, and it starts through the
+# merge base's gate runner (harmon-devkit#2541), whatever diff class selected
+# it: a policy may name the same target for docs. It is counted for the issue
+# of the run: the runner reads everything from the run's record and ends 0
+# only when the attempt it wrote then reads as green. Any other target is
+# light and starts as before.
+gate_target=$required_target
+light_evidence=
+if [ "$required_target" = "$full_target" ]; then
+    attempts_reason="$(jq -r '.reason' <<<"$attempts")"
+    case "$(jq -r '.state' <<<"$attempts")" in
+    available) ;;
+    spent-green)
+        # AGENTS.md: once the budget is spent a broker push keeps the full
+        # gate or stops and asks, unless an attributable operator instruction
+        # says how the fix is pushed. This broker never runs the full gate
+        # over the budget, so it stops, unless the caller states that
+        # instruction in words. Then, and only under the conditions below, it
+        # runs the lighter gate, and its evidence repeats the words.
+        last_green="$(jq -r '.last.commit' <<<"$attempts")"
+        round_docs="$(required_target_for docs)"
+        [ "$permission_given" -eq 1 ] ||
+            refuse "${issue}: ${attempts_reason}. A push over a spent budget needs the operator's instruction, stated with --spent-budget-permission"
+        [ "$round_docs" != "$full_target" ] ||
+            refuse "${issue}: ${attempts_reason}, and the policy names the full gate as its lighter gate too; the operator decides how this fix is pushed"
+        git merge-base --is-ancestor "$last_green" "$resolved" 2>/dev/null ||
+            refuse "${issue}: ${attempts_reason}, but that commit is not part of what is pushed; the operator decides how this fix is pushed"
+        merges="$(git rev-list --min-parents=2 "${last_green}..${resolved}")" ||
+            refuse "the commits since the last full gate could not be listed"
+        [ -z "$merges" ] ||
+            refuse "${issue}: ${attempts_reason}, and a merge came after it; a merge keeps the full gate, so the operator decides how this fix is pushed"
+        gate_target=$round_docs
+        light_evidence="full gate budget spent for ${issue} ($(jq -r '.budget' <<<"$attempts")); last full gate green on ${last_green}; ran ${round_docs} in place of ${full_target}; permitted by: ${spent_budget_permission}"
+        ;;
+    running)
+        refuse "${issue}: ${attempts_reason}; push when that gate has ended"
+        ;;
+    *)
+        refuse "${issue}: ${attempts_reason}. No lighter gate clears this; the operator decides how this fix is pushed"
+        ;;
+    esac
+fi
+gate_rc=0
+if [ "$gate_target" = "$full_target" ]; then
+    env -u GIT_NO_REPLACE_OBJECTS node "$gate_runner_script" run "$gate_target" --record "$run_record" || gate_rc=$?
+else
+    env -u GIT_NO_REPLACE_OBJECTS task "$gate_target" || gate_rc=$?
+fi
+if [ "$gate_rc" -ne 0 ]; then
+    # For the full gate the runner's own reason is repeated: how the attempt
+    # ended, or that its hold ran out before it started.
+    gate_reason=
+    if [ "$gate_target" = "$full_target" ]; then
+        gate_reason="; $(node "$gate_runner_script" status --record "$run_record" 2>/dev/null || echo "the attempts of ${issue} can no longer be read")"
+    fi
+    refuse "required target '${gate_target}' did not pass (exit ${gate_rc})${gate_reason}"
+fi
+# The lighter gate was allowed for the attempts as they were read above. They
+# are read again before anything is pushed: another attempt since then ends it.
+if [ -n "$light_evidence" ]; then
+    attempts_now="$(node "$gate_runner_script" status --record "$run_record" --json)" ||
+        refuse "the full gate attempts of this run could not be read again after the lighter gate"
+    [ "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts_now")" = "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts")" ] ||
+        refuse "${issue}: the attempts changed while the lighter gate ran ($(jq -r '.reason' <<<"$attempts_now")); the operator decides how this fix is pushed"
 fi
 
 # The scanner's own closure members are verified AGAIN here, immediately
@@ -1266,7 +1415,10 @@ fi
 # derived (Codex cloud review, confirmed; config spec "Merge-base
 # resolution SHALL determine gate policy" binds the marker to "the exact
 # head and diff class", not to the target alone).
-printf 'ROUND-GREEN-%s-%s-%s\n' "$resolved" "$required_target" "$diff_class"
+printf 'ROUND-GREEN-%s-%s-%s\n' "$resolved" "$gate_target" "$diff_class"
+# A lighter gate that stood in for the full gate says so, with the words of
+# the permission, the gate it ran and the commit of the last full gate.
+[ -z "$light_evidence" ] || printf 'ROUND-LIGHT-%s: %s\n' "$resolved" "$light_evidence"
 
 head_sha="$(git rev-parse HEAD)"
 [ "$head_sha" = "$resolved" ] ||
