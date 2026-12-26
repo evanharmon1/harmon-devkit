@@ -38,10 +38,10 @@ reader rejected. The refusal is the correct answer for a repository in state 1.
 
 A newer reader may refuse what the pinned one accepts. Before advancing the pin,
 ask the **target** release's reader about every level (it accepts no other
-`rigor_order`): at the repository root, with `target` set to that release, run
+`rigor_order`), at the repository root, with that release in the first line:
 
 ```sh
-target=v0.86.0
+target=vX.Y.Z
 reader_dir="$(mktemp -d)"
 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$target" \
   https://github.com/evanharmon1/harmon-devkit "$reader_dir" &&
@@ -53,11 +53,11 @@ done
 rm -rf "$reader_dir"
 ```
 
-After a successful clone, no output means all resolve. Exit 1 is a refusal that
-names the value: fix the policy first. A level the policy does not define also
-exits 1 (`has no [rigor.<level>] table`): no refusal unless `default_rigor` names
-it. Exit 2: an input was not read (no `agent-registry.json`, or a syntax error).
-Exit 3: a check was not made; a valid version 3 policy does (unknown finder: 1).
+After a clone, no output means all resolve. Exit 1 is a refusal naming the value
+to fix first. An undefined level also exits 1 (`has no [rigor.<level>] table`):
+no refusal unless `default_rigor` or `[rigor.by_risk]` names it. Exit 2: an input
+was not read (no `agent-registry.json`, or a syntax error). Exit 3: no check was
+made; a valid version 3 policy exits 3, one with an unknown finder exits 1.
 
 ## The audit
 
