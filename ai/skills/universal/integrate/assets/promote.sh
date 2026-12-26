@@ -8,10 +8,10 @@
 # 14 remote state unknown after one undo; 15 ready command failed, undone.
 # 16 promotion precheck refused before mutation; 17 unrecorded non-draft promotion
 # (no mutation; caller uses unexplained-promotion reconciliation).
-# After mutation: at most ten network reads/writes (fingerprint contributes five):
-# 10 × 60s + 10 × 1s kill grace + two writer mutex waits × 15s = 640s.
+# After mutation: at most eleven network reads/writes (fingerprint contributes six):
+# 11 × 60s + 11 × 1s kill grace + two writer mutex waits × 15s = 701s.
 # The pre-mutation gate uses its own per-read limits. Callers must allow at least
-# 640s after it completes, plus gate/runtime overhead in the tool timeout.
+# 701s after it completes, plus gate/runtime overhead in the tool timeout.
 # A run killed before exit is exit 14
 # (remote state unknown), never a confirmed handoff. No read retries.
 # An exit-0 writer warning about incomplete active-pointer retirement is success.

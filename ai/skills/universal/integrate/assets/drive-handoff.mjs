@@ -434,6 +434,19 @@ async function main(o, bind, note) {
   // computed here from one read with the gate's own projections, so the value
   // this command's body edit must leave can be derived instead of read back.
   const gh = (...argv) => must(`gh ${argv[0]} ${argv.at(-1).slice(0, 60)}`, run('gh', argv)).stdout
+  // The gate's load_status_rules and its comment filter (harmon-devkit#1787).
+  const activityFilter = join(here, 'comment-activity.jq')
+  let statusRules
+  const loadStatusRules = (base) => {
+    if (!/^[0-9a-f]{40}$/.test(base ?? '')) return '[]'
+    const read = run('gh', ['api', `repos/${o.repo}/contents/agent-registry.json?ref=${base}`, '--jq', '.content'])
+    if (read.status !== 0) return '[]'
+    const loaded = run('jq', ['-c', '--arg', 'job', 'rules', '--argjson', 'rules', '[]', '-f', activityFilter], { input: Buffer.from(read.stdout, 'base64').toString('utf8') })
+    if (loaded.status !== 0) return '[]'
+    if (loaded.stdout.trim() !== 'null') return loaded.stdout.trim() || '[]'
+    process.stderr.write(`${tool}: status_comments in agent-registry.json at ${base} is malformed; every comment counts in full\n`)
+    return '[]'
+  }
   const surfaces = () => {
     const [owner, repository] = o.repo.split('/')
     const list = (path) => gh('api', '--paginate', '--slurp', `repos/${o.repo}/${path}`)
@@ -443,10 +456,11 @@ async function main(o, bind, note) {
     // after the last head check, the publish's own included, stops here.
     if (pr.head.sha !== result.head) stop(EXIT.stale, `the PR head is ${pr.head.sha}, not the result's head ${result.head}; collect again on the new head`)
     const comments = 'add // [] | map({id, u:.user.login, b:.body, t:.updated_at}) | sort_by(.id)'
+    statusRules ??= loadStatusRules(pr.base?.sha)
     // The four fingerprint lines that are not the title and body.
     return { title: pr.title, body: pr.body ?? '', lines: [
       project('-c', 'add // [] | map({id, u:.user.login, s:.state, b:.body, t:.submitted_at}) | sort_by(.id)', list(`pulls/${o.pr}/reviews`)),
-      project('-c', comments, list(`issues/${o.pr}/comments`)),
+      must('jq', run('jq', ['-c', '--arg', 'job', 'activity', '--argjson', 'rules', statusRules, '-f', activityFilter], { input: list(`issues/${o.pr}/comments`) })).stdout.trimEnd(),
       project('-c', comments, list(`pulls/${o.pr}/comments`)),
       project('-c', '[.[].data.repository.pullRequest.reviewThreads.nodes[]] | map({id, r:.isResolved}) | sort_by(.id)',
         gh('api', 'graphql', '--paginate', '--slurp', '-F', `owner=${owner}`, '-F', `name=${repository}`, '-F', `pr=${o.pr}`, '-f',

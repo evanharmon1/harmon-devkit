@@ -281,7 +281,11 @@ repos/*/branches/*/protection/required_status_checks)
     fi
     exit 0
     ;;
-repos/*/contents/agent-registry.json*) file=registry.b64 ;;
+repos/*/contents/agent-registry.json*)
+    # registry-<ref>.b64, when present, is the registry as of that ref.
+    file=registry.b64
+    [ ! -f "$GH_FIXTURES/registry-${endpoint##*ref=}.b64" ] || file="registry-${endpoint##*ref=}.b64"
+    ;;
 user) file=user.json ;;
 graphql)
     if [ -f "$GH_FIXTURES/threads.pages.json" ]; then
@@ -935,6 +939,7 @@ cp -R "${repo_root}/ai/skills/universal/dev-flow-support/assets" \
 cp "$gate" "${recheck_dir}/readiness-gate.sh"
 cp "${assets}/asset-freshness.sh" "${recheck_dir}/asset-freshness.sh"
 cp "${assets}/trusted-registry.sh" "${recheck_dir}/trusted-registry.sh"
+cp "${assets}/comment-activity.jq" "${recheck_dir}/comment-activity.jq"
 chmod +x "${recheck_dir}/readiness-gate.sh"
 # Challenge round 3, finding `challenge-r3-codex-adversarial-13` (confirmed
 # P2): a constant-exit stub cannot express a SEQUENCE, so the #508 recheck
@@ -1714,6 +1719,180 @@ check_watchdog "$fp_rc" fingerprint "$fp_out"
 standalone_fingerprint="$(printf '%s\n' "$fp_out" | tail -n 1 | jq -r '.fingerprint')"
 [ "$standalone_fingerprint" = "$first_fingerprint" ] ||
     fail "fingerprint subcommand disagrees with check's: $standalone_fingerprint vs $first_fingerprint"
+
+# harmon-devkit#1787: declared bot status spans. The bodies are real versions of
+# CodeRabbit's one comment on harmon-devkit#2616, #2618, #2619 and #2621,
+# numbered from 0 in edit order.
+echo "==> #1787: a declared status rewrite leaves the fingerprint unchanged; undeclared it moves"
+activity_fx="${source_root}/scripts/fixtures/comment-activity"
+activity_base="b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+activity_start='<!-- This is an auto-generated comment: skip review by coderabbit.ai -->'
+activity_end='<!-- end of auto-generated comment: skip review by coderabbit.ai -->'
+activity_edit=0
+write_defaults
+jq --arg base "$activity_base" '.base = {sha:$base}' "${fixtures}/pr.json" >"${fixtures}/pr.json.next"
+mv "${fixtures}/pr.json.next" "${fixtures}/pr.json"
+
+plain_registry() { base64 <"${repo_root}/agent-registry.json" >"${fixtures}/registry.b64"; }
+# declared_registry [JQ_FILTER] — the registry plus the CodeRabbit entry.
+declared_registry() {
+    jq -c --slurpfile add "$activity_fx/registry-status-comments.json" ". + \$add[0] | ${1:-.}" \
+        "${repo_root}/agent-registry.json" | base64 >"${fixtures}/registry.b64"
+}
+# version_file PR VERSION — one comment version as a file.
+version_file() {
+    jq -er --arg v "$2" '.versions[$v].body' "$activity_fx/pr-$1.json" >"${test_tmp}/activity-$1-$2.md"
+    printf '%s' "${test_tmp}/activity-$1-$2.md"
+}
+# top_comment BODY_FILE [ACTOR] — the PR's one top-level comment; each call is a later edit.
+top_comment() {
+    activity_edit=$((activity_edit + 1))
+    jq -cn --rawfile body "$1" --argjson actor "${2:-136622811}" --arg at "edit-$activity_edit" \
+        '[[{id:90,user:{id:$actor,login:"coderabbitai[bot]"},body:$body,updated_at:$at}]]' >"${fixtures}/top.pages.json"
+}
+activity() {
+    "$watchdog_bin" -k 5 "$watchdog_sec" "$gate" fingerprint --repo example/repo --pr 493 2>"${test_tmp}/activity.err" |
+        jq -er .fingerprint
+}
+# expect_activity same|moved LABEL BEFORE AFTER [ACTOR]
+expect_activity() {
+    local before after
+    top_comment "$3" "${5:-}"
+    before="$(activity)" || fail "#1787 $2: no fingerprint: $(cat "${test_tmp}/activity.err")"
+    top_comment "$4" "${5:-}"
+    after="$(activity)" || fail "#1787 $2: no fingerprint: $(cat "${test_tmp}/activity.err")"
+    case "$1" in
+    same) [ "$before" = "$after" ] || fail "#1787 $2: the fingerprint moved" ;;
+    moved) [ "$before" != "$after" ] || fail "#1787 $2: the fingerprint did not move" ;;
+    *) fail "#1787: unknown expectation $1" ;;
+    esac
+}
+
+# The four rewrites `gh pr ready` caused, the one a PR body edit caused
+# (harmon-devkit#2619 v7, which stopped the handoff driver) and a blank-line one.
+for pair in "2616 v7 v8" "2618 v9 v10" "2619 v8 v9" "2621 v8 v9" "2619 v6 v7" "2621 v7 v8"; do
+    read -r activity_pr before_version after_version <<<"$pair"
+    before_file="$(version_file "$activity_pr" "$before_version")"
+    after_file="$(version_file "$activity_pr" "$after_version")"
+    declared_registry
+    expect_activity same "$pair declared" "$before_file" "$after_file"
+    plain_registry
+    expect_activity moved "$pair undeclared" "$before_file" "$after_file"
+done
+
+echo "==> #1787: review content still moves it with the list declared"
+declared_registry
+v8="$(version_file 2621 v8)"
+v9="$(version_file 2621 v9)"
+expect_activity moved "findings appear" "$(version_file 2621 v2)" "$(version_file 2621 v3)"
+expect_activity moved "a refreshed assessment" "$(version_file 2621 v3)" "$(version_file 2621 v4)"
+# changed NAME SED_PROGRAM [BASE] — v9 (or BASE) with one edit, which must have applied.
+changed() {
+    sed "$2" "${3:-$v9}" >"${test_tmp}/activity-$1.md"
+    ! cmp -s "${3:-$v9}" "${test_tmp}/activity-$1.md" || fail "#1787 $1: the edit did not apply"
+    printf '%s' "${test_tmp}/activity-$1.md"
+}
+expect_activity moved "the risk level" "$v9" "$(changed level 's|Low</strong> · previous review|High</strong> · previous review|')"
+expect_activity moved "the architecture finding" "$v9" "$(changed architecture 's/Trivial · security/Major · security/')"
+expect_activity moved "text added outside every span" "$v9" "$(changed appended '$a\
+The rollback loses data.')"
+expect_activity moved "an unquoted line inside the block" \
+    "$(changed unquoted-a "s|^${activity_end}\$|The rollback loses data.\\
+&|")" \
+    "$(changed unquoted-b "s|^${activity_end}\$|The retry never stops.\\
+&|")"
+# v8 carries no block of its own: the finding sits inside the first of two pairs.
+expect_activity moved "a finding between a duplicated marker pair" \
+    "$(changed pair-a "\$a\\
+${activity_start}\\
+> The rollback loses data.\\
+${activity_end}\\
+${activity_start}\\
+${activity_end}" "$v8")" \
+    "$(changed pair-b "\$a\\
+${activity_start}\\
+> The retry never stops.\\
+${activity_end}\\
+${activity_start}\\
+${activity_end}" "$v8")"
+expect_activity moved "the same marker from another actor" "$v8" "$v9" 1
+printf 'Review skipped.\n' >"${test_tmp}/activity-unmarked.md"
+expect_activity moved "the same actor without the marker" "${test_tmp}/activity-unmarked.md" "${test_tmp}/activity-unmarked.md"
+top_comment "$v9"
+one_comment="$(activity)"
+jq -c '.[0] += [.[0][0] + {id:91}]' "${fixtures}/top.pages.json" >"${fixtures}/top.pages.json.next"
+mv "${fixtures}/top.pages.json.next" "${fixtures}/top.pages.json"
+[ "$(activity)" != "$one_comment" ] || fail "#1787: a new comment from the declared bot did not move the fingerprint"
+
+echo "==> #1787: the list is read at the PR's base commit, never at its head"
+declared_registry
+mv "${fixtures}/registry.b64" "${fixtures}/registry-${head_sha}.b64"
+plain_registry
+: >"$log"
+expect_activity moved "a list only the head carries" "$v8" "$v9"
+grep -Fq "contents/agent-registry.json?ref=${activity_base}" "$log" || fail "#1787: the registry was not read at the base commit"
+! grep -Fq "contents/agent-registry.json?ref=${head_sha}" "$log" || fail "#1787: the registry was read at the head"
+rm -f "${fixtures}/registry-${head_sha}.b64"
+
+echo "==> #1787: no key, no registry, a failed read or a malformed entry give today's bytes"
+top_comment "$v9"
+# Today's derivation, spelled out: title and body, then reviews, top-level
+# comments, inline comments and threads.
+todays="$(printf '%s\n' "$(jq -cS '{title,body}' "${fixtures}/pr.json")" '[]' \
+    "$(jq -c 'add // [] | map({id, u:.user.login, b:.body, t:.updated_at}) | sort_by(.id)' "${fixtures}/top.pages.json")" \
+    '[]' '[]' | if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi)"
+todays="${todays%% *}"
+# todays_bytes LABEL MESSAGES — and how many times the malformed list was named.
+todays_bytes() {
+    local got said
+    got="$(activity)" || fail "#1787 $1: no fingerprint: $(cat "${test_tmp}/activity.err")"
+    [ "$got" = "$todays" ] || fail "#1787 $1: not today's fingerprint"
+    said="$(grep -c 'status_comments .* is malformed' "${test_tmp}/activity.err" || :)"
+    [ "$said" = "$2" ] || fail "#1787 $1: the malformed list was named $said times, expected $2"
+}
+plain_registry
+todays_bytes "no key" 0
+printf '%s\n' 'contents/agent-registry.json' >"${fixtures}/fail-endpoint"
+declared_registry
+todays_bytes "a failed read" 0
+rm -f "${fixtures}/fail-endpoint"
+printf 'not a registry\n' | base64 >"${fixtures}/registry.b64"
+todays_bytes "an unreadable registry" 0
+rm -f "${fixtures}/registry.b64"
+todays_bytes "no registry" 0
+declared_registry 'del(.status_comments[0].blocks, .status_comments[0].line_tails)'
+todays_bytes "an entry that declares no span" 0
+for malformed in \
+    '.status_comments[0].actor_id = 136622811' \
+    '.status_comments[0].actor_id = "coderabbitai[bot]"' \
+    '.status_comments[0].marker = ""' \
+    '.status_comments[0].blocks[0].start = ""' \
+    '.status_comments[0].blocks[0].end = ""' \
+    '.status_comments[0].line_tails[0].prefix = "<strong"' \
+    '.status_comments[0].line_tails[0].from = ""' \
+    '.status_comments[0].block = []' \
+    '.status_comments = {}' \
+    '.status_comments += [{actor_id: "2"}]'; do
+    declared_registry "$malformed"
+    todays_bytes "malformed: $malformed" 1
+done
+
+echo "==> #1787: the check agrees with the subcommand, and names a malformed list once"
+# A check computes the fingerprint twice and reads the list once.
+for activity_list in '.' '.status_comments[0].marker = ""'; do
+    write_defaults
+    jq --arg base "$activity_base" '.base = {sha:$base}' "${fixtures}/pr.json" >"${fixtures}/pr.json.next"
+    mv "${fixtures}/pr.json.next" "${fixtures}/pr.json"
+    declared_registry "$activity_list"
+    top_comment "$v9"
+    run_gate
+    assert_gate 0 pass ready
+    checked="$(gate_field fingerprint)"
+    [ "$checked" = "$(activity)" ] || fail "#1787: check and fingerprint disagree with the list $activity_list"
+    [ "$(grep -c 'contents/agent-registry.json' "$log")" = 2 ] || fail "#1787: the list was not read exactly once per process"
+done
+[ "$(grep -c 'status_comments .* is malformed' <<<"$gate_out")" = 1 ] || fail "#1787: check named the malformed list other than once: $gate_out"
+rm -f "${fixtures}/registry.b64"
 
 echo "==> BLOCKED mergeStateStatus and REVIEW_REQUIRED are promotable (never require CLEAN)"
 # The defaults above already pin BLOCKED + REVIEW_REQUIRED; this case exists
@@ -6844,6 +7023,7 @@ mkdir -p "${fresh_repo}/integrate/assets" "${fresh_repo}/dev-flow-support"
 cp "$gate" "$fresh_gate"
 cp "${assets}/asset-freshness.sh" "${fresh_repo}/integrate/assets/asset-freshness.sh"
 cp "${assets}/trusted-registry.sh" "${fresh_repo}/integrate/assets/trusted-registry.sh"
+cp "${assets}/comment-activity.jq" "${fresh_repo}/integrate/assets/comment-activity.jq"
 cp -R "${repo_root}/ai/skills/universal/dev-flow-support/assets" \
     "${fresh_repo}/dev-flow-support/"
 git init -q "$fresh_repo"

@@ -843,15 +843,35 @@ fetch_review_threads() {
         indeterminate fetch-failed "cannot fetch review-thread resolution"
 }
 
+# Declared bot status spans (harmon-devkit#1787), read once from the registry at
+# the PR's base commit, so the change under review cannot declare its own.
+# Anything short of a well-formed list leaves every comment counted in full.
+comment_activity="$script_dir/comment-activity.jq"
+status_rules=
+
+load_status_rules() {
+    local base encoded loaded
+    status_rules='[]'
+    base="$(jq -r '.base.sha // empty' <<<"$fp_pr")" && valid_sha "$base" || return 0
+    encoded="$(run_gh api "repos/$repo/contents/agent-registry.json?ref=$base" --jq .content 2>/dev/null)" || return 0
+    loaded="$(base64 -d <<<"$encoded" 2>/dev/null |
+        jq -c --arg job rules --argjson rules '[]' -f "$comment_activity" 2>/dev/null)" || return 0
+    if [ "$loaded" = null ]; then
+        echo "readiness-gate: status_comments in agent-registry.json at $base is malformed; every comment counts in full" >&2
+        return 0
+    fi
+    status_rules="${loaded:-[]}"
+}
+
 compute_fingerprint() {
+    [ -n "$status_rules" ] || load_status_rules
     c1="$(jq -cS '{title,body}' <<<"$fp_pr")" ||
         indeterminate malformed-data "PR object is not hashable"
     c2="$(jq -c 'add // [] | map({id, u:.user.login, s:.state, b:.body,
                                   t:.submitted_at}) | sort_by(.id)' \
         <<<"$fp_reviews")" ||
         indeterminate malformed-data "reviews payload is not hashable"
-    c3="$(jq -c 'add // [] | map({id, u:.user.login, b:.body, t:.updated_at})
-                 | sort_by(.id)' <<<"$fp_top")" ||
+    c3="$(jq -c --arg job activity --argjson rules "$status_rules" -f "$comment_activity" <<<"$fp_top")" ||
         indeterminate malformed-data "top-level comments are not hashable"
     c4="$(jq -c 'add // [] | map({id, u:.user.login, b:.body, t:.updated_at})
                  | sort_by(.id)' <<<"$fp_inline")" ||

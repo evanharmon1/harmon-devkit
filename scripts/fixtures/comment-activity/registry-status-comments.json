@@ -1,0 +1,20 @@
+{
+  "status_comments": [
+    {
+      "actor_id": "136622811",
+      "marker": "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->",
+      "blocks": [
+        {
+          "start": "<!-- This is an auto-generated comment: skip review by coderabbit.ai -->",
+          "end": "<!-- end of auto-generated comment: skip review by coderabbit.ai -->"
+        }
+      ],
+      "line_tails": [
+        {
+          "prefix": "<strong>Merge Risk:</strong>",
+          "from": " · "
+        }
+      ]
+    }
+  ]
+}

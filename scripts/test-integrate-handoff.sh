@@ -108,6 +108,11 @@ if (a[0] === 'pr' && a[1] === 'ready') {
   out(write(op, () => {
     d.pr.isDraft = isUndo
     if (!isUndo && process.env.STUB_GH_READY_MISMATCH) d.pr.headRefOid = process.env.STUB_GH_READY_MISMATCH
+    if (!isUndo && process.env.STUB_GH_READY_COMMENT) {
+      // A bot that rewrites its rolling comment on the ready event.
+      const body = fs.readFileSync(process.env.STUB_GH_READY_COMMENT, 'utf8')
+      for (const comment of d.comments[d.pr.number] || []) if (comment.user.id === 136622811) Object.assign(comment, { body, updated_at: '2026-01-02T00:00:00Z' })
+    }
     return ''
   }))
 }
@@ -549,6 +554,52 @@ const receiptedCycle = expect(y.drive(cycled, ['--codex-state', codexState, '--c
 assert.deepEqual([refs(receiptedCycle, 'record'), refs(receiptedCycle, 'review'), refs(receiptedCycle, 'receipt')], [['integrator-pass 1'], ['codex-cloud cycle 1'], ['integration-r1-integrator']])
 assert.deepEqual(y.effects(), { ...NONE, receipts: 1, edits: 1 })
 console.log('PASS: a result with a real recorded Codex cycle is receipted through --codex-state and reaches progress')
+
+// 0b. harmon-devkit#1787: declared bot status spans. Real versions of the
+// comment on harmon-devkit#2621; v8 -> v9 is the rewrite `gh pr ready` caused.
+{
+  const fixtures = join(source, 'scripts/fixtures/comment-activity')
+  const { status_comments } = read(join(fixtures, 'registry-status-comments.json'))
+  const rolling = read(join(fixtures, 'pr-2621.json')).versions
+  const botComment = (version, body = rolling[version].body) =>
+    ({ id: 90, user: { id: 136622811, login: 'coderabbitai[bot]' }, body, created_at: rolling.v2.edited_at, updated_at: rolling[version].edited_at })
+  const withComment = (declared = true) => {
+    const fx = fixture()
+    fx.edit((d) => {
+      if (declared) d.registry = Buffer.from(JSON.stringify({ ...registry, status_comments })).toString('base64')
+      d.comments[fx.PR] = [botComment('v8')]
+    })
+    return fx
+  }
+  const readyRewrite = join(tmp, 'ready-rewrite.md')
+  writeFileSync(readyRewrite, rolling.v9.body)
+
+  const kept = withComment()
+  const keptResult = kept.result('collection-clean-stable-head')
+  const held = kept.activity()
+  kept.edit((d) => { d.comments[kept.PR] = [botComment('v9')] })
+  assert.equal(kept.activity(), held, 'the gate holds its value over the status rewrite')
+  expect(kept.drive(keptResult), 0, 'progress', 'a declared status rewrite between the snapshot and the handoff')
+
+  const found = withComment()
+  const foundResult = found.result('collection-clean-stable-head')
+  found.edit((d) => { d.comments[found.PR] = [botComment('v9', `${rolling.v9.body}\nThe rollback loses data.\n`)] })
+  const stale = expect(found.drive(foundResult), 14, 'terminal-blocker', 'review content added to the declared comment')
+  assert.ok(JSON.stringify(stale.outcome).includes(`review activity is ${found.activity()}, not`), 'the driver and the gate derive the same value')
+
+  const ready = withComment()
+  const readyResult = ready.result('collection-clean-stable-head')
+  expect(ready.drive(readyResult, ['--promote'], { STUB_GH_READY_COMMENT: readyRewrite }), 20, 'handoff-complete', 'the rewrite gh pr ready causes does not undo the promotion')
+  assert.equal(ready.github().comments[ready.PR].find((comment) => comment.id === 90).body, rolling.v9.body, 'the rewrite landed')
+  assert.equal(ready.writeCount('ready-undo'), 0)
+
+  const plain = withComment(false)
+  const plainResult = plain.result('collection-clean-stable-head')
+  const undone = plain.drive(plainResult, ['--promote'], { STUB_GH_READY_COMMENT: readyRewrite })
+  assert.notEqual(undone.status, 20, `${undone.stdout}${undone.stderr}`)
+  assert.equal(plain.writeCount('ready-undo'), 1, 'without the declaration the same rewrite still undoes the promotion')
+}
+console.log('PASS: a declared status rewrite holds through gate, driver and promotion; review content still counts; undeclared is unchanged')
 
 // 1. Stops that write nothing. Each row is one result or one live condition.
 const f = fixture()
