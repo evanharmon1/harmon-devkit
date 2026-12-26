@@ -900,7 +900,7 @@ cr_accepted() { # CASE BASE-TREE RESULT-TREE
     [ "$(cat "$dir/rc")" -eq 0 ] || fail "coderabbit $1: exit $(cat "$dir/rc"): $(cat "$dir/err")"
     grep -Fqx "SEEN-TREES $2 $3 " "$dir/err" || fail "coderabbit $1: the tool was not given $2 and $3: $(cat "$dir/err")"
     grep -Fqx 'SEEN-COMMITS 2 REMOTES 0' "$dir/err" || fail "coderabbit $1: the tool saw more than the scope: $(cat "$dir/err")"
-    grep -Eqx 'SEEN-ARGS review --agent --fresh --committed --base-commit [0-9a-f]{40}' "$dir/err" ||
+    grep -Eqx 'SEEN-ARGS review --agent --fresh --committed --base-commit [0-9a-f]{40,64}' "$dir/err" ||
         fail "coderabbit $1: another call than the one form: $(cat "$dir/err")"
     grep -Fq "base tree $2 and result tree $3" "$dir/out" || fail "coderabbit $1: the report does not name the trees: $(cat "$dir/out")"
 }
@@ -934,11 +934,12 @@ cr_state() {
 }
 
 # What the working tree would be as a commit, from a copy of the repository.
-cr_worktree_tree() {
-    rm -rf "$tmp/cr-copy"
-    cp -Rp "$cr" "$tmp/cr-copy"
-    git -C "$tmp/cr-copy" add -A
-    git -C "$tmp/cr-copy" write-tree
+cr_worktree_tree() { # [NAME] — of the copy, where another one is in use
+    local copy="$tmp/cr-copy${1:+-$1}"
+    rm -rf "$copy"
+    cp -Rp "$cr" "$copy"
+    git -C "$copy" add -A
+    git -C "$copy" write-tree
 }
 cr_dirty
 printf 'staged although ignored\n' >"$cr/forced.md"
@@ -952,8 +953,9 @@ cr_forced="$(cr_answer forced clean '.[-1].reviewedFiles += ["forced.md"]')"
 cr_state >"$tmp/cr-before"
 cr_run uncommitted 0 "$cr_forced" : --uncommitted
 cr_run no-flag 0 "$(cr_answer both clean '.[-1].reviewedFiles += ["forced.md", "calc.py"]')" : &
-# As from a git hook: the caller's own repository is in the environment.
-GIT_DIR="$cr/.git" GIT_WORK_TREE="$cr" GIT_INDEX_FILE="$cr/.git/index" cr_run base 0 "$cr_answers/finding.jsonl" : --base main &
+# As from a git hook: the caller's own repository is in the environment. So is
+# another object format than the one the repository has.
+GIT_DEFAULT_HASH=sha256 GIT_DIR="$cr/.git" GIT_WORK_TREE="$cr" GIT_INDEX_FILE="$cr/.git/index" cr_run base 0 "$cr_answers/finding.jsonl" : --base main &
 cr_run skipped-text 0 "$(cr_answer skipped-text clean '.[-1] |= (.reviewedFiles |= . + ["forced.md"] - ["modified.md"] | .excludedBinaryFiles += ["modified.md"])')" : --uncommitted &
 cr_run commit 0 "$cr_answers/finding.jsonl" : --commit "$cr_topic" &
 cr_run root 0 "$(cr_named root "$(crg hash-object -t tree /dev/null)" "$cr_root")" : --commit "$cr_root" &
@@ -998,6 +1000,21 @@ critical z.py:1"
     jq -c --slurpfile names "$tmp/cr-many.json" 'if .type == "complete" then del(.excludedBinaryFiles) | .reviewedFiles = $names[0] else . end' \
         "$cr_answers/clean.jsonl" >"$tmp/cr-many.jsonl"
     cr_run names 0 "$tmp/cr-many.jsonl" : --uncommitted
+) &
+# A repository of the other object format.
+(
+    cr="$tmp/cr-sha256-repo"
+    git init -q -b main --object-format=sha256 "$cr"
+    crg config user.email fixture@example.invalid
+    crg config user.name 'Fixture Author'
+    cp -Rp "$tmp/cr-many/scripts" "$tmp/cr-many/agent-registry.json" "$cr/"
+    git -C "$tmp/cr-linked" show main:calc.py >"$cr/calc.py"
+    crg add -A
+    crg commit -qm 'test: base'
+    git -C "$tmp/cr-linked" show topic:calc.py >"$cr/calc.py"
+    cr_run sha256 0 "$cr_answers/finding.jsonl" : --uncommitted
+    crg rev-parse 'HEAD^{tree}' >"$tmp/cr-sha256-trees"
+    cr_worktree_tree sha256 >>"$tmp/cr-sha256-trees"
 ) &
 # The first bubblewrap that works here, also one the runner itself does not look for.
 cr_bwrap=
@@ -1429,6 +1446,7 @@ wait
 cr_reset
 cr_accepted names "$(crg rev-parse 'topic^{tree}')" "$(cat "$tmp/cr-many-tree")"
 [ "$(wc -c <"$tmp/cr-many.json")" -gt 131072 ] || fail "the list fits in one argument, so the case proves nothing"
+cr_accepted sha256 "$(head -1 "$tmp/cr-sha256-trees")" "$(tail -1 "$tmp/cr-sha256-trees")"
 ! grep -q '^critical' "$tmp/cr-names/out" || fail "a file name started a line of its own"
 
 echo "==> CodeRabbit: under bubblewrap, with the repository under the home directory"
@@ -1449,13 +1467,21 @@ echo "==> CodeRabbit: a moved tree, a changed scratch repository and a run witho
 printf '\n' >>"$cr/calc.py"
 export READONLY_SANDBOX_BWRAP=/nonexistent/bwrap
 mkdir "$tmp/cr-tmpdir"
-TMPDIR="$tmp/cr-tmpdir" cr_run tidy 0 "$cr_answers/finding.jsonl" : --uncommitted
+# While it runs, no other user of the machine can read what lies there.
+(umask 022 && TMPDIR="$tmp/cr-tmpdir" cr_run tidy 0 "$cr_answers/finding.jsonl" \
+    'find "$TMPDIR" -mindepth 1 -maxdepth 1 \( -perm -040 -o -perm -004 -o -perm -010 -o -perm -001 \) | sed "s/^/SEEN-OPEN /"
+    find "$TMPDIR" -mindepth 1 -maxdepth 1 | sed "s/^/SEEN-FILE /"' --uncommitted)
+! grep '^SEEN-OPEN' "$tmp/cr-tidy/err" || fail "files of a pass are open to other users"
+[ "$(grep -c '^SEEN-FILE' "$tmp/cr-tidy/err")" -ge 6 ] || fail "the case does not see the files: $(cat "$tmp/cr-tidy/err")"
 [ "$(cat "$tmp/cr-tidy/rc")" -eq 0 ] || fail "coderabbit tidy: $(cat "$tmp/cr-tidy/err")"
 TMPDIR="$tmp/cr-tmpdir" cr_run moved 0 "$cr_answers/finding.jsonl" "printf 'x\n' >>'$cr/calc.py'" --uncommitted
 cr_refused moved 'the working tree changed during the pass'
 [ -z "$(ls -A "$tmp/cr-tmpdir")" ] || fail "a pass left files behind: $(ls -A "$tmp/cr-tmpdir")"
 cr_run tampered 0 "$cr_answers/finding.jsonl" 'chmod u+w .git .git/config; git config coderabbit.baseBranch main' --base main &
 FINDER_REVIEW_TIMEOUT_SECONDS=1 cr_run endless 0 "$cr_answers/finding.jsonl" 'sleep 20' --base main &
+mkdir "$cr/ignored.md" # a relative place for temporary files, not part of the scope
+TMPDIR=ignored.md cr_run relative 0 "$cr_answers/finding.jsonl" : --base main &
+cr_run unended 1 "$cr_answers/finding.jsonl" 'printf "last words"' --base main &
 cr_run noisy 0 "$cr_answers/finding.jsonl" 'printf "a\\033[2Jb\\rc\\n"' --base main &
 # A process that the tool leaves behind must not hold a caller that reads a pipe.
 (
@@ -1465,6 +1491,9 @@ cr_run noisy 0 "$cr_answers/finding.jsonl" 'printf "a\\033[2Jb\\rc\\n"' --base m
     printf '%s\n%s\n' "$SECONDS" "$out" >"$tmp/cr-orphan/piped"
 ) &
 wait
+[ "$(cat "$tmp/cr-relative/rc")" -eq 0 ] || fail "a relative TMPDIR was refused: $(cat "$tmp/cr-relative/err")"
+grep -Fqx '    | last words' "$tmp/cr-unended/err-raw" && grep -q '^Refusing ' "$tmp/cr-unended/err-raw" ||
+    fail "a last message without a line end swallows the refusal: $(cat "$tmp/cr-unended/err-raw")"
 grep -Fqx '    | a [2Jb c' "$tmp/cr-noisy/err-raw" || fail "the tool's own messages are not cleaned: $(cat -v "$tmp/cr-noisy/err-raw")"
 [ "$(head -1 "$tmp/cr-orphan/piped")" -lt 50 ] || fail "a process that the tool left behind held the caller: $(cat "$tmp/cr-orphan/piped")"
 grep -Fq 'could open any path that you can' "$tmp/cr-orphan/piped" && ! grep -Fq 'pointer is the accepted residual' "$tmp/cr-orphan/piped" ||

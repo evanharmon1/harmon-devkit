@@ -980,6 +980,7 @@ coderabbit_report() {
             (.comment // "" | split("\n")[] | "  \(line)"))' "$1"
 }
 if [ "$TOOL" = coderabbit ]; then
+    umask 077 # the files beside the answer hold names and messages of the change
     held_answer="$(mktemp "${TMPDIR:-/tmp}/finder-answer.XXXXXX")" || exit 1
     range_base="$(sandbox_range_git rev-parse HEAD^)"
     range_configs=(.coderabbit.yaml .coderabbit.yml coderabbit.yaml coderabbit.yml .coderabbit.config.ts)
@@ -1005,7 +1006,7 @@ if [ "$TOOL" = coderabbit ]; then
     args=(review --agent --fresh --committed --base-commit "$range_base")
     sandbox_exec "$agent_timeout" -k 20 "$agent_limit" "$bin" "${args[@]}" >"$held_answer" 2>"$held_answer.err" </dev/null || finder_status=$?
     # From a file, so that a child that outlives the tool holds no pipe of the caller.
-    tr '\000-\011\013-\037\177' ' ' <"$held_answer.err" | sed 's/^/    | /' >&2
+    tr '\000-\011\013-\037\177' ' ' <"$held_answer.err" | awk '{ print "    | " $0 }' >&2
 elif [ "$TOOL" = agent ]; then
     if [ "${readonly_sandbox_degraded:-0}" = 1 ]; then
         # Without a mount namespace a link in the checkout reaches the host, and

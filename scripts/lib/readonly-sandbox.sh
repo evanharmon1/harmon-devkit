@@ -454,7 +454,7 @@ sandbox_range_git() {
 # one, no hook starts, and the index is a copy. The real one is copied once and
 # never given to a command that may write it.
 sandbox_source_git() {
-    GIT_INDEX_FILE="${sandbox_source_index:-$readonly_sandbox_dir.index}" GIT_NO_LAZY_FETCH=1 \
+    GIT_INDEX_FILE="${sandbox_source_index:-$readonly_sandbox_dir.index/copy}" GIT_NO_LAZY_FETCH=1 \
         GIT_OBJECT_DIRECTORY="$readonly_sandbox_dir/.git/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$sandbox_source_objects" \
         git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.splitIndex=false "$@"
 }
@@ -468,6 +468,7 @@ sandbox_create_range() {
     readonly_sandbox_degraded=0
     sandbox_resolve_bwrap || readonly_sandbox_degraded=1
     readonly_sandbox_dir="$(mktemp -d -t finder-readonly-XXXXXX)" || return 1
+    readonly_sandbox_dir="$(cd "$readonly_sandbox_dir" && pwd)" || return 1 # TMPDIR may be relative
     sandbox_fill_range "$@" && sandbox_seal || {
         echo "readonly-sandbox: could not build a scratch repository of the scope" >&2
         sandbox_cleanup
@@ -478,15 +479,17 @@ sandbox_fill_range() {
     local from to base head index sandbox_source_index="$readonly_sandbox_dir/.git/scope-index"
     sandbox_source_objects="$(git rev-parse --path-format=absolute --git-path objects)" &&
         from="$(git rev-parse --verify "$1^{tree}")" &&
-        sandbox_range_git init -q --template= || return 1
+        sandbox_range_git init -q --template= --object-format="$(git rev-parse --show-object-format)" || return 1
     if [ -n "${2:-}" ]; then
         to="$(git rev-parse --verify "$2^{tree}")" || return 1
     else
         # A copy of the index, because its flags hide local edits that must not leave
         # the machine; with its time, or git misses an edit made in the same second.
         index="$(git rev-parse --git-path index)"
-        [ ! -f "$index" ] || { cp -p "$index" "$readonly_sandbox_dir.index" &&
-            cp -p "$readonly_sandbox_dir.index" "$sandbox_source_index"; } || return 1
+        # In a directory of the user alone, because cp -p keeps the mode of the file.
+        mkdir -m 700 "$readonly_sandbox_dir.index" || return 1
+        [ ! -f "$index" ] || { cp -p "$index" "$readonly_sandbox_dir.index/copy" &&
+            cp -p "$readonly_sandbox_dir.index/copy" "$sandbox_source_index"; } || return 1
         sandbox_source_git add -A && to="$(sandbox_source_git write-tree)" || return 1
     fi
     printf '%s\n' "$from" "$to" | sandbox_source_git rev-list --objects --stdin |
