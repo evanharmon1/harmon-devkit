@@ -126,7 +126,6 @@ tasks:
       - task: test:meta-install
       - task: test:codex-review
       - task: test:integrate-codex
-      - task: test:integrate-handoff
       - task: test:integrate-marker
       - task: test:integrate-readiness
       - task: test:integrate-update-branch
@@ -513,6 +512,7 @@ tasks:
       - test:lane-watch
       - test:settle-wait
       - test:lane-launch-and-waits
+      - test:integrate-handoff
 
   test:gate-guard:
     desc: Fixture corpus for the gate-weakening detector (offline)
