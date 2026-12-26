@@ -10,6 +10,12 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_GRAFT_FILE
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 XDG_CONFIG_HOME=/dev/null
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
+# Nor may Git settings handed down in the environment, as in scripts/test-worktree.sh.
+count="${GIT_CONFIG_COUNT:-0}"
+case "$count" in '' | *[!0-9]*) count=0 ;; esac
+for ((i = 0; i < count; i++)); do unset "GIT_CONFIG_KEY_$i" "GIT_CONFIG_VALUE_$i"; done
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_ALTERNATE_OBJECT_DIRECTORIES
+export GIT_CONFIG_SYSTEM=/dev/null
 
 GATE_GUARD="$here/gate-guard.mjs" exec node --input-type=module <<'JS'
 import assert from 'node:assert/strict'
@@ -107,6 +113,25 @@ function unreadable(name, args, reason, options) {
 const args = ({ dir, base, head }) => ['--repo', dir, '--base', base, '--head', head]
 
 // ── A clean change ───────────────────────────────────────────────────────────
+// A skip or a marker counts where it lands, also when the same line left another file.
+flags('a suppression moved to another file', { 'a.sh': '# shellcheck disable=SC1\nx\n', 'b.sh': 'y\n' }, { 'a.sh': 'x\n', 'b.sh': '# shellcheck disable=SC1\ny\n' }, ['suppression-added b.sh -0 +1 base: head:1'])
+flags('a skip moved to another file', { 'a.spec.js': "it.skip('m', f)\n", 'b.spec.js': 'one()\n' }, { 'a.spec.js': 'two()\n', 'b.spec.js': "it.skip('m', f)\none()\n" }, ['skip-added b.spec.js -0 +1 base: head:1'])
+
+// What sits one step beside a rule stays quiet: no rule is wider than it says.
+const beside = ['x/.github/workflows/n.yml', '.github/ISSUE_TEMPLATE/n.yml', 'ci/.gitlab-ci.yml', '.gitlab-ci.yml.bak',
+  'mylefthook.yml', 'lefthook.yml.bak', 'x/.pre-commit-config.yaml.bak', 'x/.husky/pre-commit', 'x/.claude/hooks/n.sh', 'x/.claude/settings.json', '.claude/settings.json.bak', 'x/.codex/config.toml', '.codex/config.toml.bak', 'x/.agents/hooks.json', '.agents/hooks.json.bak', 'x/.devcontainer/hooks/n', '.devcontainer/devcontainer.json',
+  'x/.devflow.toml', '.devflow.toml.bak', 'x/agent-registry.json', 'x/.foreman.toml',
+  'myjest.config.js', 'jest.config.js.bak', 'pytest.ini.orig', 'mypytest.ini', 'mypackage.json', 'package.json.bak', 'mysetup.cfg',
+  'x.gitleaks.toml', '.gitleaks.toml.example', 'my.shellcheckrc', 'ruff.toml.bak', 'eslint.config.js.orig', 'my.gitattributes',
+  'MyTaskfile.yml', 'Taskfile.yml.jinja', 'x/taskfiles/n.yml', 'Makefile.am', 'myMakefile']
+// Deleted: no test by name, by folder or by language.
+const deleted = ['tests/n.yml', 'tests/n.json', 'latests/n.sh', 'latest-n.sh', 'n.test.js.snap', 'n_test.pyc', 'n.spec.js.py', 'n.tftest.hcl.bak']
+const markers = 'gitleaks:allowed\nmygitleaks:allow\nnosemgrepper\nmynosemgrep\n'
+flags('near misses stay quiet',
+  Object.fromEntries([...beside.map((file) => [file, `old ${file}\n`]), ...deleted.map((file) => [file, `gone ${file}\n`]), ['n.md', 'n\n']]),
+  Object.fromEntries([...beside.map((file) => [file, `new ${file}\n`]), ...deleted.map((file) => [file, null]), ['n.md', markers]]),
+  [])
+
 flags('clean change', { 'src/app.js': 'one()\n' }, { 'src/app.js': 'two()\n' }, [])
 
 // ── Removed assertions ───────────────────────────────────────────────────────
@@ -484,6 +509,13 @@ const rows = [
   limit('x/g2.sh', 'timeout --kill-after=10 90 g2', 'timeout --kill-after=10 120 g2'),
   limit('x/g3.sh', 'timeout --kill-after 2s 20s g3', 'timeout --kill-after 2s 40s g3'),
   ['x/g4.sh', 'timeout -k 10 90 g4\n', 'timeout -k 20 90 g4\n'],
+  edited('.pytest.ini', 'test-config'),
+  ['x/b1.py', 'b1 = 1  # nosec B101\n', 'b1 = 1  # nosec B101, B102\n', S],
+  ['x/b2.py', 'b2 = 1  # nosec B103\n', 'b2 = 1  # nosec\n', S],
+  ['x/b3.py', 'b3 = 1  # nosec B104\n', 'b3 = 1  # nosec B104 B105\n', S],
+  ['x/b4.py', 'b4 = 1  # nosec: B106\n', 'b4 = 1  # nosec: B106, B107\n', S],
+  limit('x/mypackage.json', '{"timeout": 31}', '{"timeout": 32}'),
+  limit('x/pyproject.toml.yml', 'timeout: 41', 'timeout: 42'),
   limit('x/g9.sh', '"$timeout_bin" -k 1 60 g9', '"$timeout_bin" -k 1 600 g9'),
   limit('x/g10.sh', '"${TIMEOUT_BIN}" -k 1 70 g10', '"${TIMEOUT_BIN}" -k 1 700 g10'),
   ['x/g11.sh', '"$timeout_bin" -k 1 80 g11\n', '"$timeout_bin" -k 5 80 g11\n'],
