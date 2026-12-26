@@ -23,14 +23,15 @@
 //     [--merge-base-policy <file> | --merge-base-policy-absent] \
 //     [--current-head <sha>] [--history <file> | --repo-root <dir>] \
 //     [--heads <file>] [--closure <dir>] [--validator <path>]
+//     [--registry <file>] [--merge-base-registry <file>]
 //     [--verification-only] [--receipts-partial] [--json]
 //
-// No --registry / --merge-base-registry / --task-targets here on purpose:
-// exit computation reads the RESOLVED policy shape (rounds, convergence,
-// stages), which never depends on registry/Taskfile cross-validation to be
-// structurally complete — that check belongs entirely to `devflow-policy.mjs
-// resolve`, run once, before a caller ever invokes this script (see
-// ai/schemas/README.md).
+// dev-flow-capability: selection-registry-v1
+// The registry judges the finders this run ADDED, by flag or in run.json
+// (harmon-devkit#831); under a merge base only --merge-base-registry counts.
+// An added finder without one is indeterminate, "finder-selection-unchecked".
+// CONFIGURED finders and gate targets stay `devflow-policy.mjs resolve`'s job,
+// run once, before a caller ever invokes this script.
 //
 // --merge-base-policy-absent (harmon-devkit#1345) says the merge base has no
 // .devflow.toml at all — a branch that adds it — so the built-in fallback
@@ -3819,6 +3820,7 @@ function tryDelegateToClosure(argv) {
     }
     return trustedSource;
   };
+  let selected = wantsSelection;
   if (wantsSelection) {
     const src = readTrustedSource();
     if (!src) return 1;
@@ -3845,6 +3847,7 @@ function tryDelegateToClosure(argv) {
         if (existsSync(runJsonPath)) {
           const runDoc = JSON.parse(readFileSync(runJsonPath, "utf8"));
           if (Array.isArray(runDoc.finder_selection) && runDoc.finder_selection.length > 0) {
+            selected = true;
             const src = readTrustedSource();
             if (!src) return 1;
             if (!src.includes("finder_selection")) {
@@ -3859,6 +3862,16 @@ function tryDelegateToClosure(argv) {
         // run.json parse failures are handled properly in main() after
         // delegation — don't duplicate the error path here.
       }
+    }
+  }
+  // An older engine ignores the registry flags. Look for the marker line: its
+  // text already names --merge-base-registry, to say that it takes none.
+  if (selected) {
+    const src = readTrustedSource();
+    if (!src) return 1;
+    if (!/^\/\/ dev-flow-capability: selection-registry-v1$/m.test(src)) {
+      console.error(`dev-flow-exit: the --closure reader (${trustedScript}) does not check added finders against the registry — refusing`);
+      return 1;
     }
   }
   // Same hazard as devflow-policy.mjs's own --closure guard: a trusted copy
@@ -3899,6 +3912,23 @@ function mergeBaseUsageError(args) {
   return null;
 }
 
+// selectionErrors: the reader's validateSelectedFinders over every finder that
+// the flags' disclosures or run.json added. `resolved`, before any selection,
+// says what is configured, never the record. The registry is read only when a
+// finder was added; readRegistry returns undefined when there is none.
+export function selectionErrors(validate, resolved, runRecord, disclosures, readRegistry) {
+  const recorded = Array.isArray(runRecord.finder_selection) ? runRecord.finder_selection : [];
+  const added = [...recorded, ...disclosures].flatMap((entry) => {
+    const configured = resolved.stages?.[entry?.stage]?.finders ?? [];
+    const effective = Array.isArray(entry?.effective) ? entry.effective : [];
+    if (effective.every((slug) => configured.includes(slug))) return [];
+    return [{ stage: entry.stage, configured, requested: effective, effective }];
+  });
+  if (added.length === 0) return [];
+  const registryDoc = readRegistry();
+  return validate(resolved, registryDoc, added, { registrySupplied: registryDoc !== undefined });
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   // `--key=value` is refused, ahead of --closure delegation too, and so are
@@ -3931,7 +3961,7 @@ async function main() {
   // top-level imports, above. Resolves relative to THIS file, same as a
   // static import would; the only difference that matters is WHEN it runs.
   const { parseToml, TomlError } = await import("./lib/toml-lite.mjs");
-  const { resolveStagePolicy, PolicyIndeterminate, crossValidate, PolicyError, applyFinderSelection, readBranchPolicy } =
+  const { resolveStagePolicy, PolicyIndeterminate, crossValidate, PolicyError, applyFinderSelection, validateSelectedFinders, readBranchPolicy } =
     await import("./devflow-policy.mjs");
   // The over-cap authorization predicate (harmon-devkit#1239), deferred for
   // the same reason as the two modules above.
@@ -3991,7 +4021,7 @@ async function main() {
     throw err;
   }
 
-  // No --registry/--task-targets here on purpose (see this file's header
+  // No registry or task targets here on purpose (see this file's header
   // comment) — but the registry/task-target-INDEPENDENT half of
   // cross-validation (breadth sufficiency, a confidence stage with a
   // nonzero cap but no configured finders) still has to run here too.
@@ -4047,6 +4077,29 @@ async function main() {
     }
     return offRoute && verdict.action === "dispatch" ? indeterminate(args, offRouteReason(offRoute, args.stage), "stage-off-route") : null;
   };
+
+  // Before any stage computes, and on a copy, so that no verdict moves.
+  const flagged = applyFinderSelection(structuredClone(resolved), addFinders.values, selectFinders.values);
+  if (flagged.error) {
+    console.error(`dev-flow-exit: ${flagged.error}`);
+    return 1;
+  }
+  let problems;
+  try {
+    problems = selectionErrors(validateSelectedFinders, resolved, runDir.runRecord, flagged.disclosures, () => {
+      const file = args[mergeBasePolicyGiven || mergeBasePolicyAbsent ? "merge-base-registry" : "registry"];
+      return file === undefined ? undefined : JSON.parse(readFileSync(file, "utf8"));
+    });
+  } catch (err) {
+    console.error(`dev-flow-exit: could not read/parse the registry: ${err.message}`);
+    return 1;
+  }
+  const refused = problems.find((e) => !e.startsWith("indeterminate:"));
+  if (refused) {
+    console.error(`dev-flow-exit: policy fails cross-validation: ${refused}`);
+    return 1;
+  }
+  if (problems.length > 0) return indeterminate(args, problems[0].replace("indeterminate: ", ""), "finder-selection-unchecked");
 
   // The integration stage has its own self-contained computation (see
   // computeIntegrationExit). It branches off here, before any of the

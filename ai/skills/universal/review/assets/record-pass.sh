@@ -103,7 +103,7 @@ try {
   }
   // Preflight policy/engine inputs with that engine's own sibling reader,
   // before any receipt. A supplied governing closure governs this read too.
-  const { requireGoverningTool } = await import(pathToFileURL(join(support, 'lib/governing-exit-engine.mjs')).href);
+  const { laneMergeBase, requireGoverningTool } = await import(pathToFileURL(join(support, 'lib/governing-exit-engine.mjs')).href);
   requireGoverningTool({ runDir: directory, laneRoot: lane.repoRoot, head, toolDir: support, supplied: o['exit-engine'] && resolve(root, o['exit-engine']) });
   const engine = o['exit-engine'] ? realpathSync(resolve(root, o['exit-engine'])) : join(support, 'dev-flow-exit.mjs');
   const reader = await import(pathToFileURL(join(dirname(engine), 'devflow-policy.mjs')).href);
@@ -118,8 +118,20 @@ try {
   const errors = reader.crossValidate(resolution, null, null).filter((e) => !e.startsWith('indeterminate:'));
   if (errors.length) fail(`policy fails cross-validation: ${errors[0]}`);
   const requests = (flag) => extra.filter((_, i) => i % 2 === 1 && extra[i - 1] === flag);
+  const configured = structuredClone(resolution);
   const selection = reader.applyFinderSelection(resolution, requests('--add-finder'), requests('--select-finder'));
   if (selection.error) fail(`invalid finder selection: ${selection.error}`);
+  // The run's added finders, against the registry at the lane's merge base.
+  const registry = join(scratch, 'agent-registry.json');
+  if (extra.length || record.finder_selection?.length) {
+    if (!/^\/\/ dev-flow-capability: selection-registry-v1$/m.test(readFileSync(engine, 'utf8'))) fail(`the exit engine ${engine} does not check added finders against the registry`);
+    const { selectionErrors } = await import(pathToFileURL(engine).href);
+    const [problem] = selectionErrors(reader.validateSelectedFinders, configured, record, selection.disclosures, () => {
+      writeFileSync(registry, execute('git', ['--no-replace-objects', '-C', lane.repoRoot, 'cat-file', 'blob', `${laneMergeBase(lane.repoRoot, head)}:agent-registry.json`]).stdout);
+      return read(registry);
+    });
+    if (problem) fail(`policy fails cross-validation: ${problem}`);
+  }
   // The exit engine counts a substitute only from this policy's own fallback
   // chain. A receipted pass it does not count would block the slot for good.
   const { finder } = envelope.payload, fallbacks = resolution.stages?.[stage]?.finder_fallbacks ?? [];
@@ -143,6 +155,7 @@ try {
     const exitArgs = ['--run', directory, '--stage', stage, '--policy', resolve(root, o.policy), '--rigor', rigor, '--current-head', head, '--repo-root', lane.repoRoot, '--history', join(directory, `history.${stage}.json`), '--heads', join(directory, 'heads.json'), '--json', ...extra];
     if (o['merge-base-policy']) exitArgs.push('--merge-base-policy', resolve(root, o['merge-base-policy']));
     if (o['merge-base-policy-absent']) exitArgs.push('--merge-base-policy-absent');
+    if (existsSync(registry)) exitArgs.push('--registry', registry, '--merge-base-registry', registry);
     const compute = (verification) => {
       const r = execute(process.execPath, [engine, ...exitArgs, ...(verification ? ['--verification-only'] : [])], [0, 20, 21, 22, 25]);
       const projection = JSON.parse(r.stdout);

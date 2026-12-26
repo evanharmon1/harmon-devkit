@@ -1,0 +1,18 @@
+{
+  "finders": [
+    {
+      "slug": "copilot-verification",
+      "surface": "local-cli",
+      "stages": [
+        "review"
+      ]
+    },
+    {
+      "slug": "codex-verification",
+      "surface": "local-cli",
+      "stages": [
+        "review"
+      ]
+    }
+  ]
+}

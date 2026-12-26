@@ -165,6 +165,11 @@ function fixture({ edit = (toml) => toml, branchEdit, engineEdit, converge = [],
   const stages = () => record().stage_transitions.map((t) => t.stage)
   return { repo, dir, head, base, sh, write, bound, publish, advance, stages, recordRound, record }
 }
+// The run.json selection of a run that added SLUG to its challenge stage.
+const addedFinder = ({ dir }, slug) => {
+  const configured = read(join(dir, 'policy.json')).stages.challenge.finders
+  return [{ stage: 'challenge', configured, requested: [slug], effective: [...configured, slug] }]
+}
 const expect = (r, code, outcome, label) => {
   assert.equal(r.status, code, `${label}: ${r.stdout}${r.stderr}`)
   assert.equal(r.outcome?.outcome, outcome, `${label}: outcome`)
@@ -204,6 +209,16 @@ unchanged('reviewed head differs', () => {
   expect(stale, 4, 'judgment-needed', 'last round reviewed another head')
   assert.match(stale.stderr, new RegExp(`review round 1 reviewed ${f.base}, but the branch head is ${f.head}`), 'the reviewed-head guard refuses it')
 })
+// With an added finder in run.json, an engine that ignores the registry is
+// refused before it runs: this one would answer converged/advance.
+{
+  const before = runBytes()
+  put(join(f.dir, 'run.json'), { ...f.record(), finder_selection: addedFinder(f, 'copilot-adversarial') })
+  const unaware = f.advance({}, ['--exit-engine', staleEngine])
+  writeFileSync(join(f.dir, 'run.json'), before)
+  expect(unaware, 2, 'terminal-blocker', 'an engine that does not check added finders')
+  assert.match(unaware.stderr, /does not check added finders against the registry/)
+}
 writeFileSync(join(f.repo, '.devflow.toml'), `${readFileSync(join(f.repo, '.devflow.toml'), 'utf8')}# uncommitted\n`)
 unchanged('dirty policy', () => expect(f.advance(), 3, 'terminal-blocker', 'uncommitted policy edit before the verdict'))
 f.sh('git', ['checkout', '--', '.devflow.toml'])
@@ -535,6 +550,27 @@ assert.equal(calls(), '', 'resume by another copy: a GitHub call ran')
 expect(torn.advance(), 0, 'progress', "resume by the merge base's copy")
 assert.equal(torn.record().pr.number, 9)
 console.log('PASS: only the merge base\'s copy binds the draft of an engine change after a crash')
+
+// A run's added finder is judged by the merge base's registry, never by the
+// branch's, which here is the only one that knows `ghost` (harmon-devkit#831).
+{
+  const added = fixture({ converge: ['challenge', 'review'], engineEdit: (dir) => {
+    const file = join(dir, '../../../../..', 'agent-registry.json'), registry = read(file)
+    registry.finders.push({ ...registry.finders.find((entry) => entry.slug === 'copilot-adversarial'), slug: 'ghost' })
+    put(file, registry)
+  } })
+  const runFile = join(added.dir, 'run.json')
+  put(runFile, { ...added.record(), finder_selection: addedFinder(added, 'ghost') })
+  resetStubs()
+  const before = readFileSync(runFile, 'utf8'), refused = added.advance()
+  expect(refused, 2, 'terminal-blocker', 'a finder only the branch registry knows')
+  assert.match(refused.stderr, /policy fails cross-validation: \[stage\.challenge\] per-run selection adds unknown finder "ghost"/)
+  assert.equal(readFileSync(runFile, 'utf8'), before, 'the run advanced')
+  assert.equal(calls(), '', 'a gate or GitHub call ran')
+  put(runFile, { ...added.record(), finder_selection: addedFinder(added, 'copilot-adversarial') })
+  expect(added.advance(), 0, 'progress', "a finder the merge base's registry allows")
+  console.log("PASS: a run's added finder advances only when the merge base's registry allows it")
+}
 
 const usage = spawnSync('bash', [command], { encoding: 'utf8' })
 assert.equal(usage.status, 2); assert.equal(usage.stdout, ''); assert.match(usage.stderr, /usage: /)

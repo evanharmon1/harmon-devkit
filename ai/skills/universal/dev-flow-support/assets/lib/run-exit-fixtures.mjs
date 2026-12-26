@@ -5,7 +5,7 @@
 // Invoked by test-dev-flow-exit.sh; see ai/schemas/README.md for the
 // fixture directory layout this reads.
 
-import { readFileSync, existsSync, readdirSync, mkdtempSync, rmSync, mkdirSync, copyFileSync, symlinkSync, writeFileSync, chmodSync, realpathSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, mkdtempSync, rmSync, mkdirSync, copyFileSync, cpSync, symlinkSync, writeFileSync, chmodSync, realpathSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
@@ -323,9 +323,8 @@ function runExitFixture(name, dir) {
   if (!expected) return report(name, false, "missing expected.json");
 
   if (!invoke.stage) return report(name, false, "invoke.json has no stage");
-  // dev-flow-exit.mjs deliberately takes no --registry/--task-targets — see
-  // its own header comment: exit computation reads the already-resolved
-  // policy shape, which never depends on registry/Taskfile cross-validation.
+  // The engine takes a registry only for a run's added finders, so a fixture
+  // that needs one names it in invoke.json; a registry.json alone is not passed.
   const args = [
     "--run", path.join(dir, "run"),
     "--stage", invoke.stage,
@@ -891,6 +890,117 @@ function runClosureProbeCases() {
   }
 }
 
+// A run's added finders against the registry (harmon-devkit#831). Every case
+// starts from a run that converges, so an unchecked finder shows as exit 20.
+// `flag` adds the finder on the command line, `persisted` in run.json alone.
+function runSelectionCases() {
+  const root = mkdtempSync(path.join(os.tmpdir(), "devflow-selection-"));
+  const json = (name, value) => {
+    const file = path.join(root, name);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(value));
+    return file;
+  };
+  const registry = json("registry.json", {
+    finders: [
+      { slug: "copilot-verification", surface: "local-cli", stages: ["review"] },
+      { slug: "good", surface: "local-cli", kind: "cli", role: "challenger", stages: ["challenge"] },
+      { slug: "wrong-surface", surface: "pr-cloud" },
+      { slug: "wrong-kind", surface: "local-cli", kind: "pr" },
+      { slug: "wrong-role", surface: "local-cli", kind: "cli", role: "reviewer" },
+      { slug: "wrong-stage", surface: "local-cli", stages: ["review"] },
+    ],
+  });
+  // Allows every finder the cases add, so that using it by mistake is a pass.
+  const lax = json("lax.json", {
+    finders: ["copilot-verification", "good", "ghost", "wrong-surface", "wrong-kind", "wrong-role", "wrong-stage"].map((slug) => ({ slug, surface: "local-cli" })),
+  });
+  const malformed = json("malformed.json", { finders: {} });
+  const sources = {
+    review: { dir: path.join(FIXTURES_DIR, "copilot-only-round"), configured: { challenge: "copilot-adversarial", review: "copilot-verification" } },
+    integration: { dir: path.join(FIXTURES_DIR, "integration-p2-only-pair-converges"), configured: { integration: "codex-cli" } },
+  };
+  // invocation HOW SLUG — the engine's arguments for one added finder. `entry`
+  // overrides fields of the persisted record.
+  let runs = 0;
+  const invocation = (how, slug, { at = "review", stage = at === "review" ? "challenge" : at, entry = {} } = {}) => {
+    const { dir, configured } = sources[at];
+    let runDir = path.join(dir, "run");
+    if (how === "persisted") {
+      const copy = path.join(root, `run-${++runs}`);
+      cpSync(runDir, copy, { recursive: true });
+      const record = readJsonIfExists(path.join(copy, "run.json"));
+      record.finder_selection = [{ stage, configured: [configured[stage]], requested: [slug], effective: [configured[stage], slug], ...entry }];
+      writeFileSync(path.join(copy, "run.json"), JSON.stringify(record));
+      runDir = copy;
+    }
+    const args = ["--run", runDir, "--stage", at, "--policy", path.join(dir, "policy.toml"), "--json"];
+    if (at === "review") args.push("--current-head", "0101010101010101010101010101010101010101");
+    if (how === "flag") args.push("--add-finder", `${stage}:${slug}`);
+    return args;
+  };
+  const check = (name, args, problemOf) => {
+    const r = run(EXIT_SCRIPT, args, { timeout: 20_000 });
+    const problem = problemOf(r);
+    report(`selection: ${name}`, !problem, problem && `${problem}: ${describeRun(r)}`);
+  };
+  const refusal = (text) => (r) =>
+    r.status === 1 && r.stdout === "" && r.stderr === `dev-flow-exit: policy fails cross-validation: ${text}\n` ? null : `expected the refusal ${JSON.stringify(text)}`;
+  const failure = (text) => (r) => (r.status === 1 && r.stdout === "" && r.stderr.includes(text) ? null : `expected exit 1 naming ${JSON.stringify(text)}`);
+  const converged = (r) => (r.status === 20 && JSON.parse(r.stdout).outcome === "converged" ? null : "expected a converged verdict");
+  const unchecked = (why) => (r) => {
+    if (r.status !== 2) return "expected exit 2";
+    const body = JSON.parse(r.stdout);
+    return body.outcome === "indeterminate" && body.code === "finder-selection-unchecked" && body.reason.startsWith(why) ? null : `expected an unchecked selection: ${why}`;
+  };
+
+  try {
+    for (const [slug, why] of [
+      ["ghost", 'adds unknown finder "ghost"'],
+      ["wrong-surface", "whose surface is pr-cloud, on a pre-PR stage"],
+      ["wrong-kind", 'whose kind "pr" and role'],
+      ["wrong-role", 'whose kind "cli" and role "reviewer" cannot run here'],
+      ["wrong-stage", "whose registry entry permits only stage(s) review"],
+    ]) {
+      // The reader's own words for the same request are what the engine must say.
+      const resolved = run(POLICY_SCRIPT, ["resolve", "--policy", path.join(sources.review.dir, "policy.toml"), "--registry", registry, "--add-finder", `challenge:${slug}`, "--json"]);
+      const text = resolved.status === 1 ? JSON.parse(resolved.stdout).cross_validation.errors.find((e) => e.includes(slug) && e.includes(why)) : undefined;
+      report(`selection: the reader refuses ${slug}`, text !== undefined, describeRun(resolved));
+      for (const how of ["flag", "persisted"]) check(`${how}, ${slug}`, [...invocation(how, slug), "--registry", registry], refusal(text));
+    }
+    for (const how of ["flag", "persisted"]) {
+      const added = (slug, options) => invocation(how, slug, options);
+      const governed = ["--merge-base-policy", path.join(sources.review.dir, "policy.toml")];
+      check(`${how}, a finder the registry allows`, [...added("good"), "--registry", registry], converged);
+      check(`${how}, no registry`, added("good"), unchecked("no registry was supplied"));
+      check(`${how}, a registry of the wrong shape`, [...added("good"), "--registry", malformed], unchecked("the registry is malformed"));
+      check(`${how}, a registry that cannot be read`, [...added("good"), "--registry", path.join(root, "absent.json")], failure("could not read/parse the registry"));
+      check(`${how}, only the branch's registry under a merge base`, [...added("ghost"), ...governed, "--registry", lax], unchecked("no registry was supplied"));
+      check(`${how}, only the branch's registry, merge base without a policy`, [...added("ghost"), "--merge-base-policy-absent", "--registry", lax], unchecked("no registry was supplied"));
+      check(`${how}, the merge base's registry governs`, [...added("ghost"), ...governed, "--registry", lax, "--merge-base-registry", registry], refusal('[stage.challenge] per-run selection adds unknown finder "ghost"'));
+      check(`${how}, the registries swapped`, [...added("ghost"), ...governed, "--registry", registry, "--merge-base-registry", lax], converged);
+      check(`${how}, at the integration stage`, [...added("ghost", { at: "integration" }), "--registry", registry], refusal('[stage.integration] per-run selection adds unknown finder "ghost"'));
+      check(`${how}, at the integration stage without a registry`, added("ghost", { at: "integration" }), unchecked("no registry was supplied"));
+      // Nothing was added, so a registry that is not there must not matter.
+      check(`${how}, a configured finder again`, added("copilot-adversarial", { entry: { effective: ["copilot-adversarial"] } }), converged);
+      check(`${how}, a configured finder again, the registry unread`, [...added("copilot-adversarial", { entry: { effective: ["copilot-adversarial"] } }), "--registry", path.join(root, "absent.json")], converged);
+
+      // Today's engines name the registry flag in a comment and ignore it.
+      const closure = path.join(root, `closure-${how}`);
+      mkdirSync(closure);
+      writeFileSync(path.join(closure, "dev-flow-exit.mjs"), '// --add-finder --select-finder finder_selection\n// No --registry / --merge-base-registry here.\nconsole.log("OLD ENGINE RAN");\n');
+      check(`${how}, a closure engine without the check`, [...added("ghost"), "--registry", registry, "--closure", closure], failure("does not check added finders against the registry"));
+    }
+    check("a closure engine without the check still judges a run that added nothing", [...invocation("none"), "--closure", path.join(root, "closure-flag")], (r) =>
+      r.status === 0 && r.stdout === "OLD ENGINE RAN\n" ? null : "expected the closure engine to run");
+    check("the record cannot call its added finder configured", [...invocation("persisted", "ghost", { entry: { configured: ["copilot-adversarial", "ghost"] } }), "--registry", registry], refusal('[stage.challenge] per-run selection adds unknown finder "ghost"'));
+    check("the record cannot leave its added finder unrequested", invocation("persisted", "ghost", { entry: { requested: [] } }), unchecked("no registry was supplied"));
+    check("a malformed request at the integration stage", [...invocation("none", "", { at: "integration" }), "--add-finder", "nonsense"], failure('--add-finder expects <stage>:<finder-slug>, got "nonsense"'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 function main() {
   if (!existsSync(FIXTURES_DIR)) {
     console.error(`no fixtures directory at ${FIXTURES_DIR}`);
@@ -906,6 +1016,7 @@ function main() {
     }
   }
   runClosureProbeCases();
+  runSelectionCases();
   console.log(`\n${passes} passed, ${failures} failed`);
   process.exit(failures > 0 ? 1 : 0);
 }

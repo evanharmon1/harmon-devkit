@@ -13,15 +13,15 @@
     },
     {
       "kind": "pass",
-      "file": "review-r1-codex-cloud"
+      "file": "review-r1-claude-cli"
     }
   ],
   "finder_selection": [
     {
       "stage": "review",
       "configured": ["codex-cli"],
-      "requested": ["codex-cloud"],
-      "effective": ["codex-cli", "codex-cloud"],
+      "requested": ["claude-cli"],
+      "effective": ["codex-cli", "claude-cli"],
       "retained_despite_selection": []
     }
   ]
