@@ -52,6 +52,14 @@ cat >"${tool_support}/render-dev-flow.sh" <<'WRAPPER'
 # Builtins, cat and grep only: some cases run the gate on a minimal PATH.
 set -euo pipefail
 real="${BASH_SOURCE[0]%.sh}.real.sh"
+# A case can log when the block is asked for, or make the rendering fail.
+if [ "${1:-}" = policy-disclosure ]; then
+    [ -z "${RENDER_LOG:-}" ] || printf 'RENDER %s\n' "$1" >>"$RENDER_LOG"
+    if [ -n "${DISCLOSURE_FAIL:-}" ]; then
+        printf '%s\n' "$DISCLOSURE_FAIL" >&2
+        exit 1
+    fi
+fi
 if [ -z "${DISCLOSURE_CACHE:-}" ] || [ "$#" -ne 3 ] || [ "$1 $2" != "policy-disclosure --record" ] ||
     [ ! -f "$3/policy.json" ] || grep -qs invocation_observations "$3"/passes/*.json; then
     exec "$real" "$@"
@@ -1797,7 +1805,53 @@ for broken in \
     disclosure_case "$broken"
     run_gate
     assert_unproven "more than one policy-disclosure section, or a marker without its pair"
+    assert_contains_gate_detail "remove every such marker and the old section's text between them; then run "
 done
+
+echo "==> #1474: extra text inside the markers, on either side of the block, is held"
+for padded in \
+    "$disclosure_open"$'\n'"added by hand"$'\n'"$current_block"$'\n'"$disclosure_close" \
+    "$disclosure_open"$'\n'"$current_block"$'\n'"added by hand"$'\n'"$disclosure_close"; do
+    disclosure_case "$padded"
+    run_gate
+    assert_unproven "is not the run's current one"
+done
+
+echo "==> #1474: a lone carriage return inside a marker is not a line end"
+disclosure_case "${current_section/policy-disclosure -->/policy-disclosure$'\r' -->}"
+grep -q '\\r' "${fixtures}/pr.json" || fail "the lone-CR fixture carries no carriage return"
+run_gate
+assert_unproven "more than one policy-disclosure section, or a marker without its pair"
+
+echo "==> #1474: the block is rendered before the last pull request read"
+disclosure_case "$current_section"
+export RENDER_LOG="$log"
+run_gate
+unset RENDER_LOG
+assert_gate 0 pass ready
+renders="$(grep -n '^RENDER ' "$log")" || fail "the gate did not ask for the block"
+reads="$(grep -n '^pr view ' "$log")" || fail "the gate read no pull request"
+render_line="${renders%%:*}"
+first_read="${reads%%:*}"
+last_read="${reads##*$'\n'}"
+last_read="${last_read%%:*}"
+[ "$render_line" -gt "$first_read" ] && [ "$render_line" -lt "$last_read" ] ||
+    fail "rendered at log line $render_line, outside the pull request reads $first_read..$last_read"
+
+echo "==> #1474: a failed rendering is reported in its own place, after older conditions"
+disclosure_case "$current_section"
+export DISCLOSURE_FAIL="renderer broke in this case"
+run_gate
+assert_unproven "cannot render the run's policy disclosure: renderer broke in this case"
+disclosure_case "$current_section"
+jq -cn --arg head "$head_sha" \
+    '{state:"OPEN",isDraft:true,headRefOid:$head,
+      reviewDecision:"CHANGES_REQUESTED",mergeStateStatus:"BLOCKED",
+      headRefName:"feature-branch",baseRefName:"main",baseRefOid:"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"}' \
+    >"${fixtures}/pr-view-third.json"
+run_gate
+unset DISCLOSURE_FAIL
+assert_gate 1 fail changes-requested
 
 echo "==> #1474: a disclosure added to the record after publishing holds until republished"
 disclosure_case "$current_section"
