@@ -3840,7 +3840,7 @@ function tryDelegateToClosure(argv) {
   // above covers the flags but not the persisted field, and main()'s
   // disagreement check never runs because delegation exits first.
   {
-    const runIdx = passthrough.indexOf("--run");
+    const runIdx = passthrough.lastIndexOf("--run"); // the one parseArgs keeps
     if (runIdx !== -1 && passthrough[runIdx + 1]) {
       const runJsonPath = path.join(passthrough[runIdx + 1], "run.json");
       try {
@@ -3927,6 +3927,17 @@ export function selectionErrors(validate, resolved, runRecord, disclosures, read
   if (added.length === 0) return [];
   const registryDoc = readRegistry();
   return validate(resolved, registryDoc, added, { registrySupplied: registryDoc !== undefined });
+}
+
+// registryAt: for the callers, the commit's agent-registry.json written to
+// `file`. False when the commit has none; throws when it cannot be read.
+export function registryAt(repoRoot, commit, file) {
+  const listed = gitPlumbing(repoRoot, ["ls-tree", "--full-tree", commit, "--", "agent-registry.json"]);
+  if (listed.ok && listed.stdout === "") return false;
+  const blob = gitPlumbing(repoRoot, ["cat-file", "blob", `${commit}:agent-registry.json`]);
+  if (!listed.ok || !blob.ok) throw new Error(`agent-registry.json at ${commit} cannot be read: ${listed.stderr || blob.stderr}`);
+  writeFileSync(file, blob.stdout);
+  return true;
 }
 
 async function main() {

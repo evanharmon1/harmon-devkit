@@ -2,7 +2,7 @@
 // advance-to-integration.mjs — the body of advance-to-integration.sh
 // (harmon-devkit#1920). The wrapper's header is the documented contract:
 // usage, the exit list the stage-outcome table maps, and the resume rules.
-import { readFileSync, writeFileSync, existsSync, realpathSync, mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync, existsSync, realpathSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
 import { join, resolve, dirname } from 'node:path'
@@ -174,8 +174,9 @@ async function main(o, bind) {
     if (!/^\/\/ dev-flow-capability: selection-registry-v1$/m.test(readFileSync(engine, 'utf8'))) stop(EXIT.blocked, `the exit engine ${engine} does not check added finders against the registry`)
     scratch ??= mkdtempSync(join(tmpdir(), 'advance-to-integration-'))
     const registry = join(scratch, 'agent-registry.json')
-    writeFileSync(registry, must(EXIT.blocked, 'merge-base registry', run('git', ['--no-replace-objects', 'cat-file', 'blob', `${governingBase ?? laneMergeBase(root, head)}:agent-registry.json`])).stdout)
-    engineArgs.push('--registry', registry, '--merge-base-registry', registry)
+    const { registryAt } = await import(pathToFileURL(join(support, 'dev-flow-exit.mjs')).href)
+    // Without one the engine decides: it needs none unless a finder was added.
+    if (registryAt(root, governingBase ?? laneMergeBase(root, head), registry)) engineArgs.push('--registry', registry, '--merge-base-registry', registry)
   }
   const compute = (...extra) => {
     // Older trusted engines use 22 for clean caps too. The verdict action

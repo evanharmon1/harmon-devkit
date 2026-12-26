@@ -2988,6 +2988,18 @@ for (const name of ['.devflow.toml', 'agent-registry.json']) {
   run.refused(`${name}: another tool`, NOT_BASE, join(root, `outside-${converging.branch}`, SOURCE));
   console.log(`PASS: a change to ${name} alone is recorded from the session's own checkout`);
 }
+// 5b. A run's added finder is judged by the merge base's registry. The branch
+// adds `ghost` to its own and drops a finder that the merge base still knows.
+{
+  const run = kit.openRun('added-finder', () => {
+    const file = join(kit.repo, 'agent-registry.json'), registry = read(file);
+    const known = registry.finders.find((f) => f.slug === 'copilot-adversarial');
+    put(file, { ...registry, finders: [...registry.finders.filter((f) => f !== known), { ...known, slug: 'ghost' }] });
+  });
+  run.refused('a finder only the branch knows', /policy fails cross-validation: \[stage\.challenge\] per-run selection adds unknown finder "ghost"/, kit.trusted, ['--add-finder', 'challenge:ghost']);
+  accepted('a finder only the merge base knows', run, kit.trusted, 'kit', ['--add-finder', 'challenge:copilot-adversarial']);
+  console.log("PASS: the merge base's registry judges an added finder, not the branch's");
+}
 // 6. No governing file changed: the recorder's own engine, or a supplied one.
 {
   accepted('default engine', kit.openRun('untouched'), kit.trusted, 'kit');

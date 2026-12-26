@@ -993,6 +993,11 @@ function runSelectionCases() {
     }
     check("a closure engine without the check still judges a run that added nothing", [...invocation("none"), "--closure", path.join(root, "closure-flag")], (r) =>
       r.status === 0 && r.stdout === "OLD ENGINE RAN\n" ? null : "expected the closure engine to run");
+    // A repeated --run: the guard reads the run that the engine will judge.
+    const [clean, selecting] = [invocation("none").slice(0, 2), invocation("persisted", "ghost")];
+    const oldClosure = ["--closure", path.join(root, "closure-flag")];
+    check("a repeated --run, the last one adds a finder", [...clean, ...selecting, ...oldClosure], failure("does not check added finders against the registry"));
+    check("a repeated --run, the last one adds nothing", [...selecting, ...clean, ...oldClosure], (r) => (r.status === 0 && r.stdout === "OLD ENGINE RAN\n" ? null : "expected the closure engine to run"));
     check("the record cannot call its added finder configured", [...invocation("persisted", "ghost", { entry: { configured: ["copilot-adversarial", "ghost"] } }), "--registry", registry], refusal('[stage.challenge] per-run selection adds unknown finder "ghost"'));
     check("the record cannot leave its added finder unrequested", invocation("persisted", "ghost", { entry: { requested: [] } }), unchecked("no registry was supplied"));
     check("a malformed request at the integration stage", [...invocation("none", "", { at: "integration" }), "--add-finder", "nonsense"], failure('--add-finder expects <stage>:<finder-slug>, got "nonsense"'));

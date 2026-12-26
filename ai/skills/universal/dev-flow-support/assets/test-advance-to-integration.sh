@@ -81,11 +81,14 @@ function fixture({ edit = (toml) => toml, branchEdit, engineEdit, converge = [],
   const sh = (cmd, argv) => execFileSync(cmd, argv, { cwd: repo, env: baseEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   sh('git', ['init', '-q', '-b', 'main'])
   for (const [k, v] of [['user.name', 'Test'], ['user.email', 'test@example.invalid'], ['commit.gpgsign', 'false']]) sh('git', ['config', k, v])
+  const toml = edit(readFileSync(join(source, '.devflow.toml'), 'utf8'))
+  writeFileSync(join(repo, '.devflow.toml'), toml)
+  // `root` has the policy and no registry; a case may make it the merge base.
+  sh('git', ['add', '.']); sh('git', ['commit', '-qm', 'policy alone'])
+  const root = sh('git', ['rev-parse', 'HEAD'])
   const registry = read(join(source, 'agent-registry.json'))
   registry.trusted_orchestrator_actor_ids = [12345]
   put(join(repo, 'agent-registry.json'), registry)
-  const toml = edit(readFileSync(join(source, '.devflow.toml'), 'utf8'))
-  writeFileSync(join(repo, '.devflow.toml'), toml)
   if (engineEdit) cpSync(support, join(repo, vendored), { recursive: true, filter: (path) => !/\/test-[^/]+$/.test(path) })
   sh('git', ['add', '.']); sh('git', ['commit', '-qm', 'initial'])
   const base = sh('git', ['rev-parse', 'HEAD'])
@@ -164,7 +167,7 @@ function fixture({ edit = (toml) => toml, branchEdit, engineEdit, converge = [],
   }
   const record = () => read(join(dir, 'run.json'))
   const stages = () => record().stage_transitions.map((t) => t.stage)
-  return { repo, dir, head, base, sh, write, bound, publish, advance, stages, recordRound, record }
+  return { repo, dir, head, base, root, sh, write, bound, publish, advance, stages, recordRound, record }
 }
 // The run.json selection of a run that added SLUG to its challenge stage.
 const addedFinder = ({ dir }, slug) => {
@@ -597,6 +600,28 @@ console.log('PASS: only the merge base\'s copy binds the draft of an engine chan
   recorded.recordRound('review', { status: 2, extra: [...engine, '--add-finder', 'challenge:copilot-adversarial'] })
   assert.ok(existsSync(ran), 'an allowed finder never reached the supplied engine')
   console.log('PASS: the recorder refuses a forbidden added finder before any write, whatever engine it is given')
+}
+
+// A merge base without a registry stops a run only when it added a finder.
+{
+  const bare = fixture({ converge: ['challenge'] }), adopt = ['--exit-engine', join(support, 'dev-flow-exit.mjs')]
+  bare.write('transition', '--stage', 'review', '--exit', 'fixture', ...bare.bound('challenge'))
+  bare.sh('git', ['update-ref', 'refs/remotes/origin/main', bare.root])
+  const digest = runDigest(bare.dir), added = bare.recordRound('review', { status: 2, extra: [...adopt, '--add-finder', 'challenge:ghost'] })
+  assert.match(added.stderr, /added finders could not be checked: the merge base has no agent-registry\.json/)
+  assert.equal(runDigest(bare.dir), digest, 'the recorder wrote although nothing was checked')
+  bare.recordRound('review', { extra: adopt })
+  const runFile = join(bare.dir, 'run.json')
+  put(runFile, { ...bare.record(), finder_selection: addedFinder(bare, 'ghost') })
+  resetStubs()
+  const before = readFileSync(runFile, 'utf8'), refused = bare.advance({}, adopt)
+  expect(refused, 2, 'terminal-blocker', 'an added finder without a registry')
+  assert.match(refused.stderr, /indeterminate: no registry was supplied/)
+  assert.equal(readFileSync(runFile, 'utf8'), before, 'the run advanced')
+  const [selection] = addedFinder(bare, 'ghost')
+  put(runFile, { ...bare.record(), finder_selection: [{ ...selection, requested: selection.configured, effective: selection.configured }] })
+  expect(bare.advance({}, adopt), 0, 'progress', 'a selection that adds nothing')
+  console.log('PASS: a merge base without a registry stops only a run that added a finder')
 }
 
 const usage = spawnSync('bash', [command], { encoding: 'utf8' })

@@ -125,13 +125,11 @@ try {
   // supplied engine is not asked: this settles the question before it runs.
   const registry = join(scratch, 'agent-registry.json');
   if (extra.length || record.finder_selection?.length) {
-    const { selectionErrors } = await import(pathToFileURL(join(support, 'dev-flow-exit.mjs')).href);
+    const { selectionErrors, registryAt } = await import(pathToFileURL(join(support, 'dev-flow-exit.mjs')).href);
     const { validateSelectedFinders } = await import(pathToFileURL(join(support, 'devflow-policy.mjs')).href);
-    const [problem] = selectionErrors(validateSelectedFinders, configured, record, selection.disclosures, () => {
-      writeFileSync(registry, execute('git', ['--no-replace-objects', '-C', lane.repoRoot, 'cat-file', 'blob', `${laneMergeBase(lane.repoRoot, head)}:agent-registry.json`]).stdout);
-      return read(registry);
-    });
-    if (problem) fail(`policy fails cross-validation: ${problem}`);
+    const [problem] = selectionErrors(validateSelectedFinders, configured, record, selection.disclosures, () =>
+      registryAt(lane.repoRoot, laneMergeBase(lane.repoRoot, head), registry) ? read(registry) : undefined);
+    if (problem) fail(existsSync(registry) ? `policy fails cross-validation: ${problem}` : "the run's added finders could not be checked: the merge base has no agent-registry.json");
   }
   // The exit engine counts a substitute only from this policy's own fallback
   // chain. A receipted pass it does not count would block the slot for good.
