@@ -64,16 +64,21 @@ no trial and no paid dependency. Enabling one is a maintainer decision with a
 cost attached: CodeRabbit is a paid product beyond its free tier, and Copilot
 code review needs a Copilot subscription that covers the repository.
 
-‡ **Registered, and refuses locally with its reason.** A confidence-stage slot
-is complete only when its pass reviewed the round's exact `reviewed_head`, and
-CodeRabbit's CLI resolves its own review scope and takes no target from us — so
-`--base`, `--commit` and `--uncommitted` would all run the identical command
-over a scope nobody chose, and the pass would be banked as covering the round
-it does not. `task challenge:coderabbit` therefore refuses, names that reason,
-and points at [#809](https://github.com/evanharmon1/harmon-devkit/issues/809),
-where the binding is tracked. The finder stays registered rather than being
-dropped: what is missing is the binding, not the finder. On the PR the head
-*is* the scope, so `coderabbit-cloud` has no such problem.
+‡ **Bound to the scope by what it is given.** CodeRabbit's CLI decides itself what
+it compares, so the runner hands it a scratch repository of two commits: the
+scope's base tree and its result tree. Its answer counts only when the review
+finished, compared with that base and names exactly the scope's files; anything
+else, a rate limit included, is a refusal with nothing on stdout. The limits:
+the file list is the vendor's word, so a clean pass is weak evidence. Both
+finders run the identical review, so the second is another sample and not an
+adversarial view. There is no envelope mode, so the role agent builds the pass,
+and the standardize profile is refused. A scope that changes a CodeRabbit
+configuration file is refused, and so is a configuration with `path_filters`:
+the tool names a filtered file as reviewed.
+A version that a later change in the same scope replaced is named and not
+reviewed. Every pass spends the free allowance of reviews per hour, whatever the
+plan, because the scratch repository has no remote. `~/.coderabbit` is read-only
+under bubblewrap, so a sign-in may have to be renewed outside.
 
 **Enabling one is two steps, and both are yours.**
 

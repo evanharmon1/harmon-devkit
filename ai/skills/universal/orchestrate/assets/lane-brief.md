@@ -138,17 +138,41 @@ Do not infer, repair, or fabricate a missing value.
 - Role tiers: {{role-tiers}}.
 - Operator pins: {{operator-pins}}
 
-The full-gate budget above is a policy value the orchestrator follows (no
-separate admission command or push-gate enforcement is assumed here; the
-pre-push hook runs only the secret scan, and the round-push broker
-`review/assets/round-push.sh` runs `[gates].round_code` on a code push).
-A full-gate budget changes no repository push-gate requirement and a spent
-budget is never a verdict: when a push still requires the full gate and the
-budget is spent, stop and escalate unless the repository's agent instructions
-or an attributable operator instruction for this run permit substituting
-{{post-budget-fix-gate}}; if the full gate last ran red or indeterminate when
-the budget is spent, stop and report BLOCKED — never report a red gate as
-passing.
+**You start your own full gate, with exactly this command**, from this
+worktree, on a committed and clean tree:
+
+```sh
+{{full-gate-command}}
+```
+
+The command is complete and runs as printed: add nothing and leave nothing
+out, and never start that gate with `task` directly. It writes the attempt
+beside the run's record, in the git directory, and takes its slot in the
+machine's gate directory. If you work in a sandbox that may not write those
+two, ask for the approval to run exactly this command outside the sandbox, as
+you do for a commit. There is no other route: not another directory, and not
+a changed command. No step of it needs the
+slate owner's token. The gate runner waits until the machine has room, counts
+the run against the budget above and holds it while the slate's ceiling of
+full gates is reached; it reads all of that from the record of your run. The
+command is the same whichever of the two values is set, the budget or the
+ceiling: a value that is not set bounds nothing. From
+the start of the command until the runner has ended, change nothing in the
+tree: a file written or a commit made while the gate runs costs the attempt.
+What each ending of the runner means,
+and what you do then with budget left and without, is the table in
+`dev-flow-support/SKILL.md` § "Starting a gate": read it before you start the
+gate. The one thing ever added to the command is `--spent-budget-permission`,
+and only with the words that the orchestrator passes on from the operator.
+
+A spent budget is never a verdict: when a push still requires the full gate
+and the budget is spent, stop and escalate unless the repository's agent
+instructions or an attributable operator instruction for this run permit
+substituting {{post-budget-fix-gate}}; if the full gate last ran red or left
+no result when the budget is spent, stop and report BLOCKED — never report a
+red gate as passing. The fix-round push broker holds the same line: it refuses
+a code push over a spent budget unless it is given the operator's instruction
+in words.
 
 Active `run.json.started_at` plus `wall_clock_min` is the only deadline source;
 do not restart the clock at dispatch or resume.

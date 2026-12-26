@@ -373,20 +373,28 @@ Three rules ride along with the numbers:
   (exit 143) is neither.
 - **Run a long gate detached and poll its log**, so an empty or partial log is
   never read as a result. The shape that survives a lost foreground:
-  `nohup bash -c "<gate>; echo GATE-EXIT=\$?" > <log> 2>&1 & disown`, then poll
+  `setsid bash -c "<gate>; echo GATE-EXIT=\$?" > <log> 2>&1 & disown`, then poll
   `<log>` until it contains `GATE-EXIT=`. Quote the exit line into the report
-  verbatim; an absent exit line is not a pass.
+  verbatim; an absent exit line is not a pass. On a system without `setsid`
+  (macOS), start the gate in a terminal session that stays open instead; do
+  not use `nohup`, which does not protect a gate started through the runner.
 - **Never report a gate green from anything but its own exit status.** Not from
   a clean-looking tail, not from a prior run, not from a different tree.
-- **Respect any resolved full-gate budget.** A resolved per-issue full-gate
-  budget (`full_gate_runs`) is a ceiling on how many times the full gate runs
-  and changes no repository push-gate requirement (the pre-push hook runs only
-  the secret scan, and `review/assets/round-push.sh` runs `[gates].round_code`
-  on a code push). When a push still requires the full gate and the budget is
-  spent, stop and escalate — a lighter gate covers that push only where the
-  repository's agent instructions or an attributable operator instruction for
-  the run permit it, and a spent budget after a red or indeterminate full gate
-  is always BLOCKED.
+- **Start the full gate through the gate runner, and respect any resolved
+  full-gate budget.** The definition-of-done gate is a heavy gate: it starts
+  with the command of `dev-flow-support/SKILL.md` § "Starting a gate", never
+  with `task` directly, and that section says what each ending of the runner
+  means. Inside a run that is the counted command you were given; if you work
+  inside a run and were given none, report that gap and do not use the plain
+  command, which is for work outside a run. A resolved per-issue full-gate budget (`full_gate_runs`) is a ceiling
+  on how many times the full gate runs, and the runner counts it. It changes no
+  repository push-gate requirement: the pre-push hook runs only the secret
+  scan, and `review/assets/round-push.sh` starts `[gates].round_code` for a
+  push that needs it while budget is left and refuses the push once it is spent. When a push
+  still requires the full gate and the budget is spent, stop and escalate — a
+  lighter gate covers that push only where the repository's agent instructions
+  or an attributable operator instruction for the run permit it, and a spent
+  budget after a red or indeterminate full gate is always BLOCKED.
 
 ## Proposal-only units
 

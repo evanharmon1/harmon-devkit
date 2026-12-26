@@ -1413,9 +1413,12 @@
       "severity_map": {
         "default": "P2",
         "rules": [
-          { "match": "potential issue", "priority": "P1", "anchor": "anywhere" },
-          { "match": "refactor suggestion", "priority": "P2", "anchor": "anywhere" },
-          { "match": "nitpick", "priority": "P3", "anchor": "anywhere" }
+          { "match": "critical", "priority": "P0", "anchor": "leading-token" },
+          { "match": "major", "priority": "P1", "anchor": "leading-token" },
+          { "match": "minor", "priority": "P2", "anchor": "leading-token" },
+          { "match": "trivial", "priority": "P3", "anchor": "leading-token" },
+          { "match": "info", "priority": "P3", "anchor": "leading-token" },
+          { "match": "none", "priority": "P3", "anchor": "leading-token" }
         ]
       }
     },
@@ -1436,9 +1439,12 @@
       "severity_map": {
         "default": "P2",
         "rules": [
-          { "match": "potential issue", "priority": "P1", "anchor": "anywhere" },
-          { "match": "refactor suggestion", "priority": "P2", "anchor": "anywhere" },
-          { "match": "nitpick", "priority": "P3", "anchor": "anywhere" }
+          { "match": "critical", "priority": "P0", "anchor": "leading-token" },
+          { "match": "major", "priority": "P1", "anchor": "leading-token" },
+          { "match": "minor", "priority": "P2", "anchor": "leading-token" },
+          { "match": "trivial", "priority": "P3", "anchor": "leading-token" },
+          { "match": "info", "priority": "P3", "anchor": "leading-token" },
+          { "match": "none", "priority": "P3", "anchor": "leading-token" }
         ]
       }
     },

@@ -59,7 +59,7 @@
 #
 # `<tool>` otherwise names a registered local-CLI finder pair — `<tool>-adversarial` for
 # challenge, `<tool>-verification` for review — and is refused if the registry
-# has no such entry. Today that is `copilot`.
+# has no such entry. Today that is `copilot` or `coderabbit`.
 #
 # Local and advisory only, exactly like scripts/codex-review.sh: nothing here
 # runs in CI and no verify/ci step depends on it. WHAT gets reviewed is
@@ -94,11 +94,11 @@
 # answers on the P0-P3 scale about exactly the resolved scope, with no tools
 # granted and none needed, so the pass cannot write.
 #
-# CodeRabbit deliberately has no entry here, and that is a decision rather than
-# an omission: its CLI reviews on its own terms and takes no target, so every
-# invocation would run the same command whatever scope was asked for. It is
-# registered as a PR-side finder (`coderabbit-cloud`) instead, where the head
-# IS the scope and the binding problem does not arise.
+# CODERABBIT (harmon-devkit#809) picks what it compares itself, so it is given a
+# repository with nothing else to pick: two commits, the scope's base tree and
+# its result tree (sandbox_create_range). Its answer counts in one form only
+# (coderabbit_judge); anything else is a refusal with nothing on stdout. Its
+# limits are in docs/guides/codex-review.md.
 #
 # The tool is neither installed nor configured by this repository, and no
 # finder here is in the shipped default set: `.devflow.toml` has to name one
@@ -112,6 +112,8 @@
 #   FINDER_REVIEW_COPILOT_CONFIG_DIR (default: ~/.copilot) the ONLY path from
 #                                your home directory the sandboxed pass can
 #                                read; everything else in HOME is a tmpfs
+#   FINDER_REVIEW_CODERABBIT_BIN (default: coderabbit) it reads ~/.coderabbit and
+#                                has the time limit of an agent finder
 #   FINDER_REVIEW_COPILOT_ARGS   (default: -p)     prompt appended as one arg
 #   FINDER_REVIEW_MAX_PROMPT_BYTES (default: 60000) refusal bound on the WHOLE
 #                                assembled prompt, in bytes
@@ -335,7 +337,7 @@ if [ "$envelope_mode" = true ]; then
     # envelope naming one model over a pass the vendor default answered would
     # be producer metadata nobody can vouch for.
     # An agent finder without a model is unavailable, which is said below.
-    [ -n "$producer_model" ] || [ "$TOOL" = agent ] || {
+    [ -n "$producer_model" ] || [ "$TOOL" = agent ] || [ "$TOOL" = coderabbit ] || {
         echo "--envelope requires --model (or a --policy that resolves one for $slug)" >&2
         exit 2
     }
@@ -424,20 +426,23 @@ copilot)
     install_hint="Install the GitHub Copilot CLI (npm install -g @github/copilot), authenticate it, then re-run."
     ;;
 coderabbit)
-    # Registered on purpose, and refused on purpose. CodeRabbit's CLI resolves
-    # its own review scope and takes no target from us, so a local pass could
-    # not be bound to the round's `reviewed_head` — and a confidence slot is
-    # complete only when its pass reviewed exactly that head. Running it anyway
-    # would bank a pass over some other change as a pass over this one, which
-    # is worse than not running it. The finder stays registered because the
-    # requirement is that CodeRabbit be runnable locally AND on the PR; what is
-    # missing is the binding, tracked as harmon-devkit#809.
-    echo "finder '$slug' is registered but cannot be run locally yet." >&2
-    echo "The CodeRabbit CLI resolves its own review scope and takes no target from us," >&2
-    echo "so a local pass cannot be bound to this round's reviewed_head — every target" >&2
-    echo "flag would run the identical command over a scope nobody chose." >&2
-    echo "Tracked as harmon-devkit#809. Use coderabbit-cloud on the PR meanwhile." >&2
-    exit 2
+    [ "$envelope_mode" = false ] || {
+        echo "finder '$slug' has no envelope mode: the CodeRabbit CLI answers in its own form and has no model to pin. Run it without --envelope and let the role agent build the pass from its text." >&2
+        exit 2
+    }
+    bin="${FINDER_REVIEW_CODERABBIT_BIN:-coderabbit}"
+    harness_slug="" # not a harness of the registry: it runs no agent of ours
+    install_hint="Install the CodeRabbit CLI (https://docs.coderabbit.ai/cli), sign in with 'coderabbit auth login', then re-run."
+    export GIT_NO_REPLACE_OBJECTS=1 # the scope is what the commits really hold
+    agent_limit="${FINDER_REVIEW_TIMEOUT_SECONDS:-2400}"
+    [[ "$agent_limit" =~ ^[1-9][0-9]{0,5}$ ]] || {
+        echo "FINDER_REVIEW_TIMEOUT_SECONDS must be a positive number of seconds (got: '$agent_limit')" >&2
+        exit 2
+    }
+    agent_timeout="$(command -v timeout || command -v gtimeout)" || {
+        echo "neither timeout nor gtimeout is installed to bound the run of $slug" >&2
+        exit 1
+    }
     ;;
 *)
     # Registered, but this runner does not know how to drive it. Refusing is
@@ -482,6 +487,10 @@ scope_head="$(git rev-parse --quiet --verify HEAD 2>/dev/null)" || scope_head=
 # refused pass must leave empty.
 resolve_review_scope "$@" >&2
 [ "$envelope_mode" = false ] || review_envelope_bind_scope
+[ "$TOOL" != coderabbit ] || [ "$review_profile" = default ] || {
+    echo "finder '$slug' cannot take --profile $review_profile: the CodeRabbit CLI takes no instructions from this runner" >&2
+    exit 2
+}
 review_scope_apply_profile
 
 read_instruction() {
@@ -609,6 +618,8 @@ fi
 # A failing diff is a refusal, never an empty one: `set -e` does not apply
 # inside a command substitution's assignment on every shell, so the status is
 # checked explicitly.
+# CodeRabbit is sent no diff, and collecting one can rewrite the real index.
+[ "$TOOL" != coderabbit ] || collect_review_diff() { [ -z "$review_status" ] || refuse_dirty_submodules; }
 diff_status=0
 diff_text="$(collect_review_diff)" || diff_status=$?
 if [ "$diff_status" -ne 0 ]; then
@@ -623,6 +634,7 @@ instructions="${instructions}
 The change itself:
 
 ${diff_text}"
+[ "$TOOL" != coderabbit ] || instructions="$scope"$'\n\n'"$manifest" # it is sent the scratch repository only
 
 # BYTES, via LC_ALL=C wc -c, not `${#instructions}`: the shell counts
 # characters and the kernel's per-argument limit counts bytes, so on
@@ -639,7 +651,7 @@ refuse_large_prompt() {
         exit 1
     fi
 }
-refuse_large_prompt
+[ "$TOOL" = coderabbit ] || refuse_large_prompt
 
 # agent_args CHECKOUT — the headless, read-only invocation of the agent
 # finder's harness. Both forms end in -p, which the prompt follows.
@@ -669,6 +681,11 @@ agent_args() {
 args=(${FINDER_REVIEW_COPILOT_ARGS:-${default_args:-}})
 if [ "$TOOL" = agent ]; then
     agent_args '<checkout>'
+elif [ "$TOOL" = coderabbit ]; then
+    [ -z "$producer_model$focus" ] || echo "    NOT APPLIED: the CodeRabbit CLI takes neither a model nor a focus text" >&2
+    producer_model=""
+    fp_model_source="the tool has no model choice"
+    args=(review --agent --fresh --committed --base-commit '<scope base>')
 elif [ -n "$producer_model" ]; then
     # A resolved model (explicit --model, or the --policy projection's) is the
     # one the header reports, so the operator's flag list may not name another.
@@ -714,6 +731,7 @@ fi
 # vendor's business and changes without notice.
 readonly_sandbox_credential_dir="${FINDER_REVIEW_COPILOT_CONFIG_DIR:-${HOME:-/nonexistent}/.copilot}"
 [ "$TOOL" != agent ] || readonly_sandbox_credential_dir="${HOME:-/nonexistent}/$agent_credentials"
+[ "$TOOL" != coderabbit ] || readonly_sandbox_credential_dir="${HOME:-/nonexistent}/.coderabbit"
 # The sandbox binds an allowlist, so everything this CLI needs to EXECUTE has
 # to be named. Its launcher directory is not enough: a global npm install (the
 # documented `npm install -g @github/copilot`, and anything under NVM or a
@@ -863,14 +881,29 @@ fi
 # The snapshot the resolved scope describes — the finder reads the tree it
 # sits in, so that tree has to be the one its diff is about.
 read -r snapshot_committish snapshot_worktree <<<"$(review_scope_snapshot)"
-sandbox_create "$snapshot_committish" "$snapshot_worktree" >/dev/null || {
+create_scratch() {
+    [ "$TOOL" = coderabbit ] || {
+        sandbox_create "$snapshot_committish" "$snapshot_worktree" >/dev/null
+        return
+    }
+    range_source="commit $scope_head and the working tree on it"
+    case "$review_diff_spec" in
+    worktree) sandbox_create_range "$scope_head" ;;
+    both:*) sandbox_create_range "$review_diff_from" ;;
+    *) range_source="commit $review_diff_to" && sandbox_create_range "$review_diff_from" "$review_diff_to" ;;
+    esac
+}
+create_scratch || {
     echo "Refusing to run $slug: its finder-specific scratch checkout could not be built; no review ran." >&2
     exit 1
 }
-trap 'sandbox_cleanup; review_envelope_cleanup; [ -z "$agent_tmp" ] || rm -rf "$agent_tmp"; [ -z "$held_answer" ] || rm -f "$held_answer"' EXIT
+trap 'sandbox_cleanup; review_envelope_cleanup; [ -z "$agent_tmp" ] || rm -rf "$agent_tmp"; [ -z "$held_answer" ] || rm -f "$held_answer" "$held_answer".*' EXIT
 
 echo "==> $slug over: $scope" >&2
-if [ "${readonly_sandbox_degraded:-0}" = 1 ]; then
+if [ "${readonly_sandbox_degraded:-0}" = 1 ] && [ "$TOOL" = coderabbit ]; then
+    echo "    sandbox: degraded (no bubblewrap) — the tool is given the scratch repository only, but" >&2
+    echo "    without a kernel sandbox it could open any path that you can" >&2
+elif [ "${readonly_sandbox_degraded:-0}" = 1 ]; then
     # Disclosed, not silent: a reviewer has to be able to see which boundary a
     # pass ran under, and this one is missing the kernel sandbox. Carried into
     # the pass receipt and the PR body's rigor line by the caller.
@@ -882,7 +915,99 @@ else
     echo "    the tree is verified unchanged afterwards)" >&2
 fi
 finder_status=0
-if [ "$TOOL" = agent ]; then
+coderabbit_refuse() {
+    echo "Refusing $slug: $(printf '%s' "$1" | tr '[:cntrl:]' ' ' | cut -c1-400). No review counts, whatever the tool printed." >&2
+    exit 1
+}
+# The names of the resolved scope, one that was changed again more than once.
+# Staged and unstaged changes are listed apart, because together they hide one
+# that was staged and undone. Untracked names come from ls-files, because the
+# collected diff misses some (#2617).
+coderabbit_scope() {
+    local -a names=(sandbox_source_git -c diff.autoRefreshIndex=true diff --no-ext-diff --no-renames --no-relative --ignore-submodules=none --name-only -z)
+    case "$review_diff_spec" in
+    worktree | both:*)
+        [ "$review_diff_spec" = worktree ] || "${names[@]}" "$review_diff_from" "$review_diff_to" || return 1
+        "${names[@]}" --cached "$scope_head" && "${names[@]}" && sandbox_source_git ls-files -z --others --exclude-standard
+        ;;
+    *) "${names[@]}" "$review_diff_from" "$review_diff_to" ;;
+    esac
+}
+coderabbit_names() { jq -Rs 'split([0] | implode)[:-1] | unique'; }
+# coderabbit_judge ANSWER BASE NAMES — why ANSWER is not the one form that counts,
+# or nothing. NAMES is a file with two JSON lists: the scope's files, and those of
+# them that git treats as binary.
+coderabbit_judge() {
+    jq -Rrn --arg base "$2" --slurpfile names "$3" '
+        $names as [$files, $binary] |
+        def n($type): [.[] | select(.type == $type)] | length;
+        [inputs | try fromjson catch null] |
+        [.[] | select(type == "object" and (.type | IN("finding", "unverified_finding")))] as $found | .[-1] as $end |
+        if any(.[]; type != "object") then "a line of its answer is not a JSON object"
+        elif any(.[]; .type == "error") then
+            [.[] | select(.type == "error")][0] | if .phase == "auth" then "it is not signed in (coderabbit auth login)"
+            else "it reported an error, a rate limit being one possible cause: \(.message // .errorType)" end
+        elif any(.[]; .type | IN("review_context", "status", "heartbeat", "finding", "unverified_finding", "complete") | not) then "its answer has an event this runner does not know"
+        elif (n("review_context") == 1 and .[0].type == "review_context") | not then "its answer does not start with the one review_context"
+        elif .[0].reviewType != "committed" or .[0].baseCommit != $base then "it did not compare with the base of the scope"
+        elif (n("complete") == 1 and $end.type == "complete") | not then "its answer does not end with the one complete event, so it is unfinished; a rate limit is one possible cause"
+        elif $end.status != "review_completed" or $end.outcome != "completed" then "it did not complete a review (\($end.status), \($end.outcome)): \($end.message)"
+        elif ($end.reused // false) != false then "it reused an earlier review"
+        elif ($end.unreviewedFileCount // 0) != 0 then "it left files unreviewed"
+        elif [$end.findings, $end.unverifiedFindings // 0] != [n("finding"), n("unverified_finding")] then "it counts \($end.findings) findings and \($end.unverifiedFindings // 0) unverified ones, and reported others"
+        elif ($end.reviewedFiles | type) != "array" or $end.reviewedFiles == [] then "it names no file as reviewed"
+        elif ($end.reviewedFiles + ($end.excludedBinaryFiles // []) | sort) != ($files | sort) then
+            "the files it names are not the files of the scope (missing: \($files - $end.reviewedFiles - ($end.excludedBinaryFiles // [])); extra: \($end.reviewedFiles + ($end.excludedBinaryFiles // []) - $files))"
+        elif ($end.excludedBinaryFiles // []) - $binary != [] then "it skipped as binary what git reads as text: \(($end.excludedBinaryFiles // []) - $binary)"
+        elif any($found[]; .fileName | IN($files[]) | not) then "a finding is on a file outside the scope"
+        elif any($found[]; (.type == "finding" and (.severity | IN("critical", "major", "minor", "trivial", "info", "none") | not)) or ((.comment // .title // "") == "")) then
+            "a finding has no text or a severity this runner does not know"
+        else empty end' "$1" || echo "its answer could not be read"
+}
+# The severity word comes first, where the registry's severity_map looks for it;
+# "unverified" has no rule there, so it counts as the default, P2.
+# No name or text of the reviewed change can start a line of its own here.
+coderabbit_report() {
+    printf '%s\nThe tool was given base tree %s and result tree %s, from %s.\n' "$scope" \
+        "$(sandbox_range_git rev-parse 'HEAD^^{tree}')" "$(sandbox_range_git rev-parse 'HEAD^{tree}')" "$range_source"
+    echo "CodeRabbit has one kind of review, so its adversarial and its verification finder run the identical one."
+    jq -rn 'def line: gsub("[[:cntrl:]]"; " "); [inputs] | .[-1] as $end |
+        "Files it names as reviewed: \($end.reviewedFiles | tojson)",
+        "Binary files it did not read: \($end.excludedBinaryFiles // [] | tojson)",
+        "Findings: \($end.findings), and unverified: \($end.unverifiedFindings // 0)",
+        (.[] | select(.type | IN("finding", "unverified_finding")) | "",
+            ("\(if .type == "finding" then .severity else "unverified" end) \(.fileName):\(.startLine // "?")-\(.endLine // .startLine // "?") \(.title // "")" | line),
+            (.comment // "" | split("\n")[] | "  \(line)"))' "$1"
+}
+if [ "$TOOL" = coderabbit ]; then
+    umask 077 # the files beside the answer hold names and messages of the change
+    held_answer="$(mktemp "${TMPDIR:-/tmp}/finder-answer.XXXXXX")" || exit 1
+    range_base="$(sandbox_range_git rev-parse HEAD^)"
+    range_configs=(.coderabbit.yaml .coderabbit.yml coderabbit.yaml coderabbit.yml .coderabbit.config.ts)
+    range_config="$(sandbox_range_git diff --name-only HEAD^ HEAD -- "${range_configs[@]}")"
+    [ -z "$range_config" ] || coderabbit_refuse "the scope changes $range_config, which the tool would follow while reviewing it"
+    range_config="$(sandbox_range_git ls-tree HEAD -- "${range_configs[@]}")"
+    ! grep -q '^120000' <<<"$range_config" || coderabbit_refuse "a CodeRabbit configuration file is a symbolic link, so what it says is not checked"
+    range_config="$(sandbox_range_git grep -l path_filters HEAD -- "${range_configs[@]}" || [ $? -eq 1 ])"
+    [ -z "$range_config" ] || coderabbit_refuse "${range_config#HEAD:} has the word path_filters, if only in a comment, and the tool names a file it filtered out as reviewed"
+    ! grep -qE '^(U.|.U|AA|DD) ' <<<"$review_status" || coderabbit_refuse "the working tree has an unresolved merge"
+    range_diff=(sandbox_range_git diff --ignore-submodules=none -z HEAD^ HEAD)
+    range_cause="$(coderabbit_scope >"$held_answer.scope" && { coderabbit_names <"$held_answer.scope" && "${range_diff[@]}" --name-only --no-renames | coderabbit_names; } |
+        jq -rs 'if any(.[][]; contains([65533] | implode)) then "a file name is not UTF-8, so the lists of files cannot be compared"
+            elif .[0] != .[1] then "the tool would not get the files of the scope, which differ in \(.[0] - .[1] + (.[1] - .[0]) | tojson[:150]). Usually a change was committed or staged and then undone in the working tree: commit or restore it, or review with --base or --commit"
+            elif .[1] == [] then "git sees no change in this scope, so there is nothing to review"
+            else empty end')" || coderabbit_refuse "the files of the scope could not be listed"
+    [ -z "$range_cause" ] || coderabbit_refuse "$range_cause"
+    jq -Rrs 'split([0] | implode)[:-1] | group_by(.) | map(select(length > 1)[0]) | select(. != []) |
+        "    changed more than once in this scope, and the tool sees only the last text of: \(tojson)"' "$held_answer.scope" >&2
+    { "${range_diff[@]}" --name-only --find-renames | coderabbit_names &&
+        "${range_diff[@]}" --numstat --no-renames | coderabbit_names |
+        jq 'map(select(startswith("-\t-\t"))[4:])'; } >"$held_answer.names" || coderabbit_refuse "the files of the scope could not be listed"
+    args=(review --agent --fresh --committed --base-commit "$range_base")
+    sandbox_exec "$agent_timeout" -k 20 "$agent_limit" "$bin" "${args[@]}" >"$held_answer" 2>"$held_answer.err" </dev/null || finder_status=$?
+    # From a file, so that a child that outlives the tool holds no pipe of the caller.
+    tr '\000-\011\013-\037\177' ' ' <"$held_answer.err" | awk '{ print "    | " $0 }' >&2
+elif [ "$TOOL" = agent ]; then
     if [ "${readonly_sandbox_degraded:-0}" = 1 ]; then
         # Without a mount namespace a link in the checkout reaches the host, and
         # nobody has shown that both CLIs refuse to follow one that leaves it.
@@ -932,7 +1057,16 @@ fi
 if [ -n "$tree_before" ]; then
     tree_after="$(worktree_digest)" || refuse_unread_tree
     [ "$tree_after" = "$tree_before" ] || refuse_moved_tree
-    cat "$held_answer"
+    [ "$TOOL" = coderabbit ] || cat "$held_answer"
+fi
+if [ "$TOOL" = coderabbit ]; then
+    [ "$finder_status" -ne 124 ] && [ "$finder_status" -ne 137 ] || coderabbit_refuse "it was stopped after ${agent_limit}s"
+    range_cause="$(coderabbit_judge "$held_answer" "$range_base" "$held_answer.names")"
+    [ -z "$range_cause" ] || coderabbit_refuse "$range_cause"
+    [ "$finder_status" -eq 0 ] || coderabbit_refuse "it exited $finder_status, so its review failed or is incomplete"
+    range_report="$(coderabbit_report "$held_answer")" || coderabbit_refuse "its findings could not be printed"
+    printf '%s\n' "$range_report"
+    exit 0
 fi
 if [ "$TOOL" = agent ]; then
     # One form of a result: exit 0, the CLI's own report of success, and a text

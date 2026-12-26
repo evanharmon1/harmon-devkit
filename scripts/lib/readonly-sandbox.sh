@@ -286,7 +286,10 @@ sandbox_snapshot() {
     # absence. --no-optional-locks so the check cannot write an index into a
     # tree it is asserting is unchanged.
     printf 'git-status\n'
-    git --no-optional-locks -C "$readonly_sandbox_dir" status --porcelain \
+    # In a repository of its own no filter of the caller may start, such as Git LFS.
+    local -a scratch_git=(git --no-optional-locks -C "$readonly_sandbox_dir")
+    [ ! -d "$readonly_sandbox_dir/.git" ] || scratch_git=(sandbox_range_git --no-optional-locks)
+    "${scratch_git[@]}" status --porcelain \
         --untracked-files=all 2>/dev/null | LC_ALL=C sort
 }
 
@@ -415,6 +418,12 @@ sandbox_create() {
         done <"$untracked_listing"
         rm -f "$untracked_listing"
     fi
+    sandbox_seal || sandbox_create_failed || return 1
+    printf '%s' "$readonly_sandbox_dir"
+}
+
+# Makes the scratch tree unwritable and takes the baseline it is verified against.
+sandbox_seal() {
     # `a-w` covers the owner too, which is the point: this process runs as the
     # same user the CLI will.
     chmod -R a-w "$readonly_sandbox_dir" 2>/dev/null || true
@@ -422,9 +431,75 @@ sandbox_create() {
     # ones the pass will see. Taken before, every single run would compare
     # unequal on mode alone and the tamper check would fire on clean passes —
     # which is a check that proves nothing.
-    readonly_sandbox_manifest="$(mktemp)" || sandbox_create_failed || return 1
-    sandbox_snapshot >"$readonly_sandbox_manifest" || sandbox_create_failed || return 1
-    printf '%s' "$readonly_sandbox_dir"
+    readonly_sandbox_manifest="$(mktemp)" || return 1
+    sandbox_snapshot >"$readonly_sandbox_manifest"
+}
+
+# git on the repository sandbox_create_range built, whatever git environment or
+# configuration the caller has: `reset --hard` below must never reach another one.
+# It runs in that directory, because git reads .gitattributes from where it is.
+sandbox_range_git() {
+    (
+        # shellcheck disable=SC2046 # a list of variable names
+        unset $(git rev-parse --local-env-vars)
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+            GIT_AUTHOR_NAME=scope GIT_AUTHOR_EMAIL=scope@example.invalid \
+            GIT_COMMITTER_NAME=scope GIT_COMMITTER_EMAIL=scope@example.invalid \
+            git -C "$readonly_sandbox_dir" --git-dir="$readonly_sandbox_dir/.git" --work-tree="$readonly_sandbox_dir" \
+            -c core.hooksPath=/dev/null "$@"
+    )
+}
+
+# git on the real repository, which it only reads: new objects go to the scratch
+# one, no hook starts, and the index is a copy. The real one is copied once and
+# never given to a command that may write it.
+sandbox_source_git() {
+    GIT_INDEX_FILE="${sandbox_source_index:-$readonly_sandbox_dir.index/copy}" GIT_NO_LAZY_FETCH=1 \
+        GIT_OBJECT_DIRECTORY="$readonly_sandbox_dir/.git/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$sandbox_source_objects" \
+        git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.splitIndex=false "$@"
+}
+
+# sandbox_create_range FROM [TO] — for a CLI that picks what it reviews: a
+# scratch repository of two commits, FROM's tree and on top of it TO's tree, or
+# without TO the working tree with its untracked files. There is no other
+# commit, ref, remote or setting in it to review or to compare with. It has its
+# own copy of the objects: the sandbox hides a real repository under HOME.
+sandbox_create_range() {
+    readonly_sandbox_degraded=0
+    sandbox_resolve_bwrap || readonly_sandbox_degraded=1
+    readonly_sandbox_dir="$(mktemp -d -t finder-readonly-XXXXXX)" || return 1
+    readonly_sandbox_dir="$(cd "$readonly_sandbox_dir" && pwd)" || return 1 # TMPDIR may be relative
+    sandbox_fill_range "$@" && sandbox_seal || {
+        echo "readonly-sandbox: could not build a scratch repository of the scope" >&2
+        sandbox_cleanup
+        return 1
+    }
+}
+sandbox_fill_range() {
+    local from to base head index sandbox_source_index="$readonly_sandbox_dir/.git/scope-index"
+    sandbox_source_objects="$(git rev-parse --path-format=absolute --git-path objects)" &&
+        from="$(git rev-parse --verify "$1^{tree}")" &&
+        sandbox_range_git init -q --template= --object-format="$(git rev-parse --show-object-format)" || return 1
+    if [ -n "${2:-}" ]; then
+        to="$(git rev-parse --verify "$2^{tree}")" || return 1
+    else
+        # A copy of the index, because its flags hide local edits that must not leave
+        # the machine; with its time, or git misses an edit made in the same second.
+        index="$(git rev-parse --git-path index)"
+        # In a directory of the user alone, because cp -p keeps the mode of the file.
+        mkdir -m 700 "$readonly_sandbox_dir.index" || return 1
+        [ ! -f "$index" ] || { cp -p "$index" "$readonly_sandbox_dir.index/copy" &&
+            cp -p "$readonly_sandbox_dir.index/copy" "$sandbox_source_index"; } || return 1
+        sandbox_source_git add -A && to="$(sandbox_source_git write-tree)" || return 1
+    fi
+    printf '%s\n' "$from" "$to" | sandbox_source_git rev-list --objects --stdin |
+        sandbox_source_git pack-objects -q "$readonly_sandbox_dir/.git/objects/pack/pack" >/dev/null &&
+        rm -f "$sandbox_source_index" &&
+        base="$(sandbox_range_git commit-tree "$from" -m 'scope base')" &&
+        head="$(sandbox_range_git commit-tree "$to" -p "$base" -m 'scope')" &&
+        sandbox_range_git symbolic-ref HEAD refs/heads/scope &&
+        sandbox_range_git reset -q --hard "$head" &&
+        [ "$(sandbox_range_git rev-parse 'HEAD^^{tree}' 'HEAD^{tree}')" = "$from"$'\n'"$to" ]
 }
 
 # The filesystem the pass may see, as an ALLOWLIST. `--ro-bind / /` plus a
@@ -507,7 +582,8 @@ sandbox_exec() {
         [ -e "$path" ] || continue
         wrapper+=(--ro-bind "$path" "$path")
     done
-    [ -z "$real_git_dir" ] || wrapper+=(--ro-bind "$real_git_dir" "$real_git_dir")
+    # Not for a scratch repository of its own, which needs nothing from it.
+    [ -z "$real_git_dir" ] || [ -d "$readonly_sandbox_dir/.git" ] || wrapper+=(--ro-bind "$real_git_dir" "$real_git_dir")
     # HOME exists but is empty, and exactly one credential path is bound back.
     wrapper+=(--tmpfs "$home_dir")
     if [ -n "$readonly_sandbox_credential_dir" ] && [ -e "$readonly_sandbox_credential_dir" ]; then
@@ -583,7 +659,7 @@ sandbox_verify() {
 
 sandbox_cleanup() {
     [ -n "$readonly_sandbox_dir" ] || return 0
-    rm -rf "$readonly_sandbox_dir.home"
+    rm -rf "$readonly_sandbox_dir.home" "$readonly_sandbox_dir.index"
     chmod -R u+w "$readonly_sandbox_dir" 2>/dev/null || true
     git worktree remove --force "$readonly_sandbox_dir" >/dev/null 2>&1 ||
         rm -rf "$readonly_sandbox_dir"
