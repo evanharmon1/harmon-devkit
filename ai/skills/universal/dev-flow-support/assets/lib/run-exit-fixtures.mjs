@@ -948,10 +948,11 @@ function runSelectionCases() {
     r.status === 1 && r.stdout === "" && r.stderr === `dev-flow-exit: policy fails cross-validation: ${text}\n` ? null : `expected the refusal ${JSON.stringify(text)}`;
   const failure = (text) => (r) => (r.status === 1 && r.stdout === "" && r.stderr.includes(text) ? null : `expected exit 1 naming ${JSON.stringify(text)}`);
   const converged = (r) => (r.status === 20 && JSON.parse(r.stdout).outcome === "converged" ? null : "expected a converged verdict");
-  const unchecked = (why) => (r) => {
+  const unusedFlag = "; --registry does not count under a merge base, pass --merge-base-registry";
+  const unchecked = (why, hint = "") => (r) => {
     if (r.status !== 2) return "expected exit 2";
     const body = JSON.parse(r.stdout);
-    return body.outcome === "indeterminate" && body.code === "finder-selection-unchecked" && body.reason.startsWith(why) ? null : `expected an unchecked selection: ${why}`;
+    return body.outcome === "indeterminate" && body.code === "finder-selection-unchecked" && body.reason === `${why} — per-run finder additions could not be checked${hint}` ? null : `expected an unchecked selection: ${why}`;
   };
 
   try {
@@ -975,8 +976,8 @@ function runSelectionCases() {
       check(`${how}, no registry`, added("good"), unchecked("no registry was supplied"));
       check(`${how}, a registry of the wrong shape`, [...added("good"), "--registry", malformed], unchecked("the registry is malformed"));
       check(`${how}, a registry that cannot be read`, [...added("good"), "--registry", path.join(root, "absent.json")], failure("could not read/parse the registry"));
-      check(`${how}, only the branch's registry under a merge base`, [...added("ghost"), ...governed, "--registry", lax], unchecked("no registry was supplied"));
-      check(`${how}, only the branch's registry, merge base without a policy`, [...added("ghost"), "--merge-base-policy-absent", "--registry", lax], unchecked("no registry was supplied"));
+      check(`${how}, only the branch's registry under a merge base`, [...added("ghost"), ...governed, "--registry", lax], unchecked("no registry was supplied", unusedFlag));
+      check(`${how}, only the branch's registry, merge base without a policy`, [...added("ghost"), "--merge-base-policy-absent", "--registry", lax], unchecked("no registry was supplied", unusedFlag));
       check(`${how}, the merge base's registry governs`, [...added("ghost"), ...governed, "--registry", lax, "--merge-base-registry", registry], refusal('[stage.challenge] per-run selection adds unknown finder "ghost"'));
       check(`${how}, the registries swapped`, [...added("ghost"), ...governed, "--registry", registry, "--merge-base-registry", lax], converged);
       check(`${how}, at the integration stage`, [...added("ghost", { at: "integration" }), "--registry", registry], refusal('[stage.integration] per-run selection adds unknown finder "ghost"'));

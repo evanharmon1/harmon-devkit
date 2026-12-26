@@ -4110,7 +4110,11 @@ async function main() {
     console.error(`dev-flow-exit: policy fails cross-validation: ${refused}`);
     return 1;
   }
-  if (problems.length > 0) return indeterminate(args, problems[0].replace("indeterminate: ", ""), "finder-selection-unchecked");
+  if (problems.length > 0) {
+    const unused = args.registry !== undefined && args["merge-base-registry"] === undefined && (mergeBasePolicyGiven || mergeBasePolicyAbsent);
+    const hint = unused ? "; --registry does not count under a merge base, pass --merge-base-registry" : "";
+    return indeterminate(args, problems[0].replace("indeterminate: ", "") + hint, "finder-selection-unchecked");
+  }
 
   // The integration stage has its own self-contained computation (see
   // computeIntegrationExit). It branches off here, before any of the
