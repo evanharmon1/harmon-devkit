@@ -1465,10 +1465,9 @@ row("a version 3 branch copy under a version 2 base reports the cause too", () =
     carries(output.branch_cross_validation.indeterminate, list, "did not parse as JSON");
 });
 
-row("the skills-pin guide runs the target release's reader at every rigor level", () => {
+row("the skills-pin guide says to check the policy on the branch that advances the pin", () => {
     const guide = readFileSync(guidePath, "utf8").split("\n## Check the policy with the target reader\n")[1]?.split("\n## ")[0] ?? "";
-    assert.doesNotMatch(guide.split("```sh\n")[1]?.split("\n```")[0] ?? "#", /#/, "the block carries a comment");
-    for (const needed of ["--branch \"$target\"", "\"$reader_dir\" &&", "devflow-policy.mjs", "for level in cursory light standard thorough deep forensic", "--rigor \"$level\""]) {
+    for (const needed of [".skills-sync.yaml", "task sync:skills", "task test:devflow-policy"]) {
         assert.ok(guide.includes(needed), `the guide section does not carry ${needed}`);
     }
 });

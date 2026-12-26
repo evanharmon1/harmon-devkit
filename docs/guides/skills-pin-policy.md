@@ -36,28 +36,14 @@ reader rejected. The refusal is the correct answer for a repository in state 1.
 
 ## Check the policy with the target reader
 
-A newer reader may refuse what the pinned one accepts. Before advancing the pin,
-ask the **target** release's reader about every level (it accepts no other
-`rigor_order`), at the repository root, with that release in the first line:
-
-```sh
-target=vX.Y.Z
-reader_dir="$(mktemp -d)"
-git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$target" \
-  https://github.com/evanharmon1/harmon-devkit "$reader_dir" &&
-for level in cursory light standard thorough deep forensic; do
-  out="$(node "$reader_dir/ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs" resolve \
-    --policy .devflow.toml --registry agent-registry.json --taskfile-dir . --rigor "$level" 2>&1)" ||
-    printf 'rigor %s: exit %s\n%s\n' "$level" "$?" "$out"
-done
-rm -rf "$reader_dir"
-```
-
-After a clone, no output means all resolve. Exit 1 is a refusal naming the value
-to fix first. An undefined level also exits 1 (`has no [rigor.<level>] table`):
-no refusal unless `default_rigor` or `[rigor.by_risk]` names it. Exit 2: an input
-was not read (no `agent-registry.json`, or a syntax error). Exit 3: no check was
-made; a valid version 3 policy exits 3, one with an unknown finder exits 1.
+A newer reader may refuse what the pinned one accepts, and once such a policy is
+the merge-base copy only a maintainer can override it. So on the branch that
+advances the pin, before it is merged: set the new release in `.skills-sync.yaml`,
+run `task sync:skills`, then `task test:devflow-policy`. If it says the reader
+does not accept the policy, fix the policy first, in a change of its own that is
+merged before the pin. Without that task, run the vendored reader's `resolve` on
+`.devflow.toml` with `--registry agent-registry.json --taskfile-dir .`: once with
+the defaults, then once per `--rigor` level with `--breadth` held at the default.
 
 ## The audit
 

@@ -4463,7 +4463,7 @@ function readTaskTargets(explicitFile, taskfileDir) {
     } catch {
       // `cause` names the step that threw.
     }
-    return { unusable: `indeterminate: --task-targets ${JSON.stringify(explicitFile)} ${cause}` };
+    return { unusable: ["indeterminate: --task-targets", JSON.stringify(explicitFile), cause].join(" ") };
   }
   if (taskfileDir) {
     try {
