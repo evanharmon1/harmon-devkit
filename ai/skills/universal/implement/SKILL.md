@@ -775,8 +775,9 @@ publishing.
   requires the full gate under the repository's policy and the budget is
   spent, stop and escalate (do not push and do not substitute a lighter gate
   on your own). Where the gate is counted, the runner refuses a full gate over
-  the budget, and the round-push broker refuses a push that needs it over the
-  budget. A lighter gate
+  the budget, and after a green one the round-push broker runs the lighter gate
+  by itself; the targeted tests, that required CI will run the full gate on the
+  pushed head, and the record in the pull request body stay with you. A lighter gate
   (`[gates].round_docs` plus targeted tests for
   touched files plus `[gates].secret_scan`) covers that push only where the
   repository's agent instructions, or an attributable operator instruction for

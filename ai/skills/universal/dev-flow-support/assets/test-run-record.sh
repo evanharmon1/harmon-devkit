@@ -4645,7 +4645,7 @@ if (!full.disclosures.some(({ code }) => code === 'off-profile-tier') ||
 }
 const profile = JSON.parse(readFileSync(planFile)).revisions.at(-1).plan.policy
 full.rigor = { ...full.rigor, level: profile.rigor, source: profile.rigor_source }
-full.rounds = { ...full.rounds, ...profile.caps, integration_exempt: profile.caps.integration }
+full.rounds = { ...full.rounds, full_gate_runs: null, ...profile.caps, integration_exempt: profile.caps.integration }
 full.breadth = { ...full.breadth, ...profile.breadth, max_in_flight: profile.breadth.max_in_flight ?? profile.breadth.max_parallel_agents }
 full.strategy.name = profile.strategy
 for (const [role, tier] of Object.entries(profile.role_tiers)) full.roles[role].tier = tier

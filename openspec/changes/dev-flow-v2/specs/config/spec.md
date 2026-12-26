@@ -102,6 +102,9 @@ The `[gates]` table SHALL name `round_code`, `round_docs`, `secret_scan`, and
 `docs_only_paths` allowlist. A consumer SHALL compose `task <target>` and SHALL
 reject values containing arguments, spaces, or paths. The push broker SHALL
 recompute the diff classification rather than trust the caller's assertion.
+Where the run's budget of full gate runs is spent and the last full gate was
+green on a commit of the push with no merge after it, the broker SHALL run
+`round_docs` in place of `round_code` and say so in its evidence.
 
 #### Scenario: Config attempts to mint a shell command
 

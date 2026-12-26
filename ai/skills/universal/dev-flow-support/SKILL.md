@@ -183,10 +183,12 @@ The orchestrator has two commands, and neither starts a gate:
 
 The fix-round push is counted the same way, always: `review/assets/push-fix-round.sh`
 gives its broker the run's record by itself. The broker starts the full gate
-through the runner and never over a spent budget: it refuses the push, unless
-`--spent-budget-permission` gives it the operator's instruction in words, and
-then it runs the lighter gate after a green full gate. It does not take the
-word for one more full gate; that is the runner's, above.
+through the runner and never over a spent budget. After a green last full gate
+it then runs `[gates].round_docs` and the secret scan by itself, for the verified
+commit and a later fix alike. In any other case, a merge since then included, it
+refuses and names the way out. That the targeted tests ran, that required CI will
+run the full gate on the pushed head, and that the pull request says so stays
+with whoever pushes: the broker cannot check it.
 
 The rules of the runner itself (the attempt files, the deadline of a hold, the
 slots, and the way out when a file is damaged) are in harmon-devkit's

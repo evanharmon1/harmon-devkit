@@ -14,8 +14,8 @@ trusted target branch ref. Scratch must resolve outside that worktree.
 The broker starts the full gate through the merge base's gate runner and
 counts it for the issue of the run, under the limits of the run's record,
 which this command passes by itself. --spent-budget-permission is the
-operator's instruction for a push over a spent budget (see round-push.sh
---help). A broker from before the gate runner cannot count: this command
+operator's instruction, only for a merge base whose broker still asks for it;
+a newer one refuses it. A broker from before the gate runner cannot count: this command
 says so, and refuses a run that has a limit on full gates until its branch
 is up to date with the default branch.
 A stale event is cancelled only after observing its head absent remotely;

@@ -170,9 +170,10 @@ and the budget is spent, stop and escalate unless the repository's agent
 instructions or an attributable operator instruction for this run permit
 substituting {{post-budget-fix-gate}}; if the full gate last ran red or left
 no result when the budget is spent, stop and report BLOCKED — never report a
-red gate as passing. The fix-round push broker holds the same line: it refuses
-a code push over a spent budget unless it is given the operator's instruction
-in words.
+red gate as passing. The fix-round push broker holds the same line: over a spent budget
+it runs the lighter gate by itself after a green full gate, and refuses after any other. That the
+targeted tests ran, that required CI will run the full gate on the pushed head, and that the
+pull request says so stays with whoever pushes.
 
 Active `run.json.started_at` plus `wall_clock_min` is the only deadline source;
 do not restart the clock at dispatch or resume.

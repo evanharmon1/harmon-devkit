@@ -2301,8 +2301,10 @@ slate. The orchestrator reads the state of a run's issue with
 operator's decision sets an expired hold aside with
 `gate-runner.mjs reopen --record <record directory>`.
 `review/assets/push-fix-round.sh` passes the run's record to its broker by
-itself; only on the operator's instruction the orchestrator adds
-`--spent-budget-permission` with that instruction in words. When the operator
+itself, which runs the lighter gate over a spent budget after a green full gate;
+that the targeted tests ran, that required CI will run the full gate on the pushed
+head, and that the pull request says so stays with whoever pushes. Its `--spent-budget-permission`
+is only for a merge base whose broker still asks for the operator's words. When the operator
 allows one more full gate over a spent budget, the orchestrator passes those
 words on to the lane, which starts the gate with them. A spent budget is a ceiling on work and never a verdict: if the full gate last ran red or
 left no result when the budget is spent, report the lane as blocked and escalate —
