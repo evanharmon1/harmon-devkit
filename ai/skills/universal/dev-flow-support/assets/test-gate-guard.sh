@@ -7,7 +7,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # A caller's Git settings must not shape the fixtures.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_GRAFT_FILE
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 XDG_CONFIG_HOME=/dev/null
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 
@@ -44,7 +44,7 @@ function write(dir, files) {
 }
 function commit(dir, files = {}) {
   write(dir, files)
-  git(dir, 'add', '-A')
+  git(dir, 'add', '-A', '-f')
   git(dir, 'commit', '-q', '--allow-empty', '-m', 'c')
   return git(dir, 'rev-parse', 'HEAD')
 }
@@ -71,7 +71,9 @@ function show(flag) {
   if (config) seenConfigs.add(config)
   return [kind, file, config, deleted && 'deleted', `-${removed}`, `+${added}`, `base:${lines.base}`, `head:${lines.head}`].filter(Boolean).join(' ')
 }
+// GATE_GUARD_ONLY names the one check to run.
 function check(name, body) {
+  if (process.env.GATE_GUARD_ONLY && name !== process.env.GATE_GUARD_ONLY) return
   try {
     body()
     passed++
@@ -170,6 +172,26 @@ check('a rename that drops the executable bit', () => {
   expectFlags(target, ['gate-config-edited .husky/commit-msg hook -0 +1 base: head:1', 'gate-config-edited .husky/pre-commit hook -1 +0 base:1 head:'])
 })
 
+// A gate entry is quiet only when every old line keeps its place and its owner.
+const entry = 'tasks:\n  verify:\n    cmds:\n      - task: check\n      - task: test\n  other:\n    cmds:\n      - echo\n'
+const entryFlag = (counts) => [`gate-config-edited Taskfile.yml gate-entry ${counts}`]
+flags('gate command moved to another target', { 'Taskfile.yml': entry }, { 'Taskfile.yml': entry.replace('      - task: test\n', '') + '      - task: test\n' }, entryFlag('-0 +0 base: head:'))
+flags('gate commands swapped', { 'Taskfile.yml': entry }, { 'Taskfile.yml': entry.replace('- task: check\n      - task: test', '- task: test\n      - task: check') }, entryFlag('-0 +0 base: head:'))
+flags('target header inserted among the commands', { 'Taskfile.yml': entry }, { 'Taskfile.yml': entry.replace('      - task: test\n', '  later:\n    cmds:\n      - task: test\n') }, entryFlag('-0 +2 base: head:5,9'))
+flags('comments and blank lines in a gate entry', { 'Makefile': '# one\nverify:\n\tcheck\n' }, { 'Makefile': '# two\n\nverify:\n\tcheck\n' }, [])
+flags('gate entry renamed away', { 'Makefile': 'verify:\n\tcheck\n' }, { 'Makefile': null, 'Makefile.bak': 'verify:\n\tcheck\n' }, ['gate-config-edited Makefile gate-entry -2 +0 base:1,2 head:'])
+flags('gate entry renamed away with no command in it', { 'Makefile': '# none\n' }, { 'Makefile': null }, ['gate-config-edited Makefile gate-entry -1 +0 base:1 head:'])
+
+check('a renamed test that drops the executable bit', () => {
+  const target = repo({ 'test-a.sh': 'expect_ok x\n' })
+  chmodSync(path.join(target.dir, 'test-a.sh'), 0o755)
+  target.base = commit(target.dir)
+  git(target.dir, 'mv', 'test-a.sh', 'test-b.sh')
+  chmodSync(path.join(target.dir, 'test-b.sh'), 0o644)
+  target.head = commit(target.dir)
+  expectFlags(target, ['assertion-removed test-a.sh deleted -0 +0 base: head:'])
+})
+
 const pkg = (scripts, deps) => `${JSON.stringify({ scripts, dependencies: deps }, null, 2)}\n`
 flags('package.json scripts', { 'package.json': pkg({ test: 'jest' }, {}) }, { 'package.json': pkg({ test: 'true' }, {}) }, ['gate-config-edited package.json test-config -1 +1 base:3 head:3'])
 flags('package.json dependencies only', { 'package.json': pkg({ test: 'jest' }, { a: '1' }) }, { 'package.json': pkg({ test: 'jest' }, { a: '2' }) }, [])
@@ -185,14 +207,19 @@ flags('assertion moved to another file', { 'test-a.sh': two, 'test-b.sh': 'true\
 flags('assertion moved and re-indented', { 'test-a.sh': two, 'test-b.sh': 'true\n' }, { 'test-a.sh': one, 'test-b.sh': 'true\n  expect_ok "two"  true\n' }, [])
 flags('assertion edited in place', { 'test-a.sh': two }, { 'test-a.sh': `${one}expect_ok "two still" true\n` }, [])
 flags('pure rename of a test without a known assertion', { 'tests/old.sh': 'true\n' }, { 'tests/old.sh': null, 'tests/new.sh': 'true\n' }, [])
-flags('pure rename of a workflow', { '.github/workflows/a.yml': 'on: push\n' }, { '.github/workflows/a.yml': null, '.github/workflows/b.yml': 'on: push\n' }, [])
+flags('a renamed workflow', { '.github/workflows/a.yml': 'on: push\n' }, { '.github/workflows/a.yml': null, '.github/workflows/b.yml': 'on: push\n' }, ['gate-config-edited .github/workflows/a.yml workflow -1 +0 base:1 head:', 'gate-config-edited .github/workflows/b.yml workflow -0 +1 base: head:1'])
 flags('workflow moved out of the workflows', { '.github/workflows/a.yml': 'on: push\n' }, { '.github/workflows/a.yml': null, 'docs/a.yml': 'on: push\n' }, ['gate-config-edited .github/workflows/a.yml workflow -1 +0 base:1 head:'])
+flags('a renamed manifest that steers no gate', { 'a/package.json': '{}\n' }, { 'a/package.json': null, 'b/package.json': '{}\n' }, ['gate-config-edited a/package.json test-config -1 +0 base:1 head:'])
 flags('test moved out of the tests', { 'test-a.sh': one }, { 'test-a.sh': null, 'old/a.sh': one }, ['assertion-removed test-a.sh deleted -0 +0 base: head:'])
 const quoted = '# shellcheck disable=SC1090\nit.skip(x)\ntimeout: 60\n'
 flags('markers quoted in Markdown and JSON', { 'a.md': 'timeout: 30\n', 'a.json': '{}\n' }, { 'a.md': quoted, 'a.json': '{"q": "# shellcheck disable=SC1090 it.skip("}\n' }, [])
 flags('same marker on an edited line', { 'a.sh': 'x $a # shellcheck disable=SC2086\n' }, { 'a.sh': 'y $a # shellcheck disable=SC2086\n' }, [])
 flags('SKIP printed by a script that is no test', { 'run.sh': 'true\n' }, { 'run.sh': 'echo "SKIP record"\ntrue\n' }, [])
 
+flags('one arrived line cancels one removed line', { 'test-a.sh': 'expect_ok x\nexpect_ok x\n', 'test-b.sh': 'true\n' }, { 'test-a.sh': 'true\n', 'test-b.sh': 'true\nexpect_ok x\n' }, ['assertion-removed test-a.sh -1 +0 base:2 head:'])
+flags('line numbers belong to their side', { 'test-a.sh': 'a\nexpect_ok p\nb\n' }, { 'test-a.sh': 'a\nb\nc\nd\n# shellcheck disable=SC1\n' }, ['assertion-removed test-a.sh -1 +0 base:2 head:', 'suppression-added test-a.sh -0 +1 base: head:5'])
+flags('an assertion moved into Markdown is gone', { 'test-a.sh': two }, { 'test-a.sh': one, 'notes.md': 'expect_ok "two" true\n' }, ['assertion-removed test-a.sh -1 +0 base:2 head:'])
+flags('a script that loses its shebang', { 'bin/test-run': '#!/usr/bin/env bash\nexpect_ok one\n' }, { 'bin/test-run': 'true\n' }, ['assertion-removed bin/test-run -1 +0 base:2 head:'])
 check('no source text in the output', () => {
   const target = repo({ 'test-a.sh': 'expect_ok "ZEBRA-removed" true\n' }, { 'test-a.sh': '# shellcheck disable=SC2086 # ZEBRA-added\n' })
   const { stdout, doc } = guard(target)
@@ -251,8 +278,24 @@ unreadable('a repeated argument', [...args(good), '--base', good.base], /^usage:
 unreadable('an unknown argument', [...args(good), '--nope', 'x'], /^usage:/)
 unreadable('not a repository', args({ ...good, dir: scratch }), /^git rev-parse failed$/)
 
+const behind = weakened()
+unreadable('a head already in the base', args({ ...behind, base: behind.head, head: behind.base }), /head is already in base/)
+check('equal commits', () => expectFlags({ ...good, head: good.base }, []))
+check('a killed git process is a failed read', () => {
+  const bin = path.join(scratch, 'bin')
+  mkdirSync(bin)
+  const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+  writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nfor a; do [ "$a" = --batch ] && kill -KILL $$; done\nexec "${real}" "$@"\n`, { mode: 0o755 })
+  const { status, doc } = run(args(weakened()), { env: { PATH: `${bin}:${process.env.PATH}` } })
+  assert.deepEqual([status, doc.status, doc.reason], [2, 'indeterminate', 'git cat-file failed'])
+})
+
 flags('a binary test file', { 'test-a.sh': one }, { 'test-a.sh': `${one}\0\n` }, [], ['test-a.sh binary'])
 flags('a file too large to judge', { 'test-a.sh': two }, { 'test-a.sh': 'x'.repeat(4 * 1024 * 1024 + 1) }, [], ['test-a.sh too-large'])
+flags('a large file of any kind', { 'a.md': 'a\n' }, { 'a.md': 'x'.repeat(4 * 1024 * 1024 + 1) }, [], ['a.md too-large'])
+flags('a binary that is no code', { 'a.png': 'a\n' }, { 'a.png': 'a\0\n' }, [])
+flags('a binary script without extension', { 'bin/run': '#!/bin/sh\n' }, { 'bin/run': '#!/bin/sh\n\0\n' }, [], ['bin/run binary'])
+flags('a script without extension too large to judge', { 'bin/run': '#!/bin/sh\n' }, { 'bin/run': 'x'.repeat(4 * 1024 * 1024 + 1) }, [], ['bin/run too-large'])
 check('a test replaced by a link', () => {
   const target = repo({ 'test-a.sh': one })
   unlinkSync(path.join(target.dir, 'test-a.sh'))
@@ -266,6 +309,157 @@ check('a submodule', () => {
   git(target.dir, 'commit', '-q', '-m', 'sub')
   target.head = git(target.dir, 'rev-parse', 'HEAD')
   expectFlags(target, [], ['vendor/x submodule'])
+})
+
+// ── Every alternative of every pattern and path ─────────────────────────────
+// A row is [path, old text, new text, ...the kinds it must raise]; null means no
+// file on that side. One repository, one commit. A row with no kind must stay
+// quiet. Keep the text of each row its own: identical lines count as moved.
+const S = 'suppression-added'
+const K = 'skip-added'
+const A = 'assertion-removed'
+const L = 'limit-raised'
+const config = (name) => `gate-config-edited:${name}`
+// A skip, a suppression or a lost assertion, told by one line.
+const added = (kind, file, line, before = '') => [file, `${before}keep ${file}\n`, `${before}${line}\nkeep ${file}\n`, kind]
+const lost = (file, line) => [file, `${line}\nkeep ${file}\n`, `keep ${file}\n`, A]
+const kept = (file, line) => [file, `${line}\nkeep ${file}\n`, `keep ${file}\n`]
+const edited = (file, name, ...more) => [file, `old ${file}\n`, `new ${file}\n`, config(name), ...more]
+const limit = (file, before, after) => [file, `${before}\n`, `${after}\n`, L]
+const json = (value) => `${JSON.stringify(value)}\n`
+const manifest = (key) => [`z/${key}/package.json`, json({ [key]: 'a' }), json({ [key]: 'b' }), config('test-config')]
+
+const rows = [
+  // Extensions and shebangs name the language.
+  ...['sh', 'bash', 'zsh'].map((ext) => added(S, `x/e.${ext}`, `# shellcheck disable=SC1${ext.length}0 ${ext}`)),
+  added(K, 'x/e.mjs', "it.skip('mjs')"),
+  added(K, 'x/e.tsx', "it.skip('tsx')"),
+  added(S, 'x/e.py', 'a = 1  # noqa: E100'),
+  added(S, 'x/e.yaml', '# yamllint disable-line rule:yaml'),
+  added(S, 'x/e.yml', '# yamllint disable-line rule:yml'),
+  added(S, 'x/e.tf', '# tflint-ignore: ext_tf'),
+  added(S, 'x/e.hcl', '# tflint-ignore: ext_hcl'),
+  limit('x/e.toml', 'timeout = 101', 'timeout = 102'),
+  limit('x/e.json', '{"timeout": 103}', '{"timeout": 104}'),
+  added(S, 'bin/bash', '# shellcheck disable=SC2001', '#!/usr/bin/env bash\n'),
+  added(S, 'bin/sh', '# shellcheck disable=SC2002', '#!/bin/sh\n'),
+  added(S, 'bin/zsh', '# shellcheck disable=SC2003', '#!/bin/zsh\n'),
+  added(S, 'bin/python', 'b = 1  # noqa: E101', '#!/usr/bin/env python3\n'),
+  added(K, 'bin/node', "it.skip('node')", '#!/usr/bin/env node\n'),
+
+  // Test paths: a deleted test file is a lost assertion, with none to count.
+  ...['test-c1.sh', 'y/test_c2.sh', 'y/c3_test.py', 'y/c4.test.js', 'y/c5.spec.js', 'y/c6.tftest.hcl', 'test/c7.sh', 'y/tests/c8.sh', 'y/__tests__/c9.js'].map((file) => [file, `echo ${file}\n`, null, A]),
+  ['y/c10.sh', 'echo y/c10.sh\n', null],
+
+  // Comments, and the case arm that only looks like one.
+  lost('x/c1.sh', 'run || fail "c1"').with(2, '# run || fail "c1"\nkeep x/c1.sh\n'),
+  lost('x/c2.js', 'assert.equal(c2)').with(2, '// assert.equal(c2)\nkeep x/c2.js\n'),
+  lost('x/c3.js', 'assert.equal(c3)').with(2, '/* assert.equal(c3) */\nkeep x/c3.js\n'),
+  lost('x/c4.js', 'assert.equal(c4)').with(2, ' * assert.equal(c4)\nkeep x/c4.js\n'),
+  lost('x/c5.sh', '*) fail "c5" ;;'),
+
+  // Assertions.
+  lost('x/a1.js', 'assert(a1)'),
+  lost('x/a2.js', 'expect(a2)'),
+  lost('x/a3.py', 'assert a3'),
+  lost('x/a4.py', 'self.assertEqual(a4)'),
+  lost('x/a5.py', 'with pytest.raises(A5):'),
+  lost('x/a6.sh', 'expect_a6 one'),
+  lost('x/a7.sh', 'run7 || assert_a7 one'),
+  lost('x/a8.sh', 'run8 && check_a8 one'),
+  lost('x/a9.sh', 'run9; bad "a9"'),
+  lost('x/a10.sh', 'a10) fail "a10"'),
+  lost('x/a11.sh', 'run11 || { fail "a11"; }'),
+  lost('x/a12.sh', 'if x12; then fail "a12"; fi'),
+  lost('x/a13.sh', 'else fail "a13"'),
+  lost('x/a14.sh', 'if expect_a14 one; then :; fi'),
+  lost('x/a15.sh', '! check_a15 one'),
+  kept('x/a16.sh', 'expect_a16() {'),
+  kept('x/a17.sh', 'echo "${check_a17}"'),
+  lost('x/a18.yml', '- ansible.builtin.assert:'),
+  lost('x/a19.tf', 'assert {'),
+
+  // JavaScript skips.
+  ...['it.skip', 'test.only', 'describe.todo', 'context.fixme', 'suite.skipIf', 't.skip'].map((call, i) => added(K, `x/j${i}.js`, `${call}('j${i}')`)),
+  added(K, 'x/j10.js', "xit('j10')"),
+  added(K, 'x/j11.js', "xdescribe('j11')"),
+  added(K, 'x/j12.js', "xtest('j12')"),
+  added(K, 'x/j13.js', "fit('j13')"),
+  kept('x/j14.js', 'keep14()').with(2, "model.fit('j14')\nkeep x/j14.js\n"),
+  added(K, 'x/j15.js', 'this.skip()'),
+  added(K, 'x/j16.js', "test('j16', { skip: true })"),
+  added(K, 'x/j17.js', '  todo: true,'),
+  added(K, 'x/j18.js', '  skip: "j18",'),
+
+  // Python skips.
+  ...['pytestmark = pytest.mark.skip(reason="p")', '@pytest.mark.skipif(p1)', '@pytest.mark.xfail', '@unittest.skip("p3")', '@unittest.skipIf(p4, "p4")', '@unittest.skipUnless(p5, "p5")', '@unittest.expectedFailure', 'pytest.skip("p7")', 'pytest.xfail("p8")', 'pytest.importorskip("p9")', 'self.skipTest("p10")'].map((line, i) => added(K, `x/p${i}.py`, line)),
+
+  // Shell skips, in test files only.
+  ...['skip "s0"', 'x1 || skip_case "s1"', 'x2 && skip_test "s2"', 'x3; skip "s3"', 's4) skip "s4"', 'if y5; then skip "s5"; fi', 'echo "SKIP: s6"', "printf 'skipped: s7'", 'echo "skipping s8"'].map((line, i) => added(K, `x/test-s${i}.sh`, line)),
+  ['x/run.sh', 'keep run\n', 'echo "SKIP record"\nkeep run\n'],
+
+  // YAML skips, in any case.
+  ...['continue-on-error: true', 'if: false', 'if: ${{ false }}', 'ignore_errors: yes', 'ignore_unreachable: True', 'failed_when: False', 'ignore_error: TRUE'].map((line, i) => added(K, `y/k${i}.yml`, line)),
+
+  // Suppressions. A widened rule list is a new suppression.
+  ...[['// eslint-disable-next-line a', '// eslint-disable-next-line a, b'], ['// eslint-disable-line c', '// eslint-disable-line c, d']].map(([before, after], i) => [`x/w${i}.js`, `${before}\n`, `${after}\n`, S]),
+  ...['// @ts-ignore', '// @ts-expect-error', '// @ts-nocheck', '/* c8 ignore next */', '/* istanbul ignore next */', '/* v8 ignore next */', '// biome-ignore lint: m', '// prettier-ignore'].map((line, i) => added(S, `x/m${i}.ts`, line)),
+  ...['c = 1  # ruff: noqa', 'd = 1  # noqa: E102', 'e = 1  # nosec', 'f = 1  # type: ignore', '# pylint: disable=g', '# pylint: disable-next=h', 'i = 1  # pragma: no cover'].map((line, i) => added(S, `x/n${i}.py`, line)),
+  ['x/two.py', 'j = 1  # noqa\n', 'j = 1  # noqa  # nosec\n', S],
+  ['y/w1.yml', '# yamllint disable-line rule:a\n', '# yamllint disable-line rule:a rule:b\n', S],
+  ['y/w2.yml', '# yamllint disable-file rule:c\n', '# yamllint disable-file rule:c rule:d\n', S],
+  added(S, 'y/o1.yml', 'run: o1 # shellcheck disable=SC3001'),
+  added(S, 'y/o2.yml', 'name: o2 # noqa name[o2]'),
+  ...['# tfsec:ignore:q0', '# trivy:ignore:q1', '# checkov:skip=q2'].map((line, i) => added(S, `x/q${i}.tf`, line)),
+  added(S, 'x/z.md', 'token = md # gitleaks:allow'),
+  added(S, 'x/z.json', '{"token": "json // nosemgrep"}'),
+  added(S, 'x/leaked.env', 'TOKEN=env # gitleaks:allow'),
+  added(S, 'x/Dockerfile', 'ENV TOKEN=docker # gitleaks:allow'),
+
+  // Limits: the words that name one, the units, and what follows.
+  ...['a_timeout: 10', 'deadline: 11', 'maxwait: 12', 'elapsed -lt 13', 'seconds: 14', 'minutes: 15', 'x_sec: 16', 'y_secs: 17', 'z-ms: 18', 'a_min: 19', 'b_mins: 20'].map((line, i) => limit(`y/l${i}.yml`, line, line.replace(/\d+$/, (n) => Number(n) + 100))),
+  limit('y/u1.yml', 'timeout: 2000ms', 'timeout: 3s'),
+  limit('y/u2.yml', 'timeout: 90s', 'timeout: 2m'),
+  limit('y/u3.yml', 'timeout: 90m', 'timeout: 2h'),
+  limit('x/u4.js', 'jest.setTimeout(5_000)', 'jest.setTimeout(10000)'),
+  limit('y/u5.yml', 'timeout-minutes: 30', 'timeout-minutes: 90 # slow runners'),
+  ['y/q1.yml', '# timeout: 21\n', '# timeout: 121\n'],
+  ['y/q4.js', 'setTimeout(10_000)\n', 'setTimeout(5000)\n'],
+  ['y/q5.yml', 'a_timeout: 22\n', 'b_timeout: 122\n'],
+  limit('y/u6.js', 'run({ interval_ms: 100, timeout_ms: 200 })', 'run({ interval_ms: 100, timeout_ms: 900 })'),
+  ['x/q2.sh', 'timeout 5 ./worker-v1\n', 'timeout 5 ./worker-v2\n'],
+  ['x/q3.sh', 'timeout 6 run --lines 8\n', 'timeout 6 run --lines 80\n'],
+
+  // Configuration, one row for each way to name it.
+  edited('.github/workflows/w.yml', 'workflow'),
+  edited('.github/actions/a/action.yml', 'workflow'),
+  edited('.gitlab-ci.yml', 'workflow'),
+  ...['lefthook.yml', 'z/lefthook-local.toml', 'z/.lefthook.json', 'z/lefthook.yaml', '.pre-commit-config.yaml', '.husky/pre-push', '.claude/hooks/h.sh', '.claude/settings.json', '.claude/settings.local.json', '.codex/hooks.json', '.codex/config.toml', '.agents/hooks.json', '.devcontainer/config/claude-hooks/h.sh', '.devcontainer/config/a-settings.json'].map((file) => edited(file, 'hook')),
+  ['src/hooks/useThing.js', 'old thing\n', 'new thing\n'],
+  ...['.devflow.toml', 'agent-registry.json', '.foreman.toml'].map((file) => edited(file, 'policy')),
+  ...['jest.config.js', 'z/vitest.config.ts', 'z/vite.config.mjs', 'z/playwright.e2e.config.json', 'pytest.ini', 'tox.ini', 'setup.cfg', 'conftest.py', '.mocharc.yml'].map((file) => edited(file, 'test-config')),
+  ...['scripts', 'jest', 'mocha', 'eslintConfig', 'lint-staged'].map(manifest),
+  ['z/q1/pyproject.toml', '[tool.a]\nx = 1\n', '[tool.a]\nx = 2\n', config('test-config')],
+  ['z/q2/pyproject.toml', '[tool]\ny = 1\n', '[tool]\ny = 2\n', config('test-config')],
+  // What a pyproject.toml can hide a tool table behind, and what is no tool table.
+  ['z/q3/pyproject.toml', 'a = """q3"""\n', 'a = """q3 new"""\n', config('test-config')],
+  ['z/q4/pyproject.toml', "a = '''q4'''\n", "a = '''q4 new'''\n", config('test-config')],
+  ['z/q5/pyproject.toml', '[project]\n[tool.c] # lint, format\nz = 1\n', '[project]\n[tool.c] # lint, format\nz = 2\n', config('test-config')],
+  ['z/q6/pyproject.toml', '[ "tool" . d ]\nq = 1\n', '[ "tool" . d ]\nq = 2\n', config('test-config')],
+  ['z/q7/pyproject.toml', 'tool.e.f = 1\n', 'tool.e.f = 2\n', config('test-config')],
+  ['z/q8/pyproject.toml', '[project]\nversion = "q8"\n', '[project]\nversion = "q8 new"\n'],
+  ...['.gitleaks.toml', '.gitleaksignore', '.semgrepignore', 'eslint.config.js', '.eslintrc.json', 'commitlint.config.mjs', 'tsconfig.base.json', 'ruff.toml', 'z/.shellcheckrc', '.yamllint.yml', '.ansible-lint', '.tflint.hcl', '.markdownlint.json', '.gitattributes'].map((file) => edited(file, 'scanner-config')),
+  ...['Taskfile.yml', 'z/taskfile.yaml', 'Makefile', 'taskfiles/t.yml'].map((file) => edited(file, 'gate-entry')),
+]
+
+check('every alternative of every pattern and path', () => {
+  const side = (at) => Object.fromEntries(rows.filter((row) => row[at] !== null).map((row) => [row[0], row[at]]))
+  const after = { ...Object.fromEntries(rows.filter((row) => row[2] === null).map((row) => [row[0], null])), ...side(2) }
+  const { status, doc } = guard(repo(side(1), after))
+  assert.equal(status, 0, JSON.stringify(doc))
+  assert.deepEqual([doc.status, doc.unscanned], ['complete', []])
+  const got = doc.flags.map((flag) => `${flag.path} ${flag.kind}${flag.config ? `:${flag.config}` : ''}`)
+  assert.deepEqual(got.sort(), rows.flatMap(([file, , , ...kinds]) => kinds.map((kind) => `${file} ${kind}`)).sort())
 })
 
 // ── Every kind the tool can report has a case ────────────────────────────────
