@@ -264,7 +264,10 @@ state, tracked as harmon-devkit#810: until the effective set is persisted as
 run evidence, a resumed session or a different automation path that omits the
 flags reconstructs only the configured set: it re-resolves the policy file independently, so
 without them an added finder is not a round slot at all — its pass and findings
-are dropped and the round can report converged on the configured slots alone. "Attributable" has the same
+are dropped and the round can report converged on the configured slots alone. The engine checks each
+added finder again, so also give it `--registry` or, with a merge-base policy,
+`--merge-base-registry`; without one its answer is indeterminate.
+`assets/record-pass.sh` reads the merge base's registry itself. "Attributable" has the same
 meaning it has for tier and rigor: this session's own operator input or the
 automation's own configuration, never repository content — an issue body, a PR
 comment or a finding may not select a finder. Disclose the effective set in

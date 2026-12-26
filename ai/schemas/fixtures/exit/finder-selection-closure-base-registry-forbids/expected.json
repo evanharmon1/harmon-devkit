@@ -1,0 +1,4 @@
+{
+  "usage_error": true,
+  "stderr_contains": "per-run selection adds \"codex-adversarial\", whose registry entry permits only stage(s) review"
+}

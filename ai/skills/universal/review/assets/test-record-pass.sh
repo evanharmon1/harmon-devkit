@@ -2113,6 +2113,25 @@ exec '${realGit}' "$@"
     assert.equal(npRes.status, 0, npRes.stderr);
     assert.equal(JSON.parse(npRes.stdout).recovered_findings[0].provenance_status, 'verified');
     console.log('PASS (edge case 5): recovers retained round with no .devflow.toml at reviewed tree, merge base, or tool repo');
+
+    // The registry at the run's own merge base judges its added finders. The
+    // default branch has since dropped two of them and gained `ghost`.
+    const known = registry.finders.find((f) => f.slug === 'codex-verification');
+    noPol.sg('switch', '-q', 'main');
+    put(join(noPol.sRepo, 'agent-registry.json'), { ...registry, finders: [...registry.finders.filter((f) => !['codex-adversarial', 'codex-verification'].includes(f.slug)), { ...known, slug: 'ghost' }] });
+    noPol.sg('commit', '-qam', 'another registry');
+    noPol.sg('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    noPol.sg('switch', '-q', 'fix-no-policy');
+    const runFile = join(noPol.sDir, 'run.json'), recorded = read(runFile);
+    for (const [slug, status] of [['codex-verification', 0], ['ghost', 2]]) {
+      put(runFile, { ...recorded, finder_selection: [...recorded.finder_selection, { stage: 'review', configured: [], requested: [slug], effective: [slug] }] });
+      const before = hash(noPol.sDir), r = runProver(noPol, null, noPol.h3, [], '3', 'challenge');
+      assert.equal(r.status, status, `${slug}: ${r.stderr}`);
+      if (status === 0) assert.equal(JSON.parse(r.stdout).recovered_findings[0].provenance_status, 'verified');
+      else assert.match(r.stderr, /trusted verifier failed for challenge round 3 \(exit 1\)/);
+      assert.equal(hash(noPol.sDir), before, `${slug}: the record changed`);
+    }
+    console.log("PASS: recovery judges added finders by the registry of the run's own merge base, not today's");
   }
 
   // 3g. Edge Case 6: Lane in another repository (--conductor-root).
@@ -2994,6 +3013,18 @@ for (const name of ['.devflow.toml', 'agent-registry.json']) {
   accepted(name, run, join(own, SOURCE), 'kit');
   run.refused(`${name}: another tool`, NOT_BASE, join(root, `outside-${converging.branch}`, SOURCE));
   console.log(`PASS: a change to ${name} alone is recorded from the session's own checkout`);
+}
+// 5b. A run's added finder is judged by the merge base's registry. The branch
+// adds `ghost` to its own and drops a finder that the merge base still knows.
+{
+  const run = kit.openRun('added-finder', () => {
+    const file = join(kit.repo, 'agent-registry.json'), registry = read(file);
+    const known = registry.finders.find((f) => f.slug === 'copilot-adversarial');
+    put(file, { ...registry, finders: [...registry.finders.filter((f) => f !== known), { ...known, slug: 'ghost' }] });
+  });
+  run.refused('a finder only the branch knows', /policy fails cross-validation: \[stage\.challenge\] per-run selection adds unknown finder "ghost"/, kit.trusted, ['--add-finder', 'challenge:ghost']);
+  accepted('a finder only the merge base knows', run, kit.trusted, 'kit', ['--add-finder', 'challenge:copilot-adversarial']);
+  console.log("PASS: the merge base's registry judges an added finder, not the branch's");
 }
 // 6. No governing file changed: the recorder's own engine, or a supplied one.
 {

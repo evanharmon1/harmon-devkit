@@ -695,6 +695,10 @@ async function runRecoveryWithClosure({
       '--policy', hasHeadPolicy ? headPolicyPath : join(snapDir, 'absent.devflow.toml'),
       ...(hasMbPolicy ? ['--merge-base-policy', mbPolicyPath] : (hasHeadPolicy ? ['--merge-base-policy-absent'] : [])),
     ]
+    const registryPath = join(snapDir, 'agent-registry.json')
+    if (run.finder_selection?.length && extractCommitBlobIfPresent(laneRoot, historicalMergeBase, 'agent-registry.json', registryPath)) {
+      policyArgs.push('--registry', registryPath, '--merge-base-registry', registryPath)
+    }
 
     const exitArgs = [
       exitEnginePath,
