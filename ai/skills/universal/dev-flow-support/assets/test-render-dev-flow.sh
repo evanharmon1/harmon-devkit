@@ -2136,6 +2136,25 @@ run policy-disclosure --record "$bad_gate_record"
 assert_rc 1
 assert_contains "$err" 'setting must be full_gate_runs or max_concurrent_full_gates'
 
+# Refusal: a gate disclosure whose value is not the one the policy resolved
+# would publish a wrong value in the pull request body (harmon-devkit#2541).
+while IFS='@' read -r edit expected; do
+    jq "$edit" "$gate_override_record/policy.json" >"$bad_gate_record/policy.json"
+    run policy-disclosure --record "$bad_gate_record"
+    assert_rc 1
+    assert_contains "$err" "$expected"
+done <<'CASES'
+.rounds.full_gate_runs = 3@gate-budget-override states full_gate_runs = 2, but the policy resolved 3
+.gates.max_concurrent_full_gates = 5@gate-budget-override states max_concurrent_full_gates = 1, but the policy resolved 5
+(.disclosures[] | select(.setting? == "full_gate_runs") | .value) = "20"@gate-budget-override states full_gate_runs = 20, but the policy resolved 2
+.rounds.full_gate_runs = null@gate-budget-override states full_gate_runs = 2, but the policy resolved no value
+del(.gates.max_concurrent_full_gates)@gate-budget-override states max_concurrent_full_gates = 1, but the policy resolved no value
+CASES
+# The unchanged policy still renders.
+cp "$gate_override_record/policy.json" "$bad_gate_record/policy.json"
+run policy-disclosure --record "$bad_gate_record"
+assert_rc 0
+
 # harmon-devkit#942: the reader's per-finder (model, effort, source) triple and
 # its off-profile disclosure reach the PR body's policy block from policy.json.
 finder_toml="${test_tmp}/finder-override.toml"

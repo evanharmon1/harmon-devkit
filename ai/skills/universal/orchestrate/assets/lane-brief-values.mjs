@@ -3,6 +3,7 @@
 // prose is accepted as an input.
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { Refusal, requireId, itemKey, itemRepository, planGraph } from '../../dev-flow-support/assets/run-record.mjs'
 import { pathMatches, effectiveFence, mayOverlap } from '../../dev-flow-support/assets/plan-revise.mjs'
 
@@ -132,6 +133,19 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
     ? `unbounded (every code round runs ${roundCodeLabel})`
     : `${fullGateRuns} full gate run(s) per issue (${roundCodeLabel})`
   const postBudgetFixGateText = `${roundDocsLabel} + targeted tests for touched files + ${secretScanLabel} (PR CI remains authoritative)`
+  // The command the lane starts its full gate with (dev-flow-support § "Starting
+  // a gate"). It runs as printed: the runner of the checkout that provisions
+  // the lane, since a branch does not supply the program that admits and counts
+  // its own gate, and the record of the run, from which that runner reads the
+  // rest. The brief renders it itself, so the gate commands that the
+  // orchestrator supplies as a fact must not name that gate a second time.
+  const quoted = (text) => `'${text.replace(/'/g, `'\\''`)}'`
+  const fullGateCommand = profile.gates?.round_code
+    ? `node ${quoted(fileURLToPath(new URL('../../dev-flow-support/assets/gate-runner.mjs', import.meta.url)))} run ${profile.gates.round_code} --record ${quoted(runDir)}`
+    : 'No command can be given here: the profile of this lane names no full gate. Ask the orchestrator before you start one.'
+  if (profile.gates?.round_code && facts.gate_commands.split(/[^A-Za-z0-9_:.-]+/).includes(profile.gates.round_code)) {
+    throw new Refusal(`facts.gate_commands names the full gate (${profile.gates.round_code}): leave it out, the brief renders the command for that gate itself`)
+  }
   const deadline = new Date(Date.parse(at) + profile.caps.wall_clock_min * 60000).toISOString().replace(/\.000Z$/, 'Z')
   const projection = `rigor ${profile.rigor} (${profile.rigor_source}); caps ${JSON.stringify(profile.caps)}; breadth ${JSON.stringify(profile.breadth)}; tiers ${JSON.stringify(profile.role_tiers)}; strategy ${profile.strategy} (${profile.strategy_source}); projection file ${runDir}/policy.json`
   const sentinelPrefixes = { ready: 'MERGE-READY', handoff: 'DRAFT-PUBLISHED', blocked: 'BLOCKED' }
@@ -169,7 +183,7 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
     rigor: profile.rigor, 'rigor-source': profile.rigor_source,
     ...Object.fromEntries(['challenge', 'review', 'integration', 'remediation'].map((key) => [`${key}-cap`, String(profile.caps[key])])),
     'min-rounds': String(profile.caps.min_rounds), 'wall-clock-min': String(profile.caps.wall_clock_min), deadline,
-    'full-gate-budget': fullGateBudgetText, 'post-budget-fix-gate': postBudgetFixGateText,
+    'full-gate-budget': fullGateBudgetText, 'post-budget-fix-gate': postBudgetFixGateText, 'full-gate-command': fullGateCommand,
     'max-in-flight': String(profile.breadth.max_in_flight),
     'max-agent-runs': String(profile.breadth.max_agent_runs), 'max-parallel-agents': String(profile.breadth.max_parallel_agents),
     strategy: profile.strategy, 'strategy-source': profile.strategy_source,

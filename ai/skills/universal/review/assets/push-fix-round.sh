@@ -7,10 +7,17 @@ usage() {
 Usage: push-fix-round.sh --run-id ID --active-state FILE --generation N
   --event ID --remote NAME --branch NAME --host HOST --repo OWNER/REPO
   --against REF --scratch-dir DIR [--stale-event ID] [--rigor LEVEL]
-  [--strategy NAME] [-c NAME=VALUE]...
+  [--strategy NAME] [--spent-budget-permission TEXT] [-c NAME=VALUE]...
 
 Run from the clean, committed feature worktree. --against is the owner's
 trusted target branch ref. Scratch must resolve outside that worktree.
+The broker starts the full gate through the merge base's gate runner and
+counts it for the issue of the run, under the limits of the run's record,
+which this command passes by itself. --spent-budget-permission is the
+operator's instruction for a push over a spent budget (see round-push.sh
+--help). A broker from before the gate runner cannot count: this command
+says so, and refuses a run that has a limit on full gates until its branch
+is up to date with the default branch.
 A stale event is cancelled only after observing its head absent remotely;
 use a NEW event ID for the replacement. Repeating an adopted current event
 only reconciles it. Failed pushes are observed and reconciled too; absent
@@ -23,7 +30,7 @@ fail() {
     exit 2
 }
 run_id= active_state= generation= event= remote= branch= host= repo= against= scratch_dir= stale_event=
-policy_args=() transport=()
+policy_args=() transport=() gate_args=() permission=()
 while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || usage
     case "$1" in
@@ -39,6 +46,7 @@ while [ "$#" -gt 0 ]; do
     --scratch-dir) scratch_dir=$2 ;;
     --stale-event) stale_event=$2 ;;
     --rigor | --strategy) policy_args+=("$1" "$2") ;;
+    --spent-budget-permission) permission=("$1" "$2") ;;
     -c) transport+=("$1" "$2") ;;
     *) usage ;;
     esac
@@ -96,6 +104,15 @@ for member in .devflow.toml agent-registry.json scripts/gitleaks-scan.sh \
 done
 [ -f "$(dirname "$reader")/lib/toml-lite.mjs" ] && [ ! -L "$(dirname "$reader")/lib/toml-lite.mjs" ] ||
     fail 'merge base lacks the policy reader lib/toml-lite.mjs; no branch-code fallback'
+# The broker of this merge base decides how the gate starts. One that knows
+# the gate runner gets the merge base's copy of it and the run's record. An
+# older one starts the gate itself and has none of these options.
+runner=
+if grep -q -- '--run-record' "$broker"; then
+    runner="$(find_asset dev-flow-support/assets/gate-runner.mjs)"
+    [ -f "$(dirname "$runner")/lib/gate-ledger.mjs" ] && [ ! -L "$(dirname "$runner")/lib/gate-ledger.mjs" ] ||
+        fail 'merge base lacks the gate runner lib/gate-ledger.mjs; no branch-code fallback'
+fi
 # Gate targets are authorization inputs, so they come from the merge base,
 # never the feature tree; the gate itself still runs the feature payload.
 # Name the Taskfile explicitly: go-task searches enclosing directories when
@@ -119,6 +136,20 @@ jq -e --arg taskfile "$taskfile" '
     fail 'merge base Taskfile produced an invalid target list'
 "$monitor" check-assets --repo-root "$root"
 state="$("$monitor" state-path --run-id "$run_id" --repo-root "$root")"
+# The run's record is the directory its state lies in: the broker's runner
+# reads everything of the run from there. A broker that cannot count pushes
+# as before, with a warning, but not for a run with a limit on full gates:
+# the gate runner beside this command says whether the run has one.
+record="$(dirname "$state")"
+if [ -n "$runner" ]; then
+    gate_args=(--gate-runner-script "$runner" --run-record "$record" ${permission[@]+"${permission[@]}"})
+else
+    limits="$(node "$asset_dir/../../dev-flow-support/assets/gate-runner.mjs" status --record "$record" --json)" ||
+        fail 'the merge base is from before the gate runner, and whether this run has a limit on full gates could not be read from its record'
+    jq -e '.budget == null and .ceiling == null' <<<"$limits" >/dev/null ||
+        fail 'this run has a limit on full gates, and the broker of its merge base cannot count them: bring the branch up to date with the default branch first'
+    printf 'push-fix-round: the merge base is from before the gate runner: its broker runs the full gate itself and counts nothing for this push\n' >&2
+fi
 mkdir "${state}.push-fix-lock" || fail 'another push command owns this run; inspect stale locks before retrying'
 lock="${state}.push-fix-lock"
 identity=(--state "$state" --run-id "$run_id" --active-state "$active_state" --branch "$branch" --generation "$generation" --repo-root "$root")
@@ -221,7 +252,8 @@ push_rc=0
     --against "$ref" --closure-base "$base" --policy "$closure/.devflow.toml" \
     --devflow-policy-script "$reader" --registry "$closure/agent-registry.json" \
     --gitleaks-script "$closure/scripts/gitleaks-scan.sh" --gitleaks-config "$closure/.gitleaks.toml" \
-    --task-targets "$work/task-targets.json" ${policy_args[@]+"${policy_args[@]}"} ${transport[@]+"${transport[@]}"} || push_rc=$?
+    --task-targets "$work/task-targets.json" ${policy_args[@]+"${policy_args[@]}"} ${gate_args[@]+"${gate_args[@]}"} \
+    ${transport[@]+"${transport[@]}"} || push_rc=$?
 # The only continuation after a failed broker is read/reconciliation, never
 # another push. Keep the broker's failure even if its push actually landed.
 before="$remote_head"

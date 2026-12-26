@@ -205,7 +205,8 @@ become the brand. If any license is unclear, **stop and flag it** rather than gu
 
 ### Phase 5 — Verify — GATE: verification (contrast, responsive, cross-browser)
 
-Run the gates (`task lint:design`, `check`, `verify` — create any that's missing; never `--no-verify`).
+Run the gates (`task lint:design`, `check`, `verify` — create any that's missing; never `--no-verify`);
+start the heavy one, `verify`, through the gate runner where the dev-flow skills are beside this one.
 Build, run the app, and screenshot every view in **both light and dark**, for every state, **and across
 key breakpoints (phone/tablet/desktop) and engines (Chromium/Firefox/WebKit incl. mobile Safari)** —
 Playwright drives all three from one config; set it up if the repo lacks it (agent-browser is

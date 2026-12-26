@@ -96,9 +96,9 @@ Credential or capability failures never justify weakening a workflow or guard.
 ## 4. Verify comprehensively
 
 Follow [the complete verification procedure](./mode-update-verification.md#4-verify-comprehensively):
-`task format`, `assets/diff-template.sh .`, `task verify`, then
-`assets/verify-applied.sh --reconcile-output "$RECONCILE_ROWS" .`. Review workflow
-semantics as well as syntax.
+`task format`, `assets/diff-template.sh .`, then
+`assets/verify-applied.sh --reconcile-output "$RECONCILE_ROWS" .`, which starts
+`task verify` itself. Review workflow semantics as well as syntax.
 Walk audit-mode drift classes, compare the original worklist and persisted
 non-adoption report, and verify every observed row and reconciliation marker.
 Treat remaining `DRIFT` as three possible post-apply outcomes—an intentional

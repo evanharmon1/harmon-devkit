@@ -546,6 +546,13 @@ const errors = authenticateIntegratorReceipt(envelope, { record,
   policy: JSON.parse(readFileSync(process.env.MIRROR_POLICY)), stateFile, repoDir: process.env.MIRROR_ROOT })
 assert(errors.some((error) => error.includes('must exactly mirror codex_cycle')), errors.join('\n'))
 console.log('receipt authentication refuses a mismatched Codex mirror')
+// harmon-devkit#2406: a record written before the reader had a cross-role floor
+// (a companion below the implementer) still replays at receipt admission.
+const preFloor = JSON.parse(readFileSync(process.env.MIRROR_POLICY))
+Object.assign(preFloor.roles.reviewer, { tier: 'economy', profile_tier: 'economy' })
+const replayed = authenticateIntegratorReceipt(envelope, { record, policy: preFloor, stateFile, repoDir: process.env.MIRROR_ROOT })
+assert.deepEqual(replayed, errors, replayed.join('\n'))
+console.log('receipt authentication replays a record from before the cross-role floor')
 NODE
 
 # Bound pre-cycle retrieval to the two retained comment IDs before Node buffers

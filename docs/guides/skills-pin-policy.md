@@ -34,6 +34,17 @@ Read in order:
 Never advance the pin to get past a refusal, and never hand-decode a policy the
 reader rejected. The refusal is the correct answer for a repository in state 1.
 
+## Check the policy with the target reader
+
+A newer reader may refuse what the pinned one accepts, and once such a policy is
+the merge-base copy only a maintainer can override it. So on the branch that
+advances the pin, before it is merged: set the new release in `.skills-sync.yaml`,
+run `task sync:skills`, then `task test:devflow-policy`. If it says the reader
+does not accept the policy, fix the policy first, in a change of its own that is
+merged before the pin. Without that task, run the vendored reader's `resolve` on
+`.devflow.toml` with `--registry agent-registry.json --taskfile-dir .`: once with
+the defaults, then once per `--rigor` level with `--breadth` held at the default.
+
 ## The audit
 
 `ai/skills/universal/orchestrate/assets/consumer-pin-audit.sh` reports which state a repository is in and

@@ -197,6 +197,8 @@ fi
 gate_fingerprint="$(jq -er --arg head "$head" '
   select(.status == "pass" and .condition == "ready" and .head == $head)
   | .fingerprint | select(type == "string" and length > 0)' <<<"$verdict")" || exit 11
+# The second fingerprint uses the check's list of status spans and reads none.
+status_rules="$(jq -c '.status_rules // []' <<<"$verdict")" || exit 11
 
 # Keep the complete passing verdict for both writer checks, not only its digest.
 gate_document="$(mktemp)" || exit 11
@@ -254,7 +256,7 @@ scalars="$(read_scalars)" || undo
 if ! jq -e --arg head "$head" '.state == "OPEN" and .isDraft == false and .headRefOid == $head' <<<"$scalars" >/dev/null; then
     undo
 fi
-fingerprint="$("$gate" fingerprint --repo "$repo" --pr "$pr")" || undo
+fingerprint="$("$gate" fingerprint --repo "$repo" --pr "$pr" --status-rules "$status_rules")" || undo
 if ! jq -e --arg fp "$gate_fingerprint" '.status == "fingerprint" and .fingerprint == $fp' <<<"$fingerprint" >/dev/null; then
     undo
 fi

@@ -1109,6 +1109,16 @@ assert.deepEqual(pinsOf(pinnedPlan, 'l3'), ['lane only', slatePins[1], slateGate
 pinnedPlan = pinned.ok('replace-unprovisioned', { flags: ['--lane', 'l2', '--run-id', 'fresh-l2', '--policy', pinnedPolicy] })
 assert.deepEqual(pinsOf(pinnedPlan, 'l2'), slatePins)
 console.log('  PASS: genesis, added and replaced lanes inherit the slate pins, never those about rigor or the gate budget')
+// harmon-devkit#2541: a lane replaced under a new gate budget states the new one only. Lane l3 holds the pin of a budget of 1.
+const budgetPolicy = join(pinned.repo, 'budget-policy.json')
+const budgetPin = 'gate full_gate_runs=2 (baseline unbounded; source operator)'
+writeFileSync(budgetPolicy, JSON.stringify({ ...fullPolicy, rounds: { ...fullPolicy.rounds, full_gate_runs: 2 },
+  disclosures: [...(fullPolicy.disclosures ?? []), { code: 'gate-budget-override', setting: 'full_gate_runs', value: '2', baseline: 'unbounded', source: 'operator' }] }))
+assert.ok(pinsOf(pinnedPlan, 'l3').includes(slateGatePin))
+pinnedPlan = pinned.ok('replace-unprovisioned', { flags: ['--lane', 'l3', '--run-id', 'fresh-l3', '--policy', budgetPolicy] })
+assert.deepEqual(pinsOf(pinnedPlan, 'l3').filter((pin) => pin.startsWith('gate ')), [budgetPin])
+assert.doesNotThrow(() => lanePolicyProjection(pinnedPlan, pinnedPlan.lanes.find((lane) => lane.lane === 'l3'), budgetPolicy))
+console.log('  PASS: a lane replaced under a new gate budget does not keep the pin of its earlier one')
 
 // Run/profile replacement is one validated revision and is closed once provisioned.
 const replacement = fixture()
