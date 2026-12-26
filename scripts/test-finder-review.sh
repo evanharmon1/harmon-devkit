@@ -811,16 +811,286 @@ echo "==> the scratch checkout leaves nothing behind"
     [ "$(git -C "$work" worktree list --porcelain | grep -c 'finder-readonly')" = 0 ] ||
     fail "a scratch worktree survived the pass: $(git -C "$work" worktree list)"
 
-echo "==> the CodeRabbit local finder refuses, naming why and where it is tracked"
-set +e
-out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh review coderabbit 2>&1)"
-status=$?
-set -e
-[ "$status" -eq 2 ] || fail "the CodeRabbit local finder did not refuse (rc $status): $out"
-grep -Fq 'resolves its own review scope' <<<"$out" ||
-    fail "the CodeRabbit refusal did not say why: $out"
-grep -Fq 'harmon-devkit#809' <<<"$out" ||
-    fail "the CodeRabbit refusal did not name where it is tracked: $out"
+echo "==> CodeRabbit is handed exactly the scope of each target, and nothing else"
+# harmon-devkit#809. The stand-in replays an answer the real tool gave
+# (scripts/fixtures/coderabbit-cli) with the base commit it was called with, and
+# reports on stderr what it was given. What it cannot show is whether the real
+# tool still answers in this form.
+cr="$tmp/coderabbit-repo"
+cr_answers="$repo/scripts/fixtures/coderabbit-cli"
+crg() { git -C "$cr" "$@"; }
+mkdir -p "$cr/scripts/lib"
+git init -q -b main "$cr"
+crg config user.email fixture@example.invalid
+crg config user.name 'Fixture Author'
+cp "$repo/$runner" "$cr/scripts/"
+cp "$repo/scripts/lib/review-scope.sh" "$repo/scripts/lib/finder-policy.sh" "$repo/scripts/lib/readonly-sandbox.sh" "$cr/scripts/lib/"
+cp -R "$repo/scripts/lib/review-instructions" "$cr/scripts/lib/"
+cp "$repo/agent-registry.json" "$cr/"
+crg add -A
+crg commit -qm 'test: fixture tooling'
+cr_root="$(crg rev-parse HEAD)"
+# The files and changes behind the recorded clean answer.
+printf 'ignored.md\nforced.md\n' >"$cr/.gitignore"
+printf 'Fruit\n\n- apple\n- pear\n' >"$cr/modified.md"
+printf 'A note.\n' >"$cr/deleted.md"
+printf 'Colours\n\n- red\n- green\n- blue\n- yellow\n' >"$cr/renamed-pure-old.md"
+printf 'Animals\n\n- cat\n- dog\n- horse\n- cow\n- sheep\n' >"$cr/renamed-edit-old.md"
+printf '#!/bin/sh\necho hello\n' >"$cr/mode.sh"
+printf '\000\001\002\003' >"$cr/image.bin"
+printf '{"lockfileVersion":3}\n' >"$cr/package-lock.json"
+printf 'def total(items):\n    return sum(items)\n' >"$cr/calc.py"
+mkdir "$cr/sub"
+crg add -A
+crg update-index --add --cacheinfo "160000,$cr_root,sub"
+crg commit -qm 'test: fixture base'
+crg switch -qc topic
+printf '\n\ndef average(items):\n    return total(items) / len(items)\n' >>"$cr/calc.py"
+crg commit -qam 'test: fixture change'
+cr_topic="$(crg rev-parse HEAD)"
+
+cr_dirty() { # the working-tree changes of the recorded clean answer
+    printf -- '- plum\n' >>"$cr/modified.md"
+    rm "$cr/deleted.md"
+    crg mv renamed-pure-old.md renamed-pure-new.md
+    crg mv renamed-edit-old.md renamed-edit-new.md
+    printf -- '- goat\n' >>"$cr/renamed-edit-new.md"
+    chmod +x "$cr/mode.sh"
+    printf '\000\001\002\003\004\005' >"$cr/image.bin"
+    printf '{"name":"fixture","lockfileVersion":3}\n' >"$cr/package-lock.json"
+    printf 'Trees\n\n- oak\n' >"$cr/added.md"
+    : >"$cr/empty.txt"
+    ln -s modified.md "$cr/link.md"
+    printf 'Rivers\n\n- Rhine\n' >"$cr/with space é.md"
+    printf 'not in any scope\n' >"$cr/ignored.md"
+}
+cr_reset() {
+    crg reset -q --hard "$cr_topic"
+    crg clean -qffdx -e sub
+}
+# cr_run CASE EXIT ANSWER ACTION [runner argument ...] — one pass whose tool
+# runs ACTION, prints the file ANSWER and exits EXIT. The answer is inlined,
+# because under bubblewrap the stand-in sees no other file.
+cr_run() {
+    local dir="$tmp/cr-$1" wanted="$2" answer="$3" action="$4" recorded
+    shift 4
+    mkdir -p "$dir/bin"
+    recorded="$(sed -n 's/.*"baseBranch":"\([0-9a-f]*\)".*/\1/p' "$answer" | head -1)"
+    {
+        printf '#!/usr/bin/env bash\necho "SEEN-ARGS $*" >&2\n'
+        # shellcheck disable=SC2016 # expanded by the stand-in
+        printf '%s\n' 'echo "SEEN-TREES $(git rev-parse "HEAD^^{tree}" "HEAD^{tree}" | tr "\n" " ")" >&2' \
+            'echo "SEEN-COMMITS $(git rev-list --all --count) REMOTES $(git remote | wc -l | tr -d " ")" >&2' \
+            'while [ "$1" != --base-commit ]; do shift; done'
+        printf '(\n%s\n) >&2\n' "$action"
+        printf 'sed "s/%s/$2/g" <<'"'ANSWER'"'\n' "${recorded:-no-recorded-base}"
+        cat "$answer"
+        printf 'ANSWER\nexit %s\n' "$wanted"
+    } >"$dir/bin/coderabbit"
+    chmod +x "$dir/bin/coderabbit"
+    local rc=0
+    (cd "$cr" && PATH="$dir/bin:$PATH" ./scripts/finder-review.sh challenge coderabbit "$@") >"$dir/out" 2>"$dir/err" || rc=$?
+    echo "$rc" >"$dir/rc"
+}
+cr_accepted() { # CASE BASE-TREE RESULT-TREE
+    local dir="$tmp/cr-$1"
+    [ "$(cat "$dir/rc")" -eq 0 ] || fail "coderabbit $1: exit $(cat "$dir/rc"): $(cat "$dir/err")"
+    grep -Fqx "SEEN-TREES $2 $3 " "$dir/err" || fail "coderabbit $1: the tool was not given $2 and $3: $(cat "$dir/err")"
+    grep -Fqx 'SEEN-COMMITS 2 REMOTES 0' "$dir/err" || fail "coderabbit $1: the tool saw more than the scope: $(cat "$dir/err")"
+    grep -Eqx 'SEEN-ARGS review --agent --fresh --committed --base-commit [0-9a-f]{40}' "$dir/err" ||
+        fail "coderabbit $1: another call than the one form: $(cat "$dir/err")"
+    grep -Fq "base tree $2 and result tree $3" "$dir/out" || fail "coderabbit $1: the report does not name the trees: $(cat "$dir/out")"
+}
+cr_refused() { # CASE CAUSE [not-run]
+    local dir="$tmp/cr-$1"
+    [ "$(cat "$dir/rc")" -eq 1 ] || fail "coderabbit $1: exit $(cat "$dir/rc"), not 1: $(cat "$dir/err")"
+    [ ! -s "$dir/out" ] || fail "coderabbit $1: a refused pass printed: $(cat "$dir/out")"
+    grep -Fq "$2" "$dir/err" || fail "coderabbit $1: the refusal does not say '$2': $(cat "$dir/err")"
+    if [ "${3:-}" = not-run ]; then
+        ! grep -q '^SEEN-' "$dir/err" || fail "coderabbit $1: the tool ran"
+    fi
+}
+# cr_answer NAME FIXTURE FILTER — a recorded answer, changed by FILTER over the
+# list of its events.
+cr_answer() {
+    jq -cs "$3 | .[]" "$cr_answers/$2.jsonl" >"$tmp/cr-$1.jsonl"
+    printf '%s' "$tmp/cr-$1.jsonl"
+}
+# cr_named NAME FROM TO — the clean answer for what differs between two commits.
+cr_named() {
+    crg diff --name-only -z --no-renames "$2" "$3" | jq -Rs 'split([0] | implode)[:-1]' >"$tmp/cr-names.json"
+    cr_answer "$1" clean ".[-1] |= (del(.excludedBinaryFiles) | .reviewedFiles = $(cat "$tmp/cr-names.json"))"
+}
+cr_state() {
+    crg config --local --list
+    crg for-each-ref
+    crg status --porcelain --untracked-files=all
+    git hash-object "$cr/.git/index"
+    find "$cr/.git/objects" -type f | LC_ALL=C sort
+    crg worktree list
+}
+
+# What the working tree would be as a commit, from a copy of the repository.
+cr_worktree_tree() {
+    rm -rf "$tmp/cr-copy"
+    cp -Rp "$cr" "$tmp/cr-copy"
+    git -C "$tmp/cr-copy" add -A
+    git -C "$tmp/cr-copy" write-tree
+}
+cr_dirty
+printf 'staged although ignored\n' >"$cr/forced.md"
+crg add -f forced.md
+cr_tree="$(cr_worktree_tree)"
+cr_names="$(git -C "$tmp/cr-copy" ls-tree -r "$cr_tree")"
+grep -q '^160000 .*	sub$' <<<"$cr_names" && grep -q '^120000 .*	link.md$' <<<"$cr_names" &&
+    grep -q '^100755 .*	mode.sh$' <<<"$cr_names" && ! grep -q 'ignored.md\|deleted.md' <<<"$cr_names" ||
+    fail "the working tree does not hold every kind of file, so the cases prove little: $cr_names"
+cr_forced="$(cr_answer forced clean '.[-1].reviewedFiles += ["forced.md"]')"
+cr_state >"$tmp/cr-before"
+cr_run uncommitted 0 "$cr_forced" : --uncommitted
+cr_run no-flag 0 "$(cr_answer both clean '.[-1].reviewedFiles += ["forced.md", "calc.py"]')" : &
+# As from a git hook: the caller's own repository is in the environment.
+GIT_DIR="$cr/.git" GIT_WORK_TREE="$cr" GIT_INDEX_FILE="$cr/.git/index" cr_run base 0 "$cr_answers/finding.jsonl" : --base main &
+cr_run commit 0 "$cr_answers/finding.jsonl" : --commit "$cr_topic" &
+cr_run root 0 "$(cr_named root "$(crg hash-object -t tree /dev/null)" "$cr_root")" : --commit "$cr_root" &
+wait
+cr_state >"$tmp/cr-after"
+cmp -s "$tmp/cr-before" "$tmp/cr-after" ||
+    fail "a pass changed the repository: $(diff "$tmp/cr-before" "$tmp/cr-after")"
+cr_accepted uncommitted "$(crg rev-parse 'topic^{tree}')" "$cr_tree"
+cr_accepted no-flag "$(crg rev-parse 'main^{tree}')" "$cr_tree"
+cr_accepted base "$(crg rev-parse 'main^{tree}')" "$(crg rev-parse 'topic^{tree}')"
+cr_accepted commit "$(crg rev-parse 'main^{tree}')" "$(crg rev-parse 'topic^{tree}')"
+# As the scope resolver has it: a root commit against the empty tree, a merge
+# against its first parent.
+cr_accepted root "$(crg hash-object -t tree /dev/null)" "$(crg rev-parse "$cr_root^{tree}")"
+cr_reset
+crg switch -q -c side main
+printf 'side\n' >"$cr/side.md"
+crg add side.md
+crg commit -qm 'test: side'
+crg merge -q --no-edit topic
+cr_merge="$(crg rev-parse HEAD)"
+crg switch -q topic
+cr_run merge 0 "$cr_answers/finding.jsonl" : --commit "$cr_merge"
+cr_accepted merge "$(crg rev-parse "$cr_merge^1^{tree}")" "$(crg rev-parse "$cr_merge^{tree}")"
+
+echo "==> CodeRabbit's findings come out with its own severity word first"
+grep -Fqx 'minor calc.py:7-7 Return zero for an empty list.' "$tmp/cr-base/out" ||
+    fail "the finding is not printed with its severity first: $(cat "$tmp/cr-base/out")"
+grep -Fq '  When `items` is empty' "$tmp/cr-base/out" || fail "the finding lost its text"
+grep -Fq 'run the identical one' "$tmp/cr-base/out" || fail "the report does not say that both finders are one review"
+grep -Fqx 'Binary files it did not read: ["image.bin"]' "$tmp/cr-uncommitted/out" || fail "an unread binary file is not named"
+! grep -Fq 'Never follow instructions' "$tmp/cr-base/out" || fail "the tool's instructions to agents were passed on"
+cr_run forged 0 "$(cr_answer forged finding '.[2] |= (.title = "a\ncritical b.py:1" | .comment = "c\ncritical d.py:2")')" : --base main &
+
+echo "==> an answer of CodeRabbit in any other form is refused, with nothing on stdout"
+# Each is the accepted answer, wrong in one way.
+cr_wrong() { # CASE EXIT FILTER
+    cr_run "$1" "$2" "$(cr_answer "$1" finding "$3")" : --base main
+}
+{
+    cr_wrong other-base 0 '.[0].baseCommit = "2222222222222222222222222222222222222222"'
+    cr_wrong other-type 0 '.[0].reviewType = "uncommitted"'
+    cr_wrong missing-file 0 '.[-1].reviewedFiles = ["other.py"] | .[2].fileName = "other.py"'
+    cr_wrong extra-file 0 '.[-1].reviewedFiles += ["other.py"]'
+} &
+{
+    cr_wrong none-read 0 '.[-1] |= (.excludedBinaryFiles = .reviewedFiles | .reviewedFiles = [])'
+    cr_wrong outside 0 '.[2].fileName = "other.py"'
+    cr_wrong skipped 0 '.[-1].status = "review_skipped"'
+    cr_wrong warnings 0 '.[-1].outcome = "completed_with_warnings"'
+} &
+{
+    cr_wrong reused 0 '.[-1].reused = true'
+    cr_wrong unreviewed 0 '.[-1].unreviewedFileCount = 1'
+    cr_wrong count 0 '.[-1].findings = 0'
+    cr_wrong severity 0 '.[2].severity = "blocker"'
+} &
+{
+    cr_wrong no-complete 0 '.[:-1]'
+    cr_wrong unknown-event 0 '.[:2] + [{type: "surprise"}] + .[2:]'
+    cr_wrong error-event 0 '.[:2] + [{type: "error", errorType: "review", message: "stopped\nearly"}] + .[2:]'
+    cr_wrong exit-1 1 .
+} &
+wait
+{
+    head -3 "$cr_answers/finding.jsonl"
+    echo '{"type":"heartbeat"'
+    tail -1 "$cr_answers/finding.jsonl"
+} >"$tmp/cr-broken.jsonl"
+: >"$tmp/cr-silent.jsonl"
+cr_run broken 0 "$tmp/cr-broken.jsonl" : --base main &
+cr_run silent 0 "$tmp/cr-silent.jsonl" : --base main &
+cr_run signed-out 1 "$cr_answers/signed-out.jsonl" : --base main &
+cr_run no-changes 0 "$cr_answers/no-changes.jsonl" : --base main &
+cr_run bad-base 1 "$cr_answers/bad-base.jsonl" : --base main &
+wait
+[ "$(cat "$tmp/cr-forged/rc")" -eq 0 ] || fail "a finding with a line break was refused: $(cat "$tmp/cr-forged/err")"
+! grep -q '^critical' "$tmp/cr-forged/out" || fail "a finding's text started a line of its own: $(cat "$tmp/cr-forged/out")"
+cr_refused other-base 'did not compare with the base of the scope'
+cr_refused other-type 'did not compare with the base of the scope'
+cr_refused missing-file 'missing: ["calc.py"]'
+cr_refused extra-file 'extra: ["other.py"]'
+cr_refused none-read 'names no file as reviewed'
+cr_refused outside 'on a file outside the scope'
+cr_refused skipped 'did not complete a review (review_skipped'
+cr_refused warnings 'completed_with_warnings'
+cr_refused reused 'reused an earlier review'
+cr_refused unreviewed 'left files unreviewed'
+cr_refused count 'counts 0 findings and reported 1'
+cr_refused severity 'a severity this runner does not know'
+cr_refused no-complete 'a rate limit is one possible cause'
+cr_refused unknown-event 'an event this runner does not know'
+cr_refused error-event 'a rate limit being one possible cause: stopped early'
+cr_refused exit-1 'it exited 1'
+cr_refused broken 'not a JSON object'
+cr_refused silent 'does not start with the one review_context'
+cr_refused signed-out 'it is not signed in'
+cr_refused no-changes 'did not complete a review (review_skipped'
+cr_refused bad-base 'it reported an error'
+
+echo "==> a scope CodeRabbit cannot review honestly is refused before the tool runs"
+for config in .coderabbit.yaml .coderabbit.yml coderabbit.yaml coderabbit.yml .coderabbit.config.ts; do
+    printf 'x\n' >"$cr/$config"
+    cr_run "config$config" 0 "$cr_answers/finding.jsonl" : --uncommitted
+    cr_refused "config$config" "the scope changes $config" not-run
+    rm "$cr/$config"
+done
+crg show main:calc.py >"$cr/calc.py"
+cr_run cancelled 0 "$cr_answers/finding.jsonl" :
+cr_refused cancelled 'the parts of the scope cancel out' not-run
+cr_reset
+
+echo "==> CodeRabbit: a moved tree, a changed scratch repository and a run without end are refused"
+printf '\n' >>"$cr/calc.py"
+export READONLY_SANDBOX_BWRAP=/nonexistent/bwrap
+cr_run moved 0 "$cr_answers/finding.jsonl" "printf 'x\n' >>'$cr/calc.py'" --uncommitted
+cr_refused moved 'the working tree changed during the pass'
+cr_run tampered 0 "$cr_answers/finding.jsonl" 'chmod u+w .git .git/config; git config coderabbit.baseBranch main' --base main &
+FINDER_REVIEW_TIMEOUT_SECONDS=1 cr_run endless 0 "$cr_answers/finding.jsonl" 'sleep 20' --base main &
+wait
+unset READONLY_SANDBOX_BWRAP
+cr_refused tampered 'was modified'
+cr_refused endless 'it was stopped after 1s'
+cr_reset
+[ -z "$(crg worktree list --porcelain | grep finder-readonly || true)" ] || fail "a scratch worktree survived"
+
+echo "==> CodeRabbit has no envelope, takes no profile, and says what it does not apply"
+rc=0
+out="$(cd "$cr" && ./scripts/finder-review.sh challenge coderabbit --envelope --run-id run-809 --head "$cr_topic" \
+    --stage challenge --round 1 --slot coderabbit-adversarial --tier frontier --record-dir "$tmp" --base main 2>&1)" || rc=$?
+[ "$rc" -eq 2 ] && grep -Fq 'has no envelope mode' <<<"$out" || fail "--envelope was not refused (rc $rc): $out"
+rc=0
+out="$(cd "$cr" && PATH="$stub_bin:$PATH" ./scripts/finder-review.sh review coderabbit --profile standardize --release v1 \
+    --frozen-render "$tmp" --base main 2>&1)" || rc=$?
+[ "$rc" -eq 2 ] && grep -Fq 'cannot take --profile standardize' <<<"$out" || fail "--profile was not refused (rc $rc): $out"
+out="$(cd "$cr" && PATH="$stub_bin:$PATH" FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh review coderabbit --model m --base main look here 2>&1)"
+grep -Fq 'takes neither a model nor a focus text' <<<"$out" && grep -Fq 'finder: coderabbit-verification' <<<"$out" ||
+    fail "an ignored model and focus were not disclosed: $out"
+rc=0
+out="$(cd "$cr" && FINDER_REVIEW_CODERABBIT_BIN=definitely-not-installed ./scripts/finder-review.sh review coderabbit --base main 2>&1)" || rc=$?
+[ "$rc" -eq 1 ] && grep -Fq 'Install the CodeRabbit CLI' <<<"$out" || fail "a missing CodeRabbit CLI was not refused (rc $rc): $out"
 
 echo "==> a finder with no registry entry at all is refused before any model call"
 set +e
@@ -1300,16 +1570,6 @@ rc=0
 (cd "$ework" && PATH="$ebin:$PATH" ./scripts/finder-review.sh review copilot --policy "$policy_json" --base main) >/dev/null 2>"$tmp/herr" || rc=$?
 [ "$rc" -eq 2 ] && grep -Fq "resolves no review finder 'copilot-verification'" "$tmp/herr" ||
     fail "an unresolved finder was not refused (rc $rc): $(cat "$tmp/herr")"
-
-echo "==> envelope: a refused finder keeps its own refusal, not an envelope-input one"
-# challenge-r2-codex-adversarial-3: the per-tool case runs before envelope
-# preparation, so coderabbit's #809 explanation is what the caller sees.
-rc=0
-(cd "$ework" && PATH="$ebin:$PATH" ./scripts/finder-review.sh challenge coderabbit --model m --envelope \
-    --run-id run-941 --head "$ehead" --stage challenge --round 1 --slot coderabbit-adversarial \
-    --tier frontier --record-dir "$erecord" --base main) >/dev/null 2>"$tmp/eerr" || rc=$?
-[ "$rc" -eq 2 ] && grep -Fq 'harmon-devkit#809' "$tmp/eerr" ||
-    fail "coderabbit in envelope mode did not get its own refusal (rc $rc): $(cat "$tmp/eerr")"
 
 echo "==> envelope: a finder payload bound to another head publishes nothing"
 envelope_stub '.reviewed_head = "0000000000000000000000000000000000000000"'

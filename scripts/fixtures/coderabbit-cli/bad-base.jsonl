@@ -1,0 +1,1 @@
+{"type":"error","errorType":"unknown","message":"Failed to get file changes: Command failed with exit code 128: git -c 'core.fsmonitor=' rev-parse --verify '1111111111111111111111111111111111111111^{commit}'\n\nfatal: Needed a single revision","recoverable":false,"details":{"stage":"gitService.getFileChanges"}}

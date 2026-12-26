@@ -415,6 +415,12 @@ sandbox_create() {
         done <"$untracked_listing"
         rm -f "$untracked_listing"
     fi
+    sandbox_seal || sandbox_create_failed || return 1
+    printf '%s' "$readonly_sandbox_dir"
+}
+
+# Makes the scratch tree unwritable and takes the baseline it is verified against.
+sandbox_seal() {
     # `a-w` covers the owner too, which is the point: this process runs as the
     # same user the CLI will.
     chmod -R a-w "$readonly_sandbox_dir" 2>/dev/null || true
@@ -422,9 +428,65 @@ sandbox_create() {
     # ones the pass will see. Taken before, every single run would compare
     # unequal on mode alone and the tamper check would fire on clean passes —
     # which is a check that proves nothing.
-    readonly_sandbox_manifest="$(mktemp)" || sandbox_create_failed || return 1
-    sandbox_snapshot >"$readonly_sandbox_manifest" || sandbox_create_failed || return 1
-    printf '%s' "$readonly_sandbox_dir"
+    readonly_sandbox_manifest="$(mktemp)" || return 1
+    sandbox_snapshot >"$readonly_sandbox_manifest"
+}
+
+# git on the repository sandbox_create_range built, whatever git environment or
+# configuration the caller has: `reset --hard` below must never reach another one.
+sandbox_range_git() {
+    (
+        # shellcheck disable=SC2046 # a list of variable names
+        unset $(git rev-parse --local-env-vars)
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 \
+            GIT_AUTHOR_NAME=scope GIT_AUTHOR_EMAIL=scope@example.invalid \
+            GIT_COMMITTER_NAME=scope GIT_COMMITTER_EMAIL=scope@example.invalid \
+            git --git-dir="$readonly_sandbox_dir/.git" --work-tree="$readonly_sandbox_dir" \
+            -c core.hooksPath=/dev/null "$@"
+    )
+}
+
+# sandbox_create_range FROM [TO] — for a CLI that picks what it reviews: a
+# scratch repository of two commits, FROM's tree and on top of it TO's tree, or
+# without TO the working tree with its untracked files. There is no other
+# commit, ref, remote or setting in it to review or to compare with. Objects are
+# borrowed from the real repository; new ones stay in the scratch one.
+sandbox_create_range() {
+    readonly_sandbox_degraded=0
+    sandbox_resolve_bwrap || readonly_sandbox_degraded=1
+    readonly_sandbox_dir="$(mktemp -d -t finder-readonly-XXXXXX)" || return 1
+    sandbox_fill_range "$@" && sandbox_seal || {
+        echo "readonly-sandbox: could not build a scratch repository of the scope" >&2
+        sandbox_cleanup
+        return 1
+    }
+}
+sandbox_fill_range() {
+    local objects from to base head
+    objects="$(git rev-parse --path-format=absolute --git-path objects)" &&
+        from="$(GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify "$1^{tree}")" &&
+        sandbox_range_git init -q --template= &&
+        mkdir -p "$readonly_sandbox_dir/.git/objects/info" &&
+        printf '%s\n' "$objects" >"$readonly_sandbox_dir/.git/objects/info/alternates" || return 1
+    if [ -n "${2:-}" ]; then
+        to="$(GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify "$2^{tree}")" || return 1
+    else
+        # On a copy of the index, so a staged file that an ignore rule names stays in.
+        cp "$(git rev-parse --git-path index)" "$readonly_sandbox_dir/.git/scope-index" || return 1
+        to="$(
+            export GIT_INDEX_FILE="$readonly_sandbox_dir/.git/scope-index" GIT_NO_REPLACE_OBJECTS=1 \
+                GIT_OBJECT_DIRECTORY="$readonly_sandbox_dir/.git/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
+            git -c core.hooksPath=/dev/null -c core.fsmonitor=false add -A && git write-tree
+        )" || return 1
+        rm -f "$readonly_sandbox_dir/.git/scope-index"
+    fi
+    base="$(sandbox_range_git commit-tree "$from" -m 'scope base')" &&
+        head="$(sandbox_range_git commit-tree "$to" -p "$base" -m 'scope')" &&
+        sandbox_range_git update-ref refs/heads/scope-base "$base" &&
+        sandbox_range_git update-ref refs/heads/scope-head "$head" &&
+        sandbox_range_git symbolic-ref HEAD refs/heads/scope-head &&
+        sandbox_range_git reset -q --hard &&
+        [ "$(sandbox_range_git rev-parse 'HEAD^^{tree}' 'HEAD^{tree}')" = "$from"$'\n'"$to" ]
 }
 
 # The filesystem the pass may see, as an ALLOWLIST. `--ro-bind / /` plus a
