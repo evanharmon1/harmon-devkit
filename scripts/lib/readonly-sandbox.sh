@@ -470,17 +470,18 @@ sandbox_create_range() {
     }
 }
 sandbox_fill_range() {
-    local from to base head sandbox_source_objects
+    local from to base head index sandbox_source_objects
     sandbox_source_objects="$(git rev-parse --path-format=absolute --git-path objects)" &&
         from="$(git rev-parse --verify "$1^{tree}")" &&
         sandbox_range_git init -q --template= || return 1
     if [ -n "${2:-}" ]; then
         to="$(git rev-parse --verify "$2^{tree}")" || return 1
     else
-        # From the entries of the index, so a staged file that an ignore rule names
-        # stays in, and without its cached times, so every file is read again.
-        git ls-files -s -z | sandbox_source_git update-index -z --index-info &&
-            sandbox_source_git add -A && to="$(sandbox_source_git write-tree)" || return 1
+        # A copy of the index, because its flags hide local edits that must not leave
+        # the machine; with its time, or git misses an edit made in the same second.
+        index="$(git rev-parse --git-path index)"
+        [ ! -f "$index" ] || cp -p "$index" "$readonly_sandbox_dir/.git/scope-index" || return 1
+        sandbox_source_git add -A && to="$(sandbox_source_git write-tree)" || return 1
     fi
     printf '%s\n' "$from" "$to" | sandbox_source_git rev-list --objects --stdin |
         sandbox_source_git pack-objects -q "$readonly_sandbox_dir/.git/objects/pack/pack" >/dev/null &&

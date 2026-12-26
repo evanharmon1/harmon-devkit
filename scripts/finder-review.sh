@@ -618,6 +618,8 @@ fi
 # A failing diff is a refusal, never an empty one: `set -e` does not apply
 # inside a command substitution's assignment on every shell, so the status is
 # checked explicitly.
+# CodeRabbit is sent no diff, and collecting one can rewrite the real index.
+[ "$TOOL" != coderabbit ] || collect_review_diff() { [ -z "$review_status" ] || refuse_dirty_submodules; }
 diff_status=0
 diff_text="$(collect_review_diff)" || diff_status=$?
 if [ "$diff_status" -ne 0 ]; then
@@ -895,7 +897,7 @@ create_scratch || {
     echo "Refusing to run $slug: its finder-specific scratch checkout could not be built; no review ran." >&2
     exit 1
 }
-trap 'sandbox_cleanup; review_envelope_cleanup; [ -z "$agent_tmp" ] || rm -rf "$agent_tmp"; [ -z "$held_answer" ] || rm -f "$held_answer" "$held_answer.names"' EXIT
+trap 'sandbox_cleanup; review_envelope_cleanup; [ -z "$agent_tmp" ] || rm -rf "$agent_tmp"; [ -z "$held_answer" ] || rm -f "$held_answer" "$held_answer".*' EXIT
 
 echo "==> $slug over: $scope" >&2
 if [ "${readonly_sandbox_degraded:-0}" = 1 ]; then
@@ -914,15 +916,16 @@ coderabbit_refuse() {
     echo "Refusing $slug: $(printf '%s' "$1" | tr '[:cntrl:]' ' ' | cut -c1-400). No review counts, whatever the tool printed." >&2
     exit 1
 }
-# The names of the resolved scope. Staged and unstaged changes are listed apart,
-# because together they hide one that was staged and undone. Untracked names come
-# from ls-files and not from the collected diff, which misses some (#2617).
+# The names of the resolved scope, one that was changed again more than once.
+# Staged and unstaged changes are listed apart, because together they hide one
+# that was staged and undone. ls-files compares contents, does not write the index,
+# and has the untracked names that the collected diff misses (#2617).
 coderabbit_scope() {
     local -a names=(git diff --no-ext-diff --no-renames --no-relative --ignore-submodules=none --name-only -z)
     case "$review_diff_spec" in
     worktree | both:*)
         [ "$review_diff_spec" = worktree ] || "${names[@]}" "$review_diff_from" "$review_diff_to" || return 1
-        "${names[@]}" --cached "$scope_head" && "${names[@]}" && git ls-files -z --others --exclude-standard
+        "${names[@]}" --cached "$scope_head" && git ls-files -z --modified --others --exclude-standard
         ;;
     *) "${names[@]}" "$review_diff_from" "$review_diff_to" ;;
     esac
@@ -983,11 +986,17 @@ if [ "$TOOL" = coderabbit ]; then
     ! grep -q '^120000' <<<"$range_config" || coderabbit_refuse "a CodeRabbit configuration file is a symbolic link, so what it says is not checked"
     range_config="$(sandbox_range_git grep -l path_filters HEAD -- "${range_configs[@]}" || [ $? -eq 1 ])"
     [ -z "$range_config" ] || coderabbit_refuse "${range_config#HEAD:} has the word path_filters, if only in a comment, and the tool names a file it filtered out as reviewed"
-    range_other="$({ coderabbit_scope | coderabbit_names && sandbox_range_git diff --name-only --no-renames -z HEAD^ HEAD | coderabbit_names; } |
-        jq -rs 'if .[0] == .[1] then empty else .[0] - .[1] + (.[1] - .[0]) | tojson end')" || coderabbit_refuse "the files of the scope could not be listed"
-    [ -z "$range_other" ] || coderabbit_refuse "a change that is committed or staged and then undone in the working tree is in the scope and would not be reviewed. Commit or restore it, or review with --base or --commit: $range_other"
-    { sandbox_range_git diff --name-only -z --find-renames HEAD^ HEAD | coderabbit_names &&
-        sandbox_range_git diff --numstat -z --no-renames HEAD^ HEAD | coderabbit_names |
+    ! grep -qE '^(U.|.U|AA|DD) ' <<<"$review_status" || coderabbit_refuse "the working tree has an unresolved merge"
+    range_diff=(sandbox_range_git diff --ignore-submodules=none -z HEAD^ HEAD)
+    range_cause="$(coderabbit_scope >"$held_answer.scope" && { coderabbit_names <"$held_answer.scope" && "${range_diff[@]}" --name-only --no-renames | coderabbit_names; } |
+        jq -rs 'if any(.[][]; contains([65533] | implode)) then "a file name is not UTF-8, so the lists of files cannot be compared"
+            elif .[0] != .[1] then "the tool would not get the files of the scope, which differ in \(.[0] - .[1] + (.[1] - .[0]) | tojson[:150]). Usually a change was committed or staged and then undone in the working tree: commit or restore it, or review with --base or --commit"
+            else empty end')" || coderabbit_refuse "the files of the scope could not be listed"
+    [ -z "$range_cause" ] || coderabbit_refuse "$range_cause"
+    jq -Rrs 'split([0] | implode)[:-1] | group_by(.) | map(select(length > 1)[0]) | select(. != []) |
+        "    changed more than once in this scope, and the tool sees only the last text of: \(tojson)"' "$held_answer.scope" >&2
+    { "${range_diff[@]}" --name-only --find-renames | coderabbit_names &&
+        "${range_diff[@]}" --numstat --no-renames | coderabbit_names |
         jq 'map(select(startswith("-\t-\t"))[4:])'; } >"$held_answer.names" || coderabbit_refuse "the files of the scope could not be listed"
     args=(review --agent --fresh --committed --base-commit "$range_base")
     sandbox_exec "$agent_timeout" -k 20 "$agent_limit" "$bin" "${args[@]}" >"$held_answer" </dev/null || finder_status=$?

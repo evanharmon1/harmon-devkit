@@ -74,8 +74,10 @@ finders run the identical review, so the second is another sample and not an
 adversarial view. There is no envelope mode; the role agent builds the pass. A
 scope that changes a CodeRabbit configuration file is refused, and so is a
 configuration with `path_filters`: the tool names a filtered file as reviewed.
-The plan limits reviews per hour, and `~/.coderabbit` is read-only under
-bubblewrap, so a sign-in may have to be renewed outside.
+A version that a later change in the same scope replaced is named and not
+reviewed. Every pass spends the free allowance of reviews per hour, whatever the
+plan, because the scratch repository has no remote. `~/.coderabbit` is read-only
+under bubblewrap, so a sign-in may have to be renewed outside.
 
 **Enabling one is two steps, and both are yours.**
 
