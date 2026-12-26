@@ -867,11 +867,12 @@ load_status_rules() {
     local base reply loaded=
     status_rules='[]'
     base="$(jq -r '.base.sha // empty' <<<"$fp_pr")" && valid_sha "$base" || return 0
-    if reply="$(run_gh api "repos/$repo/contents/agent-registry.json?ref=$base" --jq .content 2>&1)"; then
+    # Standard output alone: a hint or a debug line must not reach the decoder.
+    if reply="$(run_gh api "repos/$repo/contents/agent-registry.json?ref=$base" --jq .content 2>/dev/null)"; then
         loaded="$(base64 -d <<<"$reply" 2>/dev/null | usable_status_rules)" || loaded=
-    else
+    elif jq -e -s '.[0].status == "404"' <<<"$reply" >/dev/null 2>&1; then
         # A repository without the file declares nothing: nothing to report.
-        [[ "$reply" != *'HTTP 404'* ]] || return 0
+        return 0
     fi
     case "$loaded" in
     '') echo "readiness-gate: cannot read agent-registry.json at $base; every comment counts in full" >&2 ;;

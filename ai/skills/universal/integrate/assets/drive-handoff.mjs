@@ -444,7 +444,7 @@ async function main(o, bind, note) {
     let step = run('gh', ['api', `repos/${o.repo}/contents/agent-registry.json?ref=${base}`, '--jq', '.content'])
     checkTimeout('gh api agent-registry.json', step)
     // A repository without the file declares nothing: nothing to report.
-    if (step.status !== 0 && /HTTP 404/.test(step.stderr ?? '')) return '[]'
+    if (step.status !== 0 && run('jq', ['-e', '-s', '.[0].status == "404"'], { input: step.stdout ?? '' }).status === 0) return '[]'
     if (step.status === 0) step = run('base64', ['-d'], { input: step.stdout })
     if (step.status === 0) step = run('jq', ['-s', '-c', '--arg', 'job', 'rules', '--argjson', 'rules', '[]', '-f', activityFilter], { input: step.stdout })
     if (step.status !== 0) return unused('cannot read agent-registry.json')

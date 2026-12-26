@@ -20,7 +20,7 @@ def pattern:
   filled(1) and (. as $tail | try (("" | test($tail) | not) and ("" | test("(?:\($tail))\\z") | not)) catch false);
 def entry:
   only(["actor_id", "marker", "block", "line_tails"])
-  and (.actor_id | type == "string" and test("^[1-9][0-9]*$"))
+  and (.actor_id | type == "string" and test("^[1-9][0-9]*\\z"))
   and (.marker | filled(1))
   and ((has("block") | not) or (.block | block))
   and spans("line_tails"; only(["prefix", "tail"]) and (.prefix | filled(8)) and (.tail | pattern));

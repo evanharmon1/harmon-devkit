@@ -282,6 +282,8 @@ repos/*/branches/*/protection/required_status_checks)
     exit 0
     ;;
 repos/*/contents/agent-registry.json*)
+    # registry-stderr, when present, is a line gh writes beside a good answer.
+    [ ! -f "$GH_FIXTURES/registry-stderr" ] || cat "$GH_FIXTURES/registry-stderr" >&2
     # registry-<ref>.b64, when present, is the registry as of that ref.
     file=registry.b64
     [ ! -f "$GH_FIXTURES/registry-${endpoint##*ref=}.b64" ] || file="registry-${endpoint##*ref=}.b64"
@@ -1928,10 +1930,15 @@ plain_registry
 todays_bytes "no key" 0 0
 printf '%s\n' 'contents/agent-registry.json' >"${fixtures}/fail-endpoint"
 printf '%s\n' 'gh: Server Error (HTTP 500)' >"${fixtures}/fail-diagnostic"
+printf '%s\n' '{"message":"Server Error","status":"500"}' >"${fixtures}/fail-body"
 declared_registry
 todays_bytes "a failed read" 1 0
+# A 404 as gh prints it: the body on standard output, its own line on the other.
 printf '%s\n' 'gh: Not Found (HTTP 404)' >"${fixtures}/fail-diagnostic"
+printf '%s\n' '{"message":"Not Found","status":"404"}' >"${fixtures}/fail-body"
 todays_bytes "a repository without the file" 0 0
+rm -f "${fixtures}/fail-body"
+todays_bytes "a failure that only mentions 404 on standard error" 1 0
 rm -f "${fixtures}/fail-endpoint" "${fixtures}/fail-diagnostic"
 printf 'not a registry\n' | base64 >"${fixtures}/registry.b64"
 todays_bytes "an unreadable registry" 1 0
@@ -1948,6 +1955,7 @@ todays_bytes "an entry that declares no span" 0 0
 for malformed in \
     '.status_comments[0].actor_id = 136622811' \
     '.status_comments[0].actor_id = "coderabbitai[bot]"' \
+    '.status_comments[0].actor_id += "\n"' \
     '.status_comments[0].marker = ""' \
     '.status_comments[0].block.start = ""' \
     '.status_comments[0].block.end = ""' \
@@ -1973,6 +1981,13 @@ for malformed in \
     declared_registry "$malformed"
     todays_bytes "malformed: $malformed" 0 1
 done
+
+echo "==> #1787: a line on standard error beside a good read changes nothing"
+declared_registry
+printf '%s\n' 'A new release of gh is available' >"${fixtures}/registry-stderr"
+expect_activity same "a hint beside the list" "$v8" "$v9"
+[ "$(said "$unread" "$(cat "${test_tmp}/activity.err")")" = 0 ] || fail "#1787: a good read was called failed"
+rm -f "${fixtures}/registry-stderr"
 
 echo "==> #1787: a base commit in capitals reads the same list"
 declared_registry

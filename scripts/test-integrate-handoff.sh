@@ -249,7 +249,12 @@ if (path === '') out({ default_branch: 'main' })
 if (path === 'commits' && endpoint.includes('path=agent-registry.json')) page([{ sha: d.pr.baseRefOid }])
 if (/^commits\/[0-9a-f]+\/pulls$/.test(path)) page([{ number: 1000, merged_at: '2026-01-01T00:00:00Z', base: { ref: 'main', repo: { full_name: 'example/repo' } } }])
 if (path === 'contents/agent-registry.json' && process.env.STUB_GH_REGISTRY_GONE_AFTER_READY && !d.pr.isDraft) die(1, 'HTTP 500: registry unavailable')
-if (path === 'contents/agent-registry.json' && d.registry_failure) die(1, d.registry_failure)
+if (path === 'contents/agent-registry.json' && d.registry_failure) {
+  // As gh does: the error body on standard output, its own line on the other.
+  fs.writeSync(1, JSON.stringify({ message: 'failed', status: d.registry_failure }))
+  die(1, `gh: failed (HTTP ${d.registry_failure})`)
+}
+if (path === 'contents/agent-registry.json' && d.registry_hint) fs.writeSync(2, `${d.registry_hint}\n`)
 if (path === 'contents/agent-registry.json') out({ type: 'file', encoding: 'base64', sha: 'a'.repeat(40), content: d.registry })
 page([])
 STUB
@@ -618,8 +623,9 @@ console.log('PASS: a result with a real recorded Codex cycle is receipted throug
     ['broken base64', (d) => { d.registry = `${encoded(declaring)}!!` }, 1],
     ['two JSON documents', (d) => { d.registry = encoded(`${declaring}\n${declaring}`) }, 1],
     ['a base commit in capitals', (d) => { d.upper_base = true }, 0],
-    ['a repository without the file', (d) => { d.registry_failure = 'gh: Not Found (HTTP 404)' }, 0],
-    ['a failing read', (d) => { d.registry_failure = 'gh: Server Error (HTTP 500)' }, 1],
+    ['a repository without the file', (d) => { d.registry_failure = '404' }, 0],
+    ['a failing read', (d) => { d.registry_failure = '500' }, 1],
+    ['a line on standard error beside a good read', (d) => { d.registry_hint = 'A new release of gh is available' }, 0],
   ]) {
     const fx = withComment()
     fx.edit(setup)
