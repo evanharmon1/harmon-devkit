@@ -627,10 +627,7 @@ instructions="${instructions}
 The change itself:
 
 ${diff_text}"
-# CodeRabbit is sent none of it, only the scratch repository.
-[ "$TOOL" != coderabbit ] || instructions="${scope}
-
-${manifest}"
+[ "$TOOL" != coderabbit ] || instructions="$scope"$'\n\n'"$manifest" # it is sent the scratch repository only
 
 # BYTES, via LC_ALL=C wc -c, not `${#instructions}`: the shell counts
 # characters and the kernel's per-argument limit counts bytes, so on
@@ -916,30 +913,31 @@ coderabbit_refuse() {
 # counts, or nothing. FILES is the JSON list of the scope's files.
 coderabbit_judge() {
     jq -Rrn --arg base "$2" --argjson files "$3" '
-        def one($type): [.[] | select(.type == $type)] | length == 1;
+        def n($type): [.[] | select(.type == $type)] | length;
         [inputs | try fromjson catch null] |
-        [.[] | select(type == "object" and .type == "finding")] as $found | .[-1] as $end |
+        [.[] | select(type == "object" and (.type | IN("finding", "unverified_finding")))] as $found | .[-1] as $end |
         if any(.[]; type != "object") then "a line of its answer is not a JSON object"
         elif any(.[]; .type == "error") then
             [.[] | select(.type == "error")][0] | if .phase == "auth" then "it is not signed in (coderabbit auth login)"
             else "it reported an error, a rate limit being one possible cause: \(.message // .errorType)" end
-        elif any(.[]; .type | IN("review_context", "status", "heartbeat", "finding", "complete") | not) then "its answer has an event this runner does not know"
-        elif (one("review_context") and .[0].type == "review_context") | not then "its answer does not start with the one review_context"
+        elif any(.[]; .type | IN("review_context", "status", "heartbeat", "finding", "unverified_finding", "complete") | not) then "its answer has an event this runner does not know"
+        elif (n("review_context") == 1 and .[0].type == "review_context") | not then "its answer does not start with the one review_context"
         elif .[0].reviewType != "committed" or .[0].baseCommit != $base then "it did not compare with the base of the scope"
-        elif (one("complete") and $end.type == "complete") | not then "its answer does not end with the one complete event, so it is unfinished; a rate limit is one possible cause"
+        elif (n("complete") == 1 and $end.type == "complete") | not then "its answer does not end with the one complete event, so it is unfinished; a rate limit is one possible cause"
         elif $end.status != "review_completed" or $end.outcome != "completed" then "it did not complete a review (\($end.status), \($end.outcome)): \($end.message)"
         elif ($end.reused // false) != false then "it reused an earlier review"
         elif ($end.unreviewedFileCount // 0) != 0 then "it left files unreviewed"
-        elif $end.findings != ($found | length) then "it counts \($end.findings) findings and reported \($found | length)"
+        elif [$end.findings, $end.unverifiedFindings // 0] != [n("finding"), n("unverified_finding")] then "it counts \($end.findings) findings and \($end.unverifiedFindings // 0) unverified ones, and reported others"
         elif ($end.reviewedFiles | type) != "array" or $end.reviewedFiles == [] then "it names no file as reviewed"
         elif ($end.reviewedFiles + ($end.excludedBinaryFiles // []) | sort) != ($files | sort) then
             "the files it names are not the files of the scope (missing: \($files - $end.reviewedFiles - ($end.excludedBinaryFiles // [])); extra: \($end.reviewedFiles + ($end.excludedBinaryFiles // []) - $files))"
         elif any($found[]; .fileName | IN($files[]) | not) then "a finding is on a file outside the scope"
-        elif any($found[]; (.severity | IN("critical", "major", "minor", "trivial", "info", "none") | not) or ((.comment // .title // "") == "")) then
+        elif any($found[]; (.type == "finding" and (.severity | IN("critical", "major", "minor", "trivial", "info", "none") | not)) or ((.comment // .title // "") == "")) then
             "a finding has no text or a severity this runner does not know"
         else empty end' "$1" || echo "its answer could not be read"
 }
-# The severity word comes first, where the registry's severity_map looks for it.
+# The severity word comes first, where the registry's severity_map looks for it;
+# "unverified" has no rule there, so it counts as the default, P2.
 # No name or text of the reviewed change can start a line of its own here.
 coderabbit_report() {
     printf '%s\nThe tool was given base tree %s and result tree %s, from %s.\n' "$scope" \
@@ -948,17 +946,19 @@ coderabbit_report() {
     jq -rn 'def line: gsub("[[:cntrl:]]"; " "); [inputs] | .[-1] as $end |
         "Files it names as reviewed: \($end.reviewedFiles | tojson)",
         "Binary files it did not read: \($end.excludedBinaryFiles // [] | tojson)",
-        "Findings: \($end.findings)",
-        (.[] | select(.type == "finding") | "",
-            ("\(.severity) \(.fileName):\(.startLine // "?")-\(.endLine // .startLine // "?") \(.title // "")" | line),
+        "Findings: \($end.findings), and unverified: \($end.unverifiedFindings // 0)",
+        (.[] | select(.type | IN("finding", "unverified_finding")) | "",
+            ("\(if .type == "finding" then .severity else "unverified" end) \(.fileName):\(.startLine // "?")-\(.endLine // .startLine // "?") \(.title // "")" | line),
             (.comment // "" | split("\n")[] | "  \(line)"))' "$1"
 }
 if [ "$TOOL" = coderabbit ]; then
     held_answer="$(mktemp "${TMPDIR:-/tmp}/finder-answer.XXXXXX")" || exit 1
     range_base="$(sandbox_range_git rev-parse HEAD^)"
-    range_config="$(sandbox_range_git diff --name-only HEAD^ HEAD -- \
-        .coderabbit.yaml .coderabbit.yml coderabbit.yaml coderabbit.yml .coderabbit.config.ts)"
+    range_configs=(.coderabbit.yaml .coderabbit.yml coderabbit.yaml coderabbit.yml .coderabbit.config.ts)
+    range_config="$(sandbox_range_git diff --name-only HEAD^ HEAD -- "${range_configs[@]}")"
     [ -z "$range_config" ] || coderabbit_refuse "the scope changes $range_config, which the tool would follow while reviewing it"
+    range_config="$(sandbox_range_git grep -l path_filters HEAD -- "${range_configs[@]}" || [ $? -eq 1 ])"
+    [ -z "$range_config" ] || coderabbit_refuse "${range_config#HEAD:} has path_filters, and the tool names a file it filtered out as reviewed"
     range_files="$(sandbox_range_git diff --name-only -z --find-renames HEAD^ HEAD | jq -Rs 'split([0] | implode)[:-1]')"
     [ "$range_files" != '[]' ] || coderabbit_refuse "the parts of the scope cancel out, so there is nothing to review"
     args=(review --agent --fresh --committed --base-commit "$range_base")

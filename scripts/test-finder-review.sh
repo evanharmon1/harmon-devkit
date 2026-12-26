@@ -989,6 +989,8 @@ jq -e '[.finders[] | select(.slug | test("^coderabbit-(adversarial|verification)
     "major P1 leading-token", "minor P2 leading-token", "trivial P3 leading-token", "info P3 leading-token",
     "none P3 leading-token"])' "$repo/agent-registry.json" >/dev/null ||
     fail "the registry does not map CodeRabbit's severity words"
+cr_unverified='.[-1].reviewedFiles = ["calc.py"] | .[3].fileName = "calc.py"'
+cr_run unverified 0 "$(cr_answer unverified unverified "$cr_unverified")" : --base main &
 cr_run forged 0 "$(cr_answer forged finding '.[2] |= (.title = "a\ncritical b.py:1" | .comment = "c\ncritical d.py:2")')" : --base main &
 
 echo "==> an answer of CodeRabbit in any other form is refused, with nothing on stdout"
@@ -1012,6 +1014,7 @@ cr_wrong() { # CASE EXIT FILTER
     cr_wrong reused 0 '.[-1].reused = true'
     cr_wrong unreviewed 0 '.[-1].unreviewedFileCount = 1'
     cr_wrong count 0 '.[-1].findings = 0'
+    cr_run unverified-count 0 "$(cr_answer unverified-count unverified "$cr_unverified | .[-1].unverifiedFindings = 0")" : --base main
     cr_wrong severity 0 '.[2].severity = "blocker"'
 } &
 {
@@ -1035,6 +1038,10 @@ cr_run bad-base 1 "$cr_answers/bad-base.jsonl" : --base main &
 wait
 [ "$(cat "$tmp/cr-forged/rc")" -eq 0 ] || fail "a finding with a line break was refused: $(cat "$tmp/cr-forged/err")"
 ! grep -q '^critical' "$tmp/cr-forged/out" || fail "a finding's text started a line of its own: $(cat "$tmp/cr-forged/out")"
+[ "$(cat "$tmp/cr-unverified/rc")" -eq 0 ] && grep -q '^unverified calc.py:4-4' "$tmp/cr-unverified/out" &&
+    grep -Fqx 'Findings: 0, and unverified: 1' "$tmp/cr-unverified/out" ||
+    fail "an unverified finding is not reported: $(cat "$tmp/cr-unverified/out" "$tmp/cr-unverified/err")"
+cr_refused unverified-count '0 unverified ones, and reported others'
 cr_refused other-base 'did not compare with the base of the scope'
 cr_refused other-type 'did not compare with the base of the scope'
 cr_refused missing-file 'missing: ["calc.py"]'
@@ -1045,7 +1052,7 @@ cr_refused skipped 'did not complete a review (review_skipped'
 cr_refused warnings 'completed_with_warnings'
 cr_refused reused 'reused an earlier review'
 cr_refused unreviewed 'left files unreviewed'
-cr_refused count 'counts 0 findings and reported 1'
+cr_refused count 'counts 0 findings and 0 unverified ones, and reported others'
 cr_refused severity 'a severity this runner does not know'
 cr_refused no-complete 'a rate limit is one possible cause'
 cr_refused unknown-event 'an event this runner does not know'
@@ -1064,6 +1071,20 @@ for config in .coderabbit.yaml .coderabbit.yml coderabbit.yaml coderabbit.yml .c
     cr_refused "config$config" "the scope changes $config" not-run
     rm "$cr/$config"
 done
+# A configuration that was there before counts, unless it can hide a file.
+for config in 'profile: chill' 'path_filters: ["!calc.py"]'; do
+    crg switch -qC configured main
+    printf 'reviews:\n  %s\n' "$config" >"$cr/.coderabbit.yaml"
+    crg add .coderabbit.yaml
+    crg commit -qm 'test: configuration'
+    crg show topic:calc.py >"$cr/calc.py"
+    cr_run "configured-${config%%:*}" 0 "$cr_answers/finding.jsonl" : --uncommitted
+    [ "$config" != 'profile: chill' ] ||
+        cr_accepted configured-profile "$(crg rev-parse 'HEAD^{tree}')" "$(cr_worktree_tree)"
+    crg reset -q --hard
+done
+cr_refused configured-path_filters '.coderabbit.yaml has path_filters' not-run
+crg switch -q topic
 crg show main:calc.py >"$cr/calc.py"
 cr_run cancelled 0 "$cr_answers/finding.jsonl" :
 cr_refused cancelled 'the parts of the scope cancel out' not-run
