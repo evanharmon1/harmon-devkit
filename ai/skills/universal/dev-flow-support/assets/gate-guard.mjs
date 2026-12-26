@@ -6,7 +6,7 @@
 //   exit 0: {"schema":1,"status":"complete"|"partial","base","merge_base","head",
 //    "flags":[{"kind","path","removed","added","lines":{"base":[],"head":[]},"config"?,"deleted"?}],
 //    "unscanned":[{"path","reason":"binary"|"too-large"|"symlink"|"submodule"}]}
-//   exit 2, wrong arguments, a failed read, a head already in the base, several merge bases or grafts:
+//   exit 2, wrong arguments, a failed read, a head that is an earlier commit of the base, several merge bases or grafts:
 //    {"schema":1,"status":"indeterminate","reason"}, with no "flags" key, so no empty list stands for it.
 // `removed`/`added` count lines; `lines` holds at most ten numbers per side (for identical lines, the number
 // of one of them). No source text is output. A `path` is branch text: escape it.
@@ -18,11 +18,12 @@
 // (`timeout 30 x` to `retry timeout 60 x`); of two limits with the same text in front, a raise where one takes
 // the old value of the other; a marker moved to another line of its file; a lost executable bit outside
 // configuration files; a line added outside `tasks:` in a Taskfile (`env:`, `set:`, `silent:`). A calculation
-// (`5 * 60 * 1000`) or mixed units (`2m30s`) is read by its first number, so it can be flagged wrongly. A path
-// that is not valid UTF-8 is printed inexactly. An assertion moved, as identical text, between code files is not
-// removed. A renamed test in a covered language is flagged under its old path. The TypeScript, Terraform and
-// Ansible rules are untried on real changes. The fixed lists below are governing code: a caller judging a
-// change runs that change's governing commit's copy. It imports nothing local.
+// (`5 * 60 * 1000`) or mixed units (`2m30s`) is read by its first number, so it can be flagged wrongly or missed.
+// A path that is not valid UTF-8 is printed inexactly. An assertion whose identical text arrived among another
+// file's assertions is not removed. A renamed shell, JavaScript, TypeScript, Python or Terraform test is flagged
+// under its old path. The TypeScript, Terraform and Ansible rules are untried on real changes. The fixed lists
+// below are governing code: a caller judging a change runs that change's governing commit's copy. It imports
+// nothing local.
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
@@ -35,9 +36,9 @@ const CONFIG = {
   workflow: /^\.github\/(workflows|actions)\/|^\.gitlab-ci\.yml$/,
   hook: /(^|\/)(\.?lefthook(-local)?\.(ya?ml|toml|json)|\.pre-commit-config\.yaml)$|^\.husky\/|^\.claude\/(hooks\/|settings(\.local)?\.json$)|^\.codex\/(hooks\.json|config\.toml)$|^\.agents\/hooks\.json$|^\.devcontainer\/.*(hook|settings)/,
   policy: /^(\.devflow\.toml|agent-registry\.json|\.foreman\.toml)$/,
-  'test-config': /(^|\/)((jest|vitest|vite|playwright)(\.[\w-]+)?\.config\.([cm]?[jt]s|json)|\.?pytest\.ini|tox\.ini|setup\.cfg|conftest\.py|\.mocharc[^/]*|package\.json|pyproject\.toml)$/,
+  'test-config': /(^|\/)((jest|vitest|vite|playwright)(\.[\w-]+)?\.config\.([cm]?[jt]s|json)|\.?pytest\.(ini|toml)|tox\.ini|setup\.cfg|conftest\.py|\.mocharc[^/]*|package\.json|pyproject\.toml)$/,
   'scanner-config': /(^|\/)(\.gitleaks\.toml|\.gitleaksignore|\.semgrepignore|eslint\.config\.[cm]?[jt]s|\.eslintrc[^/]*|commitlint\.config\.[^/]+|tsconfig[^/]*\.json|ruff\.toml|\.shellcheckrc|\.yamllint[^/]*|\.ansible-lint|\.tflint\.hcl|\.markdownlint[^/]*|\.gitattributes)$/,
-  'gate-entry': /(^|\/)([Tt]askfile\.ya?ml|Makefile)$|^taskfiles\//,
+  'gate-entry': /(^|\/)([Tt]askfile(\.[\w-]+)?\.ya?ml|Makefile)$|^taskfiles\//,
 }
 const MANIFEST = /(^|\/)(package\.json|pyproject\.toml)$/
 const configOf = (file) => Object.keys(CONFIG).find((name) => CONFIG[name].test(file))
@@ -80,8 +81,8 @@ const SUPPRESS = {
 }
 const SCANNER_MARKERS = /\bgitleaks:allow\b|\bnosemgrep\b(:[ \t]*[\w.-]+([ \t]*,[ \t]*[\w.-]+)*)?/g
 const LIMIT_WORDS = /time[-_]?out|deadline|max[-_]?wait|elapsed|seconds|minutes|[-_](secs?|ms|mins?)\b/gi
-const NUMBER = /(\d[\d_]*(?:\.\d+)?)(?:(ms|m|h)\b)?/g
-const UNIT = { ms: 0.001, m: 60, h: 3600 } // seconds, also the unit of a bare number
+const NUMBER = /(\d[\d_]*(?:\.\d+)?)(?:(ms|m|h|d)\b)?/g
+const UNIT = { ms: 0.001, m: 60, h: 3600, d: 86400 } // seconds, also the unit of a bare number
 const isComment = (text) => /^(#|\/\/|\/\*|\*(?![^\s/]))/.test(text) // `*)` is a case arm, no comment
 const matches = (patterns, line) => !isComment(line.text) && patterns.some((pattern) => pattern.test(line.text))
 
@@ -119,15 +120,15 @@ function changedEntries(repo, from, to) {
 
 const bucket = (map, key, value) => map.get(key)?.push(value) ?? map.set(key, [value])
 // A rename that keeps the blob and the known extension (or has none) changes no gate, unless either
-// path is configuration or a test: then both sides are judged.
+// path is configuration or a test, or it is a submodule: then both sides are judged.
 function withoutPureRenames(entries) {
   const key = (file, side) => `${side.id} ${extensionOf(file)}`
-  const exempt = (file) => !configOf(file) && !TEST_PATH.test(file)
+  const exempt = (file, side) => side.mode !== '160000' && !configOf(file) && !TEST_PATH.test(file)
   const arrived = new Map()
-  for (const entry of entries) if (!entry.old && exempt(entry.path)) bucket(arrived, key(entry.path, entry.new), entry)
+  for (const entry of entries) if (!entry.old && exempt(entry.path, entry.new)) bucket(arrived, key(entry.path, entry.new), entry)
   const dropped = new Set()
   for (const gone of entries) {
-    const twin = !gone.new && exempt(gone.path) && arrived.get(key(gone.path, gone.old))?.pop()
+    const twin = !gone.new && exempt(gone.path, gone.old) && arrived.get(key(gone.path, gone.old))?.pop()
     if (twin) dropped.add(gone).add(twin)
   }
   return entries.filter((entry) => !dropped.has(entry))
@@ -197,12 +198,11 @@ function loadFiles(repo, entries) {
   })
   return { files, unscanned }
 }
-// Identical text that left one code file and arrived in another has moved; only assertions follow it.
+// An assertion has moved when its text arrived as an assertion of the file it landed in.
 function cancelMoves(files) {
-  const code = files.filter((file) => CODE.includes(file.language))
   const arrived = new Map()
-  for (const file of code) for (const line of file.came) bucket(arrived, line.text, line)
-  for (const line of code.flatMap((file) => file.gone)) {
+  for (const file of files) for (const line of file.came) if (matches(ASSERT[file.languages[1]] ?? [], line)) bucket(arrived, line.text, line)
+  for (const line of files.flatMap((file) => file.gone)) {
     const twin = arrived.get(line.text)?.pop()
     if (twin) line.moved = twin.moved = true
   }

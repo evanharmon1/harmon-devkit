@@ -5,8 +5,6 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-# A caller's Git settings must not shape the fixtures.
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_GRAFT_FILE
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 XDG_CONFIG_HOME=/dev/null
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
@@ -14,7 +12,11 @@ export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 count="${GIT_CONFIG_COUNT:-0}"
 case "$count" in '' | *[!0-9]*) count=0 ;; esac
 for ((i = 0; i < count; i++)); do unset "GIT_CONFIG_KEY_$i" "GIT_CONFIG_VALUE_$i"; done
-unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_ALTERNATE_OBJECT_DIRECTORIES
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+# A caller's Git settings must not shape the fixtures, and nothing inherited may
+# point Git at another repository or object store.
+while read -r name; do unset "$name"; done < <(git rev-parse --local-env-vars)
+unset GIT_NAMESPACE
 export GIT_CONFIG_SYSTEM=/dev/null
 
 GATE_GUARD="$here/gate-guard.mjs" exec node --input-type=module <<'JS'
@@ -123,7 +125,7 @@ const beside = ['x/.github/workflows/n.yml', '.github/ISSUE_TEMPLATE/n.yml', 'ci
   'x/.devflow.toml', '.devflow.toml.bak', 'x/agent-registry.json', 'x/.foreman.toml',
   'myjest.config.js', 'jest.config.js.bak', 'pytest.ini.orig', 'mypytest.ini', 'mypackage.json', 'package.json.bak', 'mysetup.cfg',
   'x.gitleaks.toml', '.gitleaks.toml.example', 'my.shellcheckrc', 'ruff.toml.bak', 'eslint.config.js.orig', 'my.gitattributes',
-  'MyTaskfile.yml', 'Taskfile.yml.jinja', 'x/taskfiles/n.yml', 'Makefile.am', 'myMakefile']
+  'MyTaskfile.yml', 'Taskfile.yml.jinja', 'x/taskfiles/n.yml', 'Makefile.am', 'myMakefile', 'package-lock.json', 'Taskfile-old.yml', 'pytest.toml.bak']
 // Deleted: no test by name, by folder or by language.
 const deleted = ['tests/n.yml', 'tests/n.json', 'latests/n.sh', 'latest-n.sh', 'n.test.js.snap', 'n_test.pyc', 'n.spec.js.py', 'n.tftest.hcl.bak']
 const markers = 'gitleaks:allowed\nmygitleaks:allow\nnosemgrepper\nmynosemgrep\n'
@@ -149,6 +151,32 @@ flags('commented out where the text still matches', { 'a.test.js': 'assert.equal
 flags('deleted test without a known assertion', { 'tests/b.sh': 'true\n' }, { 'tests/b.sh': null }, ['assertion-removed tests/b.sh deleted -0 +0 base: head:'])
 const many = Array.from({ length: 12 }, (_, i) => `expect_ok "${i}" true\n`).join('')
 flags('at most ten line numbers', { 'test-m.sh': many }, { 'test-m.sh': 'true\n' }, ['assertion-removed test-m.sh -12 +0 base:1,2,3,4,5,6,7,8,9,10 head:'])
+
+// A moved assertion that also skips, suppresses or bounds: only the assertion follows the move.
+const carried = (line) => [{ 'test-a.sh': `${line}\n`, 'test-b.sh': 'true\n' }, { 'test-a.sh': 'true\n', 'test-b.sh': `true\n${line}\n` }]
+flags('a marker that moves with its assertion', ...carried('expect_ok "c" true # shellcheck disable=SC2001'), ['suppression-added test-b.sh -0 +1 base: head:2'])
+flags('a skip that moves with its assertion', ...carried("it.skip('s', () => expect(s).toBe(1))"), ['skip-added test-b.sh -0 +1 base: head:2'])
+
+// Text that arrives where it asserts nothing has not moved.
+flags('a shell assertion that arrives as YAML data', { 'test-a.sh': two, 'a.yml': 'k: |\n' }, { 'test-a.sh': one, 'a.yml': 'k: |\n  expect_ok "two" true\n' }, ['assertion-removed test-a.sh -1 +0 base:2 head:'])
+flags('a Terraform assert that arrives in JavaScript', { 'a.tftest.hcl': 'run "a" {\n  assert {\n  }\n}\n', 'a.js': 'x()\n' }, { 'a.tftest.hcl': 'run "a" {\n}\n', 'a.js': 'x()\nassert {\n' }, ['assertion-removed a.tftest.hcl -1 +0 base:2 head:'])
+flags('an assertion moved between two languages that both read it', { 'test-h.sh': 'assert.equal(h, 1)\n', 'h.test.js': 'x()\n' }, { 'test-h.sh': 'true\n', 'h.test.js': 'x()\nassert.equal(h, 1)\n' }, [])
+flags('a command dropped from an included Taskfile', { 'Taskfile.skills.yml': 'tasks:\n  verify:skills:\n    cmds:\n      - a\n      - b\n' }, { 'Taskfile.skills.yml': 'tasks:\n  verify:skills:\n    cmds:\n      - a\n' }, ['gate-config-edited Taskfile.skills.yml gate-entry -1 +0 base:5 head:'])
+check('a moved submodule', () => {
+  const target = repo({ 'a.txt': 'a\n' })
+  const pinned = target.base
+  const link = (file) => git(target.dir, 'update-index', '--add', '--cacheinfo', `160000,${pinned},${file}`)
+  const record = () => {
+    git(target.dir, 'commit', '-q', '-m', 'sub')
+    return git(target.dir, 'rev-parse', 'HEAD')
+  }
+  link('vendor/x')
+  target.base = record()
+  git(target.dir, 'update-index', '--force-remove', 'vendor/x')
+  link('lib/x')
+  target.head = record()
+  expectFlags(target, [], ['lib/x submodule', 'vendor/x submodule'])
+})
 
 // ── Added skips ──────────────────────────────────────────────────────────────
 flags('JS skip', { 'a.spec.js': "it('x', f)\n" }, { 'a.spec.js': "it.skip('x', f)\n" }, ['skip-added a.spec.js -0 +1 base: head:1'])
@@ -242,7 +270,8 @@ flags('the last two commands swapped', { 'Taskfile.yml': 'tasks:\n  a:\n    cmds
 flags('a deleted test script without extension', { 'tests/run': '#!/bin/sh\ntrue\n' }, { 'tests/run': null }, ['assertion-removed tests/run deleted -0 +0 base: head:'])
 
 // Limits are judged in file order, before moved lines cancel.
-flags('two raises that look like a move', { 'a.sh': 'timeout_seconds=30\n', 'b.sh': 'timeout_seconds=60\n' }, { 'a.sh': 'timeout_seconds=60\n', 'b.sh': 'timeout_seconds=90\n' }, ['limit-raised a.sh -1 +1 base:1 head:1', 'limit-raised b.sh -1 +1 base:1 head:1'])
+const bounded = (seconds) => `expect_ok "t" timeout ${seconds}\n`
+flags('two raises that look like a move', { 'a.sh': bounded(30), 'b.sh': bounded(60) }, { 'a.sh': bounded(60), 'b.sh': bounded(90) }, ['assertion-removed a.sh -1 +0 base:1 head:', 'limit-raised a.sh -1 +1 base:1 head:1', 'limit-raised b.sh -1 +1 base:1 head:1'])
 const jobs = (a, b) => `one:\n  timeout-minutes: ${a}\ntwo:\n  timeout-minutes: ${b}\n`
 flags('two limits lowered', { 'ci.yaml': jobs(60, 300) }, { 'ci.yaml': jobs(30, 180) }, [])
 flags('the order in the file decides the pairs', { 'ci.yaml': jobs(60, 300) }, { 'ci.yaml': jobs(180, 30) }, ['limit-raised ci.yaml -1 +1 base:2 head:2'])
@@ -516,6 +545,11 @@ const rows = [
   ['x/b4.py', 'b4 = 1  # nosec: B106\n', 'b4 = 1  # nosec: B106, B107\n', S],
   limit('x/mypackage.json', '{"timeout": 31}', '{"timeout": 32}'),
   limit('x/pyproject.toml.yml', 'timeout: 41', 'timeout: 42'),
+  edited('pytest.toml', 'test-config'),
+  edited('z/.pytest.toml', 'test-config'),
+  edited('z/Taskfile.skills.yml', 'gate-entry'),
+  limit('x/d1.sh', 'timeout 18h d1', 'timeout 1d d1'),
+  ['x/d2.sh', 'timeout 1d d2\n', 'timeout 18h d2\n'],
   limit('x/g9.sh', '"$timeout_bin" -k 1 60 g9', '"$timeout_bin" -k 1 600 g9'),
   limit('x/g10.sh', '"${TIMEOUT_BIN}" -k 1 70 g10', '"${TIMEOUT_BIN}" -k 1 700 g10'),
   ['x/g11.sh', '"$timeout_bin" -k 1 80 g11\n', '"$timeout_bin" -k 5 80 g11\n'],
