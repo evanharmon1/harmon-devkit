@@ -36,17 +36,16 @@ reader rejected. The refusal is the correct answer for a repository in state 1.
 
 ## Check the policy with the target reader
 
-A newer reader can refuse a value the pinned one accepts, and once that policy
-is the merge-base copy only a maintainer can override it. Before advancing the
-pin, run the **target** release's reader on the repository's own policy. It
-checks only the selected level, so run all six (the reader accepts no other
-`rigor_order`). From the repository root:
+A newer reader can refuse a value the pinned one accepts, and only a maintainer
+can override the merge-base copy. So before advancing the pin, ask the **target**
+release's reader about every level (it accepts no other `rigor_order`). Run this
+at the repository root, with `target` set to the release you are about to pin:
 
 ```sh
-target=v0.86.0 # the harmon-devkit release you are about to pin
+target=v0.86.0
 reader_dir="$(mktemp -d)"
 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$target" \
-  https://github.com/evanharmon1/harmon-devkit "$reader_dir"
+  https://github.com/evanharmon1/harmon-devkit "$reader_dir" &&
 for level in cursory light standard thorough deep forensic; do
   out="$(node "$reader_dir/ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs" resolve \
     --policy .devflow.toml --registry agent-registry.json --taskfile-dir . --rigor "$level" 2>&1)" ||
@@ -55,9 +54,10 @@ done
 rm -rf "$reader_dir"
 ```
 
-No output means every level resolves. Exit 1 is a refusal and the text names the
-value: fix the policy first. Exit 3 means a check could not be made; every
-schema version 3 policy exits 3 today.
+After a successful clone, no output means every level resolves. Exit 1 is a
+refusal that names the value: fix the policy first. Exit 2 means an input was
+not read (no `agent-registry.json`, or a syntax error in the policy), and exit 3
+that a check could not be made; every schema version 3 policy exits 3.
 
 ## The audit
 

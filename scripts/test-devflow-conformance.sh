@@ -1250,6 +1250,30 @@ for (const [name, disclosure] of [
         /with no matching off-profile-tier disclosure/);
 }
 
+contradicts("replay refuses a record where only some roles lack profile_tier", (r) => { delete r.roles.reviewer.profile_tier; },
+    /roles\.reviewer\.profile_tier is missing/);
+for (const role of ["orchestrator", "implementer", "challenger", "reviewer", "integrator"]) {
+    contradicts(`replay refuses a raised ${role} tier with no disclosure`, (r) => {
+        Object.assign(r.roles[role], { tier: "apex", source: "operator" });
+        r.disclosures = [];
+    }, new RegExp(`roles\\.${role}\\.tier "apex" differs`));
+}
+for (const source of ["pinned", "derived"]) {
+    contradicts(`replay refuses the source ${source} on a role other than the implementer`, (r) => {
+        Object.assign(r.roles.reviewer, { tier: "frontier", source });
+        r.disclosures = [code("reviewer", "frontier", "standard", source)];
+    }, /roles\.reviewer\.tier "frontier" differs from profile_tier "standard" but its source "(pinned|derived)" is not a runtime source/);
+}
+contradicts("replay refuses an older sentence that runs on after the source", (r) => {
+    raise(r);
+    r.disclosures = [sentence("implementer tier frontier (profile standard), source operator-ish: a pin")];
+}, /with no matching off-profile-tier disclosure/);
+contradicts("replay refuses a code entry that also carries a kind", (r) => {
+    raise(r);
+    r.disclosures = [{ kind: "note", detail: "a pin", ...code("implementer", "frontier", "standard", "operator") }];
+}, /with no matching off-profile-tier disclosure/);
+legitimate("the older sentence that ends at the source", () => edited((r) => { raise(r); r.disclosures = [sentence("implementer tier frontier (profile standard), source operator")]; }, record));
+
 legitimate("the code disclosure shape", () => edited((r) => { raise(r); r.disclosures = [code("implementer", "frontier", "standard", "operator")]; }, record));
 legitimate("the older disclosure sentence", () => edited((r) => { raise(r); r.disclosures = [sentence("implementer tier frontier (profile standard), source operator: a pin")]; }, record));
 legitimate("a record without profile_tier", () => edited((r) => { for (const role of Object.values(r.roles)) delete role.profile_tier; }, record));
@@ -1257,6 +1281,9 @@ row("replay accepts a recorded empty harnesses list", () => {
     assert.deepEqual(record.roles.orchestrator.harnesses, [], "the fixture record must carry an omitted list as []");
     assert.doesNotThrow(() => replays(record));
 });
+for (const role of ["orchestrator", "implementer", "challenger", "reviewer", "integrator"]) {
+    legitimate(`a recorded empty harnesses list for the ${role}`, () => edited((r) => { r.roles[role].harnesses = []; }, record));
+}
 legitimate("an operator lowering", () => resolvePolicy(structuredClone(base), { tierOverrides: { implementer: "economy" } }));
 legitimate("a label tier", () => resolvePolicy(structuredClone(base), { tierLabels: { reviewer: "apex" } }));
 legitimate("a pinned tier", () => resolvePolicy(structuredClone(base), { pinnedTier: { tier: "apex", markerTrusted: true, valueTrusted: true } }));
@@ -1279,6 +1306,9 @@ for (const [name, value, message] of [
 ]) {
     row(`convergence override with a ${name} is refused`, () => refuses(override(value), message));
 }
+row("a convergence override that loosens converged is refused", () => refuses(
+    override({ converged: { any: structuredClone(base.convergence.converged.all) } }),
+    /\[rigor\.standard\.convergence\]: rigor override changes composition from "all" to "any"/));
 row("control: a tightening convergence override resolves", () =>
     assert.equal(override({ converged: structuredClone(base.convergence.converged) })().convergence.overridden, true));
 
@@ -1293,8 +1323,11 @@ for (const [name, key, value, index] of [
     row(`${name} is refused by field and index`, () =>
         refuses(preference(key, value), new RegExp(`^\\[role\\.reviewer\\]\\.${key}\\[${index}\\] must be a nonempty string`)));
 }
-row("an authored empty harnesses list is refused", () =>
-    refuses(preference("harnesses", []), /^\[role\.reviewer\]\.harnesses is empty/));
+for (const role of ["orchestrator", "implementer", "challenger", "reviewer", "integrator"]) {
+    row(`an authored empty harnesses list is refused for the ${role}`, () => refuses(
+        () => resolvePolicy(edited((d) => { d.role[role].harnesses = []; })),
+        new RegExp(`^\\[role\\.${role}\\]\\.harnesses is empty`)));
+}
 row("control: an omitted harnesses list resolves", () =>
     assert.deepEqual(resolvePolicy(edited((d) => { delete d.role.reviewer.harnesses; })).roles.reviewer.harnesses, []));
 
@@ -1305,8 +1338,16 @@ const onlyPoolError = (errors) => {
     assert.equal(errors.length, 1, JSON.stringify(errors));
     assert.match(errors[0], poolError);
 };
-row("a pool outside the role's harness preferences is refused", () =>
-    onlyPoolError(validated((d) => { d.stage.review.pool = ["claude-code-deepseek"]; })));
+// claude-code-action is of a family every role lists and in no role's preferences.
+for (const [stage, role] of [["implement", "implementer"], ["challenge", "challenger"], ["review", "reviewer"], ["integration", "integrator"]]) {
+    row(`a ${stage} pool outside the ${role}'s harness preferences is refused`, () => {
+        const errors = validated((d) => { d.stage[stage].pool = ["claude-code-action"]; });
+        assert.equal(errors.length, 1, JSON.stringify(errors));
+        assert.match(errors[0], new RegExp(`^\\[stage\\.${stage}\\]\\.pool \\(claude-code-action\\) has no harness that can run the ${role} at tier `));
+    });
+    row(`control: a ${stage} pool inside the ${role}'s harness preferences is accepted`, () =>
+        assert.deepEqual(validated((d) => { d.stage[stage].pool = ["claude-code"]; }), []));
+}
 row("a pool with no model at the authored tier is refused", () => {
     const noModel = structuredClone(registry);
     const gpt = noModel.families.find((f) => f.slug === "gpt");
@@ -1334,8 +1375,10 @@ for (const [name, value] of [["a string", "reviewer"], ["null", null], ["a table
 
 // --task-targets: the path and one of three causes, in both schema versions,
 // beside the no-list entry, which stays byte for byte.
+// The v2 registry does not know the v3 fixture's finders, so a v3 policy is read without one.
+const v2Registry = path.join(fixtures, "agent-registry.json");
 const reader = (args) => {
-    const run = spawnSync(process.execPath, [readerPath, "resolve", "--registry", path.join(fixtures, "agent-registry.json"), "--json", ...args], { encoding: "utf8" });
+    const run = spawnSync(process.execPath, [readerPath, "resolve", "--json", ...args], { encoding: "utf8" });
     assert.ok(run.stdout, run.stderr);
     return { status: run.status, output: JSON.parse(run.stdout) };
 };
@@ -1356,25 +1399,28 @@ for (const [shape, body, cause] of lists) {
     const list = path.join(scratch, `gaps-targets-${shape}.json`);
     if (body !== null) writeFileSync(list, body);
     row(`a ${shape} --task-targets file is named with its cause (v2)`, () => {
-        const { status, output } = reader(["--policy", path.join(fixtures, "policy.toml"), "--task-targets", list]);
+        const { status, output } = reader(["--policy", path.join(fixtures, "policy.toml"), "--registry", v2Registry, "--task-targets", list]);
         assert.equal(status, 3);
         carries(output.cross_validation.indeterminate, list, cause);
     });
     row(`a ${shape} --task-targets file is named with its cause (v3)`, () => {
-        const { output } = reader(["--policy", v3, "--task-targets", list]);
+        const { status, output } = reader(["--policy", v3, "--task-targets", list]);
+        assert.equal(status, 3, JSON.stringify(output.cross_validation.errors));
         carries(output.cross_validation.indeterminate, list, cause);
     });
 }
 row("a version 3 branch copy under a version 2 base reports the cause too", () => {
     const list = path.join(scratch, "gaps-targets-truncated.json");
-    const { output } = reader(["--policy", v3, "--merge-base-policy", path.join(fixtures, "policy.toml"),
-        "--merge-base-registry", path.join(fixtures, "agent-registry.json"), "--task-targets", list]);
+    const { status, output } = reader(["--policy", v3, "--merge-base-policy", path.join(fixtures, "policy.toml"),
+        "--merge-base-registry", v2Registry, "--task-targets", list]);
+    assert.equal(status, 3);
     carries(output.branch_cross_validation.indeterminate, list, "did not parse as JSON");
 });
 
 row("the skills-pin guide runs the target release's reader at every rigor level", () => {
     const guide = readFileSync(guidePath, "utf8").split("\n## Check the policy with the target reader\n")[1]?.split("\n## ")[0] ?? "";
-    for (const needed of ["--branch \"$target\"", "devflow-policy.mjs", "for level in cursory light standard thorough deep forensic", "--rigor \"$level\""]) {
+    assert.doesNotMatch(guide.split("```sh\n")[1]?.split("\n```")[0] ?? "#", /#/, "the block carries a comment");
+    for (const needed of ["--branch \"$target\"", "\"$reader_dir\" &&", "devflow-policy.mjs", "for level in cursory light standard thorough deep forensic", "--rigor \"$level\""]) {
         assert.ok(guide.includes(needed), `the guide section does not carry ${needed}`);
     }
 });

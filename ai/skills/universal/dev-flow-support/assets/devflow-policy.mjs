@@ -4024,26 +4024,29 @@ export function resolvePolicy(doc, opts = {}) {
   return applyFinderOverrides(resolved, opts.finderOverrides, opts.runId);
 }
 
-const RUNTIME_TIER_SOURCES = ["operator", "pinned", "label", "derived"];
+const RUNTIME_TIER_SOURCES = ["operator", "label"];
+const IMPLEMENTER_TIER_SOURCES = ["pinned", "derived"];
 
 // A record's role tiers must agree with its disclosures (harmon-devkit#2406).
 // This catches mistakes, not tampering. Older records disclose as one sentence.
+// Every role of a record that has any profile_tier is checked.
 function checkRecordedTier(policy, role) {
   const { tier, profile_tier: authored, source } = policy.roles[role];
-  if (authored === undefined) return;
   const where = `resolved policy roles.${role}`;
+  if (authored === undefined) throw new PolicyError(`${where}.profile_tier is missing, although other roles carry it`);
   if (!policy.tier_order.includes(authored)) {
     throw new PolicyError(`${where}.profile_tier ${JSON.stringify(authored)} is not in tier_order (${policy.tier_order.join(", ")})`);
   }
   if (tier === authored) return;
   const differs = `${where}.tier "${tier}" differs from profile_tier "${authored}"`;
-  if (!RUNTIME_TIER_SOURCES.includes(source)) {
+  if (!RUNTIME_TIER_SOURCES.includes(source) && !(role === "implementer" && IMPLEMENTER_TIER_SOURCES.includes(source))) {
     throw new PolicyError(`${differs} but its source ${JSON.stringify(source)} is not a runtime source`);
   }
   const sentence = `${role} tier ${tier} (profile ${authored}), source ${source}`;
-  const disclosed = Array.isArray(policy.disclosures) && policy.disclosures.some((d) =>
-    (d?.code === "off-profile-tier" && d.role === role && d.tier === tier && d.profile_tier === authored && d.source === source) ||
-    (d?.kind === "off-profile-tier" && typeof d.detail === "string" && d.detail.startsWith(sentence)));
+  // As render-dev-flow.mjs reads them, an entry with a `kind` is the older form.
+  const disclosed = Array.isArray(policy.disclosures) && policy.disclosures.some((d) => (d?.kind === undefined
+    ? d?.code === "off-profile-tier" && d.role === role && d.tier === tier && d.profile_tier === authored && d.source === source
+    : d.kind === "off-profile-tier" && typeof d.detail === "string" && (d.detail === sentence || d.detail.startsWith(`${sentence}: `))));
   if (!disclosed) throw new PolicyError(`${differs} with no matching off-profile-tier disclosure`);
 }
 
@@ -4202,7 +4205,8 @@ export function validateResolvedPolicy(policy) {
       throw new PolicyError(`resolved policy roles.${role}.${key} is incomplete or noncanonical`);
     }
   }
-  for (const role of ROLES) checkRecordedTier(policy, role);
+  // A record from before the field has it on no role and is left alone.
+  if (ROLES.some((role) => policy.roles[role].profile_tier !== undefined)) ROLES.forEach((role) => checkRecordedTier(policy, role));
   if (hasSessionDefaults && !isDeepStrictEqual(normalizedSessionDefaults, checked.session_defaults)) {
     throw new PolicyError("resolved policy session_defaults is incomplete or noncanonical");
   }
