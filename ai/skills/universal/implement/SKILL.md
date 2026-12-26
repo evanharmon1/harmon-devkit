@@ -382,9 +382,12 @@ has the command and what each ending means, and an orchestrated lane uses the
 command in its brief, unchanged. Actually run it and read the exit code;
 "should pass" is not a result.
 
-The runner enforces any resolved `[rounds.*].full_gate_runs` or
-`[gates].max_concurrent_full_gates` value: it counts the full gate runs of the
-issue and holds a run that would exceed the slate's ceiling. See step 8's
+For a run with a record the runner enforces any resolved
+`[rounds.*].full_gate_runs` or `[gates].max_concurrent_full_gates` value: it
+counts the full gate runs of the run's issue and holds a run that would exceed
+the slate's ceiling. A session without a run's record starts the gate with the
+plain command; nothing is counted there, and it follows a resolved budget
+itself. See step 8's
 **Gate the exact commit that will travel** rule for what a spent budget
 permits and when to escalate.
 
@@ -770,8 +773,9 @@ publishing.
   is run for an issue and changes no gate requirement: when a push still
   requires the full gate under the repository's policy and the budget is
   spent, stop and escalate (do not push and do not substitute a lighter gate
-  on your own). The runner refuses a full gate over the budget, and the
-  round-push broker refuses a push that needs it over the budget. A lighter gate
+  on your own). Where the gate is counted, the runner refuses a full gate over
+  the budget, and the round-push broker refuses a push that needs it over the
+  budget. A lighter gate
   (`[gates].round_docs` plus targeted tests for
   touched files plus `[gates].secret_scan`) covers that push only where the
   repository's agent instructions, or an attributable operator instruction for

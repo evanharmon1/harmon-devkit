@@ -11,12 +11,13 @@
 //                        request makes hold g+1
 //   <k>.start.json       the gate started, so the attempt is spent. The runner
 //                        that wrote it keeps a kernel lock on it while the gate runs.
-//   <k>.result.json      how the gate ended, written by that same runner
+//   <k>.result.json      how the gate ended, written by that same runner; it
+//                        repeats the id of its start
 // The count is the highest start number, taken from the names alone, so a file
 // that cannot be read still counts: such a start is spent, such a result is
 // unknown and such a hold has expired. Any other name refuses every request,
 // and nothing here ever lowers the count. See docs/guides/gate-runner.md.
-import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -31,14 +32,20 @@ const git = (...args) => {
   const result = spawnSync("git", args, { encoding: "utf8" });
   return result.status === 0 ? result.stdout.trim() : null;
 };
-// What a green result is green for: the commit, and whether the tree is clean.
-const tree = () => ({ commit: git("rev-parse", "HEAD"), clean: git("status", "--porcelain", "--untracked-files=all") === "" });
+// The checkout a gate checks: its branch, its commit, and whether the tree is
+// clean. A green attempt is green for one clean commit that did not move.
+export const checkout = () => ({
+  branch: git("symbolic-ref", "--quiet", "--short", "HEAD"),
+  commit: git("rev-parse", "HEAD"),
+  clean: git("status", "--porcelain", "--untracked-files=all") === "",
+});
 const now = () => new Date().toISOString();
 
-// `root`, `issue`, `gate` (the full gate) and `budget` come from the run's
-// record. `flock(fd)` is the runner's: true when it took the lock.
+// `root`, `issue` (owner/repository#number, lower case), `gate` (the full gate)
+// and `budget` come from the run's record. `flock(fd, shared)` is the
+// runner's: true when it took the lock.
 export function openLedger({ root, issue, gate, budget }, flock) {
-  const dir = join(root, "gate-attempts", issue.replace("/", "__"));
+  const dir = join(root, "gate-attempts", issue.replace(/[/#]/g, "__"));
   const file = (attempt, kind) => join(dir, `${attempt}.${kind}.json`);
 
   // A file's content, or null when it cannot be read as this attempt's.
@@ -73,12 +80,14 @@ export function openLedger({ root, issue, gate, budget }, flock) {
     return made ? (lock ? fd : true) : null;
   };
 
-  // True while the runner that wrote the start file is alive.
+  // True while the runner that wrote the start file is alive. A reader asks
+  // with a shared lock, so that only the runner's own lock says no, and never
+  // another reader's.
   const running = (attempt) => {
     let fd;
     try {
       fd = openSync(file(attempt, "start"), "r");
-      return !flock(fd);
+      return !flock(fd, true);
     } catch {
       return false;
     } finally {
@@ -87,11 +96,12 @@ export function openLedger({ root, issue, gate, budget }, flock) {
   };
 
   // How a started attempt ended. Green needs all of: the record's full gate,
-  // an explicit 0, no stop sent on to the gate, one clean commit that did not
-  // move, and both files in the format this runner writes.
+  // an explicit 0, no stop sent on to the gate, a result that belongs to this
+  // start, one clean commit that did not move, and both files in the format
+  // this runner writes.
   const outcome = (attempt, written) => {
     const [start, result] = [read(attempt, "start"), read(attempt, "result")];
-    const say = (kind, detail) => ({ attempt, outcome: kind, detail, commit: start?.commit ?? null });
+    const say = (kind, detail) => ({ attempt, outcome: kind, detail, commit: start?.commit ?? null, permission: start?.permission ?? null });
     if (!written) return running(attempt) ? say("running", "the gate is running") : say("unknown", "the gate left no result: its runner died or its session ended");
     if (start === null || result === null) return say("unknown", `the ${start === null ? "start" : "result"} file cannot be read`);
     if (typeof result.signal === "string") return say("red", `signal ${result.signal}`);
@@ -100,6 +110,7 @@ export function openLedger({ root, issue, gate, budget }, flock) {
     if (start.format !== FORMAT || result.format !== FORMAT) return say("unknown", "the gate ended 0, but its files are in another format than this runner writes");
     if (start.gate !== gate) return say("unknown", `the gate ended 0, but it was ${JSON.stringify(start.gate)} and not the full gate ${gate}`);
     if (result.stopped !== null) return say("unknown", `the gate ended 0 after a stop signal (${String(result.stopped)}) was sent on to it`);
+    if (typeof start.id !== "string" || result.start !== start.id) return say("unknown", "the gate ended 0, but the result does not belong to this start");
     const bound = typeof start.commit === "string" && start.commit === result.commit && start.clean === true && result.clean === true;
     return bound ? say("green", `exit 0 on ${start.commit}`) : say("unknown", "the gate ended 0, but not on one clean commit that stayed in place");
   };
@@ -110,13 +121,13 @@ export function openLedger({ root, issue, gate, budget }, flock) {
     try {
       names = readdirSync(dir);
     } catch (e) {
-      if (e.code !== "ENOENT") throw refused(`the attempts of issue ${issue} cannot be read (${e.code}): ${dir}`);
+      if (e.code !== "ENOENT") throw refused(`the attempts of ${issue} cannot be read (${e.code}): ${dir}`);
     }
     const has = { start: [], result: [], hold: [], reopen: [] }; // [attempt, generation]
     for (const name of names) {
       const found = NAME_RE.exec(name);
       if (found) has[found[2] ?? found[3]].push([Number(found[1]), Number(found[4] ?? 0)]);
-      else if (!TEMP_RE.test(name)) throw refused(`${join(dir, name)} is no file of the attempts of issue ${issue}: nothing is counted or started until a person has looked at it`);
+      else if (!TEMP_RE.test(name)) throw refused(`${join(dir, name)} is no file of the attempts of ${issue}: nothing is counted or started until a person has looked at it`);
     }
     const used = Math.max(0, ...has.start.map(([attempt]) => attempt));
     const next = used + 1;
@@ -131,42 +142,56 @@ export function openLedger({ root, issue, gate, budget }, flock) {
       const until = Date.parse(read(next, `hold.${holds}`)?.deadline_at ?? "");
       hold = { attempt: next, deadline_at: Number.isNaN(until) ? null : new Date(until).toISOString(), expired: !(Date.now() < until) };
     }
-    // `spent`: no further attempt may start. The reason always says how the last attempt ended.
+    // `spent`: no further attempt may start without the operator's word. The
+    // reason always says how the last attempt ended, and names an open hold.
     const spent = budget !== undefined && used >= budget;
     const count = spent ? `the budget is spent (${used} of ${budget}) and ` : "";
-    const ended = last === null ? "" : `the last full gate is ${last.outcome}: ${last.detail}`;
+    const over = last?.permission == null ? "" : `, an attempt over the budget that was permitted by: ${last.permission}`;
+    const ended = last === null ? "" : `the last full gate is ${last.outcome}: ${last.detail}${over}`;
+    const open = hold === null || hold.expired ? "" : `; attempt ${next} is asked for, and its hold runs until ${hold.deadline_at}`;
     let [state, reason] = ["available", `attempt ${next}${budget === undefined ? "" : ` of ${budget}`} may start${last === null ? "" : `; ${ended}`}`];
     if (hold?.expired) [state, reason] = ["blocked", `the hold of attempt ${next} expired${hold.deadline_at === null ? ": its file cannot be read" : ` at ${hold.deadline_at}`}${last === null ? "" : `; ${ended}`}`];
     else if (last?.outcome === "running") [state, reason] = ["running", `${count}attempt ${used} is running`];
-    else if (spent && last.outcome === "green") [state, reason] = ["spent-green", `${count}the last full gate was green on ${last.commit}`];
+    else if (spent && last.outcome === "green") [state, reason] = ["spent-green", `${count}the last full gate was green on ${last.commit}${over}`];
     else if (spent) [state, reason] = ["blocked", `${count}${ended}`];
-    return { format: FORMAT, issue, directory: dir, attempts: used, budget: budget ?? null, spent, next, last, hold, holds, state, reason };
+    return { format: FORMAT, issue, directory: dir, attempts: used, budget: budget ?? null, spent, next, last, hold, holds, state, reason: `${reason}${open}` };
   };
 
-  // Before every look: the attempt asked for and the deadline of its hold. The
-  // hold is made by the first request, with that request's deadline `until`
-  // (wall clock, milliseconds), and read by every later one. `fresh`: this
-  // call made it, and its maker may look once whatever the deadline.
-  const request = (until) => {
-    for (let made = null; ; ) {
-      const seen = view();
-      const fresh = made === `${seen.next}.${seen.holds}`;
-      if ((seen.spent || seen.hold?.expired) && !fresh) throw refused(`issue ${issue}: ${seen.reason}`, seen.hold?.expired ? 124 : 125);
-      if (seen.hold !== null) return { attempt: seen.next, until: Date.parse(seen.hold.deadline_at), fresh };
-      const hold = { requested_at: now(), deadline_at: new Date(until).toISOString() };
-      made = create(seen.next, `hold.${seen.holds + 1}`, hold) === null ? null : `${seen.next}.${seen.holds + 1}`;
+  // One process asks once, for the next attempt, and gets the deadline of that
+  // attempt's hold: made by the first request for it, with that request's
+  // deadline `until` (wall clock, milliseconds), and read by every later one.
+  // It never asks for another attempt. `permission` is the operator's word for
+  // one more attempt over a spent budget, and for nothing else.
+  const request = (until, permission) => {
+    const seen = view();
+    if (seen.hold?.expired) throw refused(`${issue}: ${seen.reason}`, 124);
+    const misplaced = permission !== undefined && (!seen.spent || seen.state === "running");
+    if (misplaced || (seen.spent && permission === undefined)) {
+      throw refused(`${issue}: ${seen.reason}${misplaced ? "; --spent-budget-permission gives one more attempt only when the budget is spent and no attempt is running" : ""}`);
     }
+    const name = `hold.${seen.holds + 1}`;
+    if (seen.hold === null) create(seen.next, name, { requested_at: now(), deadline_at: new Date(until).toISOString() });
+    // Its own hold, or the one another runner made for this attempt at the same moment.
+    const deadline = Date.parse(seen.hold?.deadline_at ?? read(seen.next, name)?.deadline_at ?? "");
+    if (Number.isNaN(deadline)) throw refused(`${issue}: the hold of attempt ${seen.next} cannot be read`, 124);
+    return { attempt: seen.next, until: deadline };
   };
 
-  // The gate starts and the attempt is spent. Returns the function that writes
-  // its end down and reads the attempt back as `view` would, or null when
-  // another runner took the attempt. `stopped`: the stop signal sent on, or null.
-  const start = (attempt, tags) => {
-    const fd = create(attempt, "start", { gate, started_at: now(), ...tree(), ...tags }, true);
+  // True once a runner has started the attempt.
+  const taken = (attempt) => existsSync(file(attempt, "start"));
+
+  // The gate starts and the attempt is spent. `at` is the checkout as the
+  // runner read it when it was called, and `tags` what it knows of the run.
+  // Returns the function that writes the end down and reads the attempt back
+  // as `view` would, or null when another runner took the attempt. `stopped`:
+  // the stop signal sent on, or null.
+  const start = (attempt, at, tags) => {
+    const id = randomUUID();
+    const fd = create(attempt, "start", { gate, id, started_at: now(), ...at, ...tags }, true);
     if (fd === null) return null;
     return (exit, signal, stopped) => {
       try {
-        const written = create(attempt, "result", { exit, signal, stopped, finished_at: now(), ...tree() }) !== null;
+        const written = create(attempt, "result", { start: id, exit, signal, stopped, finished_at: now(), ...checkout() }) !== null;
         return written ? outcome(attempt, true) : { attempt, outcome: "unknown", detail: "a result of this attempt was there already" };
       } catch (e) {
         return { attempt, outcome: "unknown", detail: `its result could not be written down (${e.code ?? e.message})` };
@@ -180,10 +205,10 @@ export function openLedger({ root, issue, gate, budget }, flock) {
   // name is made once for that hold, so two reopens of one hold are one.
   const reopen = () => {
     const { hold, holds, next } = view();
-    if (!hold?.expired) throw refused(`issue ${issue} has no expired hold`);
+    if (!hold?.expired) throw refused(`${issue} has no expired hold`);
     create(next, `reopen.${holds}`, { reopened_at: now() });
     return file(next, `hold.${holds}`);
   };
 
-  return { view, request, start, reopen };
+  return { view, request, taken, start, reopen };
 }

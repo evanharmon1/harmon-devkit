@@ -162,8 +162,8 @@ claim, acceptance-criterion updates and integration with its own credentials.
 A cloud VM never holds a Codex login; never ask the lane to log in to Codex.
 
 `task verify` takes about 30 minutes there. It starts through the gate runner
-(`dev-flow-support/SKILL.md` § "Starting a gate"), without an issue or a
-record: a cloud VM shares neither its attempts nor its slots with another lane.
+(`dev-flow-support/SKILL.md` § "Starting a gate"), without a record: a cloud
+VM shares neither its attempts nor its slots with another lane.
 The orchestrator counts a cloud lane's full gate by hand, and gives the budget
 of the local fix-round push with that in mind.
 Run long gates detached and poll the log to the actual `GATE-EXIT=` line,

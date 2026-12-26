@@ -290,6 +290,29 @@ commit_on() {
     git -C "$repo" rev-parse HEAD
 }
 
+# fixture_record REPO RUN [BUDGET] [CEILING] [GATE] [ISSUE] [SLATE]: the record
+# of a run of REPO, as the run-record writer leaves it (the resolved policy
+# with the run's budget, the slate, the branch that is checked out), and the
+# run's lane in the slate's plan, with the ceiling in its profile. Every push
+# is the push of a run (harmon-devkit#2541). Prints the directory.
+fixture_record() {
+    local repo=$1 run=$2 slate=${7:-slate-a} state dir plan
+    state="$(git -C "$repo" rev-parse --absolute-git-dir)/dev-flow-v2"
+    dir="${state}/runs/${run}"
+    plan="${state}/slates/${slate}/plan.json"
+    mkdir -p "$dir" "$(dirname "$plan")"
+    printf '{"rounds":{"full_gate_runs":%s},"gates":{"round_code":"%s","round_docs":"fixture-check"}}\n' "${3:-null}" "${5:-fixture-verify}" >"${dir}/policy.json"
+    printf '%s\n' "$slate" >"${dir}/owner-slate"
+    printf '{"version":1,"run_id":"%s","branch":"%s"}\n' "$run" "$(git -C "$repo" symbolic-ref --short HEAD)" >"${dir}/branch.json"
+    [ -e "$plan" ] || printf '{"schema":1,"revisions":[{"seq":1,"plan":{"repo":"owner/repo","lanes":[],"lane_profiles":[]}}]}\n' >"$plan"
+    jq --arg run "$run" --argjson issue "${6:-7}" --argjson ceiling "${4:-null}" '.revisions[-1].plan |= (
+        .lanes = [.lanes[] | select(.run_id != $run)] + [{lane: $run, issue: $issue, run_id: $run}]
+        | .lane_profiles = [.lane_profiles[] | select(.lane != $run)] + [{lane: $run, policy: {gates: {max_concurrent_full_gates: $ceiling}}}])' \
+        "$plan" >"${plan}.new"
+    mv "${plan}.new" "$plan"
+    printf '%s' "$dir"
+}
+
 # Extracts the closure files from REPO at SHA into a fresh directory via
 # `git archive`, mirroring a real merge-base extraction, and returns the
 # directory's path. .gitleaksignore is optional per the closure's own
@@ -363,6 +386,8 @@ mark_base() {
     git_q "$repo" tag -f "$mark_base_tag" "$mark_base_sha"
     dir="$(extract_closure "$repo" "$mark_base_sha")"
     closure_args_from "$dir"
+    # The run of the fixture: a push names its record, like the scanner a push-only argument.
+    scan_args+=(--run-record "$(fixture_record "$repo" run-fixture)")
 }
 
 rc=0
@@ -450,7 +475,7 @@ grep -F -- 'if [ "$git_arg_count" -gt 0 ]; then' "$helper" >/dev/null ||
 echo "  -> the gate's own output is never captured to a file that could leak or leave a stray temp file"
 grep -F -- 'gate_log' "$helper" >/dev/null &&
     fail "a captured gate log is exactly what let a failing gate's output — which can legitimately contain credentials — get replayed into a refusal message, and it was never registered for cleanup either (Codex cloud review, confirmed both); the gate must inherit this script's own stdout/stderr instead"
-grep -F -- '    env -u GIT_NO_REPLACE_OBJECTS node "$gate_runner_script" run "$gate_target" ${counted_args[@]+"${counted_args[@]}"} || gate_rc=$?' "$helper" >/dev/null &&
+grep -F -- '    env -u GIT_NO_REPLACE_OBJECTS node "$gate_runner_script" run "$gate_target" --record "$run_record" || gate_rc=$?' "$helper" >/dev/null &&
     grep -F -- '    env -u GIT_NO_REPLACE_OBJECTS task "$gate_target" || gate_rc=$?' "$helper" >/dev/null ||
     fail "the required target must run with its output inherited and GIT_NO_REPLACE_OBJECTS unset, through the gate runner or directly"
 
@@ -1525,6 +1550,7 @@ ROUND_PUSH_TEST_BARE="$(git config --get roundpush.testBare)" \
     --gitleaks-script "${materialized}/scripts/gitleaks-scan.sh" \
     --gitleaks-config "${materialized}/.gitleaks.toml" \
     --gate-runner-script "${materialized}/ai/skills/universal/dev-flow-support/assets/gate-runner.mjs" \
+    --run-record "${scan_args[7]}" \
     --registry "${materialized}/agent-registry.json" \
     --task-targets "$task_targets_file" \
     >"${test_tmp}/mat-stdout" 2>"${test_tmp}/mat-stderr"
@@ -1568,14 +1594,14 @@ if command -v zsh >/dev/null 2>&1; then
     env HELPER="$helper" ROUND_PUSH_TEST_BARE="$(git config --get roundpush.testBare)" \
         SHA="$code_sha" MERGE_BASE="$merge_base" MERGE_BASE_SHA="$merge_base_sha" \
         POLICY="${policy_args[1]}" DEVFLOW_SCRIPT="${policy_args[3]}" \
-        GITLEAKS_SCRIPT="${scan_args[1]}" GITLEAKS_CONFIG="${scan_args[3]}" GATE_RUNNER="${scan_args[5]}" \
+        GITLEAKS_SCRIPT="${scan_args[1]}" GITLEAKS_CONFIG="${scan_args[3]}" GATE_RUNNER="${scan_args[5]}" RUN_RECORD="${scan_args[7]}" \
         REGISTRY="${policy_args[5]}" TASK_TARGETS="${policy_args[7]}" \
         zsh -c '"$HELPER" push --remote origin --branch main --host github.com --repo owner/repo \
             --sha "$SHA" --expect absent \
             --against "$MERGE_BASE" --closure-base "$MERGE_BASE_SHA" \
             --policy "$POLICY" --devflow-policy-script "$DEVFLOW_SCRIPT" \
             --gitleaks-script "$GITLEAKS_SCRIPT" --gitleaks-config "$GITLEAKS_CONFIG" \
-            --gate-runner-script "$GATE_RUNNER" \
+            --gate-runner-script "$GATE_RUNNER" --run-record "$RUN_RECORD" \
             --registry "$REGISTRY" --task-targets "$TASK_TARGETS"' \
         >/dev/null 2>"${test_tmp}/zsh-stderr"
     zsh_rc=$?
@@ -1586,10 +1612,10 @@ if command -v zsh >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
-# The full gate goes through the gate runner, and a counted push takes its
-# limits from the run's record (harmon-devkit#2541). The gates of these
-# fixtures write their name into GATE_LOG, so a case can tell which gate ran,
-# and that none did.
+# The full gate goes through the gate runner, and every push is counted for
+# the issue of its run: the runner reads everything from the run's record
+# (harmon-devkit#2541). The gates of these fixtures write their name into
+# GATE_LOG, so a case can tell which gate ran, and that none did.
 # ---------------------------------------------------------------------------
 export GATE_LOG="${test_tmp}/gate.log"
 gates_run() {
@@ -1616,16 +1642,10 @@ EOF
     merge_base_sha=$mark_base_sha
     rm -f "$GATE_LOG"
 }
-# run_record NAME [BUDGET] [CEILING] [GATE]: the record directory of a run of
-# the fixture, as the run-record writer leaves it: the policy that was
-# resolved for the run, and its slate. Prints the directory.
+# run_record NAME [BUDGET] [CEILING] [GATE] [ISSUE]: the record of another run
+# of the current fixture. Prints the directory.
 run_record() {
-    local dir="${root}/work/.git/dev-flow-v2/runs/$1"
-    mkdir -p "$dir"
-    printf '{"rounds":{"full_gate_runs":%s},"gates":{"round_code":"%s","round_docs":"fixture-check","max_concurrent_full_gates":%s}}\n' \
-        "${2:-null}" "${4:-fixture-verify}" "${3:-null}" >"$dir/policy.json"
-    printf 'slate-a\n' >"$dir/owner-slate"
-    printf '%s' "$dir"
+    fixture_record "${root}/work" "$@"
 }
 # push_counted SHA EXPECTED [broker arguments]: one push with the closure of
 # the current fixture.
@@ -1637,7 +1657,7 @@ push_counted() {
         --against "$merge_base" --closure-base "$merge_base_sha" "${policy_args[@]}" "${scan_args[@]}" "$@"
 }
 attempts_of() {
-    printf '%s/work/.git/dev-flow-v2/gate-attempts/%s\n' "$root" "$1"
+    printf '%s/work/.git/dev-flow-v2/gate-attempts/owner__repo__%s\n' "$root" "$1"
 }
 remote_main() {
     git --git-dir="${root}/origin.git" rev-parse --verify --quiet refs/heads/main || echo absent
@@ -1647,7 +1667,7 @@ same_gate_policy() {
     cp "${test_tmp}/same-gate.toml" .devflow.toml
 }
 
-echo "  -> a code push starts the full gate through the merge base's gate runner, and counts nothing without a run's record"
+echo "  -> a code push starts the full gate through the merge base's gate runner, counted for the issue of its run"
 budget_fixture runner
 code_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
 push_counted "$code_sha" absent
@@ -1655,8 +1675,17 @@ assert_rc 0
 printf '%s' "$err" | grep -F "gate-runner: admitted fixture-verify" >/dev/null ||
     fail "the full gate of a code push did not start through the gate runner: $err"
 [ "$(gates_run)" = "verify " ] || fail "a code push ran '$(gates_run)', expected the full gate once"
-[ ! -e "${root}/work/.git/dev-flow-v2" ] || fail "a push without a run's record wrote attempt files"
+jq -e --arg sha "$code_sha" '.exit == 0 and .commit == $sha and .clean == true' "$(attempts_of 7)/1.result.json" >/dev/null ||
+    fail "the full gate of a push was not counted for the issue of its run"
 [ -z "$(find "${DEVFLOW_GATE_DIR}/slots" -name '*.slot.json')" ] || fail "the gate runner left a slot behind"
+
+echo "  -> a push without the record of its run is a usage error: there is no uncounted way through"
+second_sha="$(commit_on "${root}/work" "fix: code" code.sh "two")"
+run push --remote origin --branch main --host github.com --repo owner/repo --sha "$second_sha" --expect "$code_sha" \
+    --against "$merge_base" --closure-base "$merge_base_sha" "${policy_args[@]}" "${scan_args[@]:0:6}"
+assert_rc 2
+printf '%s' "$err" | grep -F "push requires --run-record" >/dev/null || fail "a push without --run-record was not a usage error: $err"
+[ "$(gates_run)" = "verify " ] || fail "a push without --run-record ran a gate"
 
 echo "  -> a docs push whose target is the full gate starts it through the gate runner too"
 budget_fixture docs-full-gate same_gate_policy
@@ -1694,26 +1723,26 @@ cp "$runner_in_closure" "${test_tmp}/elsewhere/gate-runner.mjs"
 cp "$ledger_in_closure" "${test_tmp}/elsewhere/lib/gate-ledger.mjs"
 run push --remote origin --branch main --host github.com --repo owner/repo --sha "$code_sha" --expect absent \
     --against "$merge_base" --closure-base "$merge_base_sha" "${policy_args[@]}" "${scan_args[@]:0:4}" \
-    --gate-runner-script "${test_tmp}/elsewhere/gate-runner.mjs"
+    --gate-runner-script "${test_tmp}/elsewhere/gate-runner.mjs" --run-record "${scan_args[7]}"
 assert_rc 3
 printf '%s' "$err" | grep -F "is not beside --devflow-policy-script" >/dev/null || fail "a gate runner away from the verified reader was not refused: $err"
 [ -z "$(gates_run)" ] || fail "a gate ran although the gate runner could not be verified"
 [ "$(remote_main)" = absent ] || fail "a push landed although the gate runner could not be verified"
 
-echo "  -> a counted push names the run's record and the issue together, and the permission says something"
+echo "  -> the issue and the limits are no arguments, and the permission says something"
 budget_fixture counted-usage
 code_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
 record="$(run_record run-a 1 1)"
-for arguments in "--issue 7" "--run-record $record" "--run-record $record --issue 7 --full-gate-runs 1" "--run-record $record --issue 7 --gate-slate slate-a"; do
+for arguments in "--issue 7" "--run-record $record --issue 7" "--run-record $record --full-gate-runs 1" "--run-record $record --gate-slate slate-a"; do
     # shellcheck disable=SC2086 # the arguments are words
     push_counted "$code_sha" absent $arguments
     assert_rc 2
 done
 for blank in "" " " "	"; do
-    push_counted "$code_sha" absent --run-record "$record" --issue 7 --spent-budget-permission "$blank"
+    push_counted "$code_sha" absent --run-record "$record" --spent-budget-permission "$blank"
     assert_rc 2
 done
-push_counted "$code_sha" absent --run-record "$record" --issue 7 --spent-budget-permission "two
+push_counted "$code_sha" absent --run-record "$record" --spent-budget-permission "two
 lines"
 assert_rc 2
 [ -z "$(gates_run)" ] || fail "a push with wrong arguments ran a gate"
@@ -1730,25 +1759,34 @@ if command -v flock >/dev/null 2>&1; then
     git_q "${root}/work" add .devflow.toml
     git_q "${root}/work" commit -m "test: the branch renames its own full gate"
     code_sha="$(git rev-parse HEAD)"
-    push_counted "$code_sha" absent --run-record "$(run_record run-a 2 1)" --issue 5
+    push_counted "$code_sha" absent --run-record "$(run_record run-a 2 1 "" 5)"
     assert_rc 0
     printf '%s' "$err" | grep -F "fixture-verify is heavy (the run's record: its full gate)" >/dev/null ||
         fail "the gate runner did not take the full gate from the run's record: $err"
     [ "$(gates_run)" = "verify " ] || fail "a branch that renames its full gate ran '$(gates_run)'"
     jq -e --arg sha "$code_sha" '.exit == 0 and .signal == null and .commit == $sha and .clean == true' "$(attempts_of 5)/1.result.json" >/dev/null ||
         fail "the full gate of a counted push was not written down as green on its commit"
-    jq -e '.slate == "slate-a" and .ceiling == 1 and .gate == "fixture-verify"' "$(attempts_of 5)/1.start.json" >/dev/null ||
-        fail "the slate, its ceiling and the gate did not come from the run's record"
+    jq -e '.slate == "slate-a" and .issue == "owner/repo#5" and .branch == "main" and .gate == "fixture-verify"' "$(attempts_of 5)/1.start.json" >/dev/null ||
+        fail "the slate, the issue, the branch and the gate did not come from the run's record and its plan"
     # A record that names another full gate than the merge base's policy, and a
     # record of a shape the runner does not know, refuse the push before any gate.
     second_sha="$(commit_on "${root}/work" "fix: code" code.sh "two")"
-    push_counted "$second_sha" "$code_sha" --run-record "$(run_record run-b 2 1 other-gate)" --issue 5
+    push_counted "$second_sha" "$code_sha" --run-record "$(run_record run-b 2 1 other-gate 5)"
     assert_rc 3
     printf '%s' "$err" | grep -F "the run's record names another full gate (other-gate) than the merge base's policy (fixture-verify)" >/dev/null ||
         fail "a record with another full gate was not refused: $err"
-    record="$(run_record run-c)"
+    # The two full gates are compared for every diff: a docs push, whose own
+    # gate is light, is refused too, before that gate runs.
+    git_q "${root}/work" switch -c docs-only "$merge_base_sha"
+    docs_sha="$(commit_on "${root}/work" "docs: note" note.md "a note")"
+    run push --remote origin --branch docs-only --host github.com --repo owner/repo --sha "$docs_sha" --expect absent \
+        --against "$merge_base" --closure-base "$merge_base_sha" "${policy_args[@]}" "${scan_args[@]}" --run-record "$(run_record run-docs "" "" other-gate 6)"
+    assert_rc 3
+    printf '%s' "$err" | grep -F "the run's record names another full gate (other-gate)" >/dev/null || fail "a docs push under a record with another full gate was not refused: $err"
+    git_q "${root}/work" switch main
+    record="$(run_record run-c "" "" "" 5)"
     printf '{"policy_schema_version":3}\n' >"$record/policy.json"
-    push_counted "$second_sha" "$code_sha" --run-record "$record" --issue 5
+    push_counted "$second_sha" "$code_sha" --run-record "$record"
     assert_rc 3
     printf '%s' "$err" | grep -F "could not be read from --run-record" >/dev/null || fail "a record of another shape was not refused: $err"
     [ "$(gates_run)" = "verify " ] || fail "a refused record ran a gate: '$(gates_run)'"
@@ -1757,12 +1795,12 @@ if command -v flock >/dev/null 2>&1; then
     budget_fixture spent
     record="$(run_record run-a 1)"
     first_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
-    push_counted "$first_sha" absent --run-record "$record" --issue 7
+    push_counted "$first_sha" absent --run-record "$record"
     assert_rc 0
     second_sha="$(commit_on "${root}/work" "fix: code" code.sh "two")"
-    push_counted "$second_sha" "$first_sha" --run-record "$record" --issue 7
+    push_counted "$second_sha" "$first_sha" --run-record "$record"
     assert_rc 3
-    printf '%s' "$err" | grep -F "issue 7: the budget is spent (1 of 1) and the last full gate was green on ${first_sha}" >/dev/null ||
+    printf '%s' "$err" | grep -F "owner/repo#7: the budget is spent (1 of 1) and the last full gate was green on ${first_sha}" >/dev/null ||
         fail "a spent budget was not refused with what the attempts say: $err"
     printf '%s' "$err" | grep -F -- "--spent-budget-permission" >/dev/null || fail "the refusal does not name the operator's flag: $err"
     [ "$(gates_run)" = "verify " ] || fail "a push over a spent budget ran a gate: '$(gates_run)'"
@@ -1770,11 +1808,11 @@ if command -v flock >/dev/null 2>&1; then
 
     echo "  -> with the operator's permission in words the lighter gate runs, and the evidence says which gate ran and why"
     permission="maintainer, 2026-12-25: fix rounds gate on targeted tests"
-    push_counted "$second_sha" "$first_sha" --run-record "$record" --issue 7 --spent-budget-permission "$permission"
+    push_counted "$second_sha" "$first_sha" --run-record "$record" --spent-budget-permission "$permission"
     assert_rc 0
     [ "$(gates_run)" = "verify check " ] || fail "a permitted push over a spent budget ran '$(gates_run)', expected the lighter gate and never the full one"
     printf '%s\n' "$out" | grep -Fx "ROUND-GREEN-${second_sha}-fixture-check-code" >/dev/null || fail "the marker does not name the gate that ran: $out"
-    printf '%s\n' "$out" | grep -Fx "ROUND-LIGHT-${second_sha}: full gate budget spent for issue 7 (1); last full gate green on ${first_sha}; ran fixture-check in place of fixture-verify; permitted by: ${permission}" >/dev/null ||
+    printf '%s\n' "$out" | grep -Fx "ROUND-LIGHT-${second_sha}: full gate budget spent for owner/repo#7 (1); last full gate green on ${first_sha}; ran fixture-check in place of fixture-verify; permitted by: ${permission}" >/dev/null ||
         fail "the evidence line does not repeat the gate, the commit of the last full gate and the permission: $out"
     printf '%s' "$err" | grep -F "gate-runner: admitted" >/dev/null && fail "a push over a spent budget started a gate through the runner: $err"
     [ "$(remote_main)" = "$second_sha" ] || fail "the permitted push did not land"
@@ -1784,7 +1822,7 @@ if command -v flock >/dev/null 2>&1; then
     git_q "${root}/work" add secret.txt
     git_q "${root}/work" commit -m "test: a secret"
     leak_sha="$(git rev-parse HEAD)"
-    push_counted "$leak_sha" "$second_sha" --run-record "$record" --issue 7 --spent-budget-permission "$permission"
+    push_counted "$leak_sha" "$second_sha" --run-record "$record" --spent-budget-permission "$permission"
     assert_rc 3
     [ "$(remote_main)" = "$second_sha" ] || fail "the lighter gate let a secret through"
 
@@ -1792,9 +1830,9 @@ if command -v flock >/dev/null 2>&1; then
     budget_fixture not-green
     record="$(run_record run-a 2)"
     code_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
-    LEAVE_BEHIND=1 push_counted "$code_sha" absent --run-record "$record" --issue 7
+    LEAVE_BEHIND=1 push_counted "$code_sha" absent --run-record "$record"
     assert_rc 3
-    printf '%s' "$err" | grep -F "required target 'fixture-verify' did not pass (exit 125); issue 7: " >/dev/null ||
+    printf '%s' "$err" | grep -F "required target 'fixture-verify' did not pass (exit 125); owner/repo#7: " >/dev/null ||
         fail "a gate that ended 0 on a tree it changed passed the broker, or the reason is missing: $err"
     printf '%s' "$err" | grep -F "the last full gate is unknown: the gate ended 0, but not on one clean commit that stayed in place" >/dev/null ||
         fail "the broker did not repeat how the attempt ended: $err"
@@ -1805,20 +1843,20 @@ if command -v flock >/dev/null 2>&1; then
     budget_fixture merge-after-green
     record="$(run_record run-a 1)"
     first_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
-    push_counted "$first_sha" absent --run-record "$record" --issue 7
+    push_counted "$first_sha" absent --run-record "$record"
     assert_rc 0
     git_q "${root}/work" switch -c side "$merge_base_sha"
     commit_on "${root}/work" "test: side" side.sh "side" >/dev/null
     git_q "${root}/work" switch main
     git_q "${root}/work" merge --no-ff -m "test: a merge after the full gate" side
     merged_sha="$(git rev-parse HEAD)"
-    push_counted "$merged_sha" "$first_sha" --run-record "$record" --issue 7 --spent-budget-permission "$permission"
+    push_counted "$merged_sha" "$first_sha" --run-record "$record" --spent-budget-permission "$permission"
     assert_rc 3
     printf '%s' "$err" | grep -F "a merge came after it" >/dev/null || fail "a merge after the last full gate was not refused: $err"
     [ "$(gates_run)" = "verify " ] || fail "a merge over a spent budget ran a gate: '$(gates_run)'"
 
     budget_fixture red
-    record="$(run_record run-a 1)"
+    record="$(run_record run-a 1 "" "" 8)"
     # The change is code, and it carries the file that makes the full gate fail.
     # The fix below removes that file and leaves the code, so its diff is code too.
     printf 'echo one\n' >"${root}/work/code.sh"
@@ -1826,7 +1864,7 @@ if command -v flock >/dev/null 2>&1; then
     git_q "${root}/work" add code.sh fail-verify
     git_q "${root}/work" commit -m "test: the full gate fails here"
     red_sha="$(git rev-parse HEAD)"
-    push_counted "$red_sha" absent --run-record "$record" --issue 8
+    push_counted "$red_sha" absent --run-record "$record"
     assert_rc 3
     printf '%s' "$err" | grep -F "required target 'fixture-verify' did not pass" >/dev/null || fail "a failing full gate did not refuse the push: $err"
     printf '%s' "$err" | grep -F "the last full gate is red: exit " >/dev/null || fail "the refusal after a failing gate does not say how the attempt ended: $err"
@@ -1835,12 +1873,12 @@ if command -v flock >/dev/null 2>&1; then
     fixed_sha="$(git rev-parse HEAD)"
     for extra in "" "$permission"; do
         if [ -n "$extra" ]; then
-            push_counted "$fixed_sha" absent --run-record "$record" --issue 8 --spent-budget-permission "$extra"
+            push_counted "$fixed_sha" absent --run-record "$record" --spent-budget-permission "$extra"
         else
-            push_counted "$fixed_sha" absent --run-record "$record" --issue 8
+            push_counted "$fixed_sha" absent --run-record "$record"
         fi
         assert_rc 3
-        printf '%s' "$err" | grep -F "issue 8: the budget is spent (1 of 1) and the last full gate is red" >/dev/null ||
+        printf '%s' "$err" | grep -F "owner/repo#8: the budget is spent (1 of 1) and the last full gate is red" >/dev/null ||
             fail "a spent budget after a red gate was not refused as red: $err"
         printf '%s' "$err" | grep -F "No lighter gate clears this" >/dev/null || fail "the refusal after a red gate does not say that no lighter gate clears it: $err"
     done
@@ -1848,15 +1886,15 @@ if command -v flock >/dev/null 2>&1; then
     [ "$(remote_main)" = absent ] || fail "a push after a red full gate landed"
     # A full gate that left no result: its runner died.
     mkdir -p "$(attempts_of 9)"
-    printf '{"format":1,"issue":"9","attempt":1,"gate":"fixture-verify","commit":"%s","clean":true}\n' "$fixed_sha" >"$(attempts_of 9)/1.start.json"
-    push_counted "$fixed_sha" absent --run-record "$record" --issue 9 --spent-budget-permission "$permission"
+    printf '{"format":1,"issue":"owner/repo#9","attempt":1,"gate":"fixture-verify","id":"a","commit":"%s","clean":true}\n' "$fixed_sha" >"$(attempts_of 9)/1.start.json"
+    push_counted "$fixed_sha" absent --run-record "$(run_record run-9 1 "" "" 9)" --spent-budget-permission "$permission"
     assert_rc 3
     printf '%s' "$err" | grep -F "the last full gate is unknown" >/dev/null || fail "a full gate without a result was not refused as unknown: $err"
     # A green run that was counted under another gate's name is no green of this full gate.
     mkdir -p "$(attempts_of 12)"
-    printf '{"format":1,"issue":"12","attempt":1,"gate":"other-gate","commit":"%s","clean":true}\n' "$fixed_sha" >"$(attempts_of 12)/1.start.json"
-    printf '{"format":1,"issue":"12","attempt":1,"exit":0,"signal":null,"stopped":null,"commit":"%s","clean":true}\n' "$fixed_sha" >"$(attempts_of 12)/1.result.json"
-    push_counted "$fixed_sha" absent --run-record "$record" --issue 12 --spent-budget-permission "$permission"
+    printf '{"format":1,"issue":"owner/repo#12","attempt":1,"gate":"other-gate","id":"a","commit":"%s","clean":true}\n' "$fixed_sha" >"$(attempts_of 12)/1.start.json"
+    printf '{"format":1,"issue":"owner/repo#12","attempt":1,"start":"a","exit":0,"signal":null,"stopped":null,"commit":"%s","clean":true}\n' "$fixed_sha" >"$(attempts_of 12)/1.result.json"
+    push_counted "$fixed_sha" absent --run-record "$(run_record run-12 1 "" "" 12)" --spent-budget-permission "$permission"
     assert_rc 3
     printf '%s' "$err" | grep -F "and not the full gate fixture-verify" >/dev/null || fail "another gate's green run opened the lighter gate: $err"
     # A green full gate on a commit that is not part of what is pushed.
@@ -1864,15 +1902,15 @@ if command -v flock >/dev/null 2>&1; then
     other_sha="$(commit_on "${root}/work" "test: another line of work" other.sh "other")"
     git_q "${root}/work" switch main
     mkdir -p "$(attempts_of 10)"
-    printf '{"format":1,"issue":"10","attempt":1,"gate":"fixture-verify","commit":"%s","clean":true}\n' "$other_sha" >"$(attempts_of 10)/1.start.json"
-    printf '{"format":1,"issue":"10","attempt":1,"exit":0,"signal":null,"stopped":null,"commit":"%s","clean":true}\n' "$other_sha" >"$(attempts_of 10)/1.result.json"
-    push_counted "$fixed_sha" absent --run-record "$record" --issue 10 --spent-budget-permission "$permission"
+    printf '{"format":1,"issue":"owner/repo#10","attempt":1,"gate":"fixture-verify","id":"a","commit":"%s","clean":true}\n' "$other_sha" >"$(attempts_of 10)/1.start.json"
+    printf '{"format":1,"issue":"owner/repo#10","attempt":1,"start":"a","exit":0,"signal":null,"stopped":null,"commit":"%s","clean":true}\n' "$other_sha" >"$(attempts_of 10)/1.result.json"
+    push_counted "$fixed_sha" absent --run-record "$(run_record run-10 1 "" "" 10)" --spent-budget-permission "$permission"
     assert_rc 3
     printf '%s' "$err" | grep -F "that commit is not part of what is pushed" >/dev/null || fail "a green gate on a foreign commit was accepted: $err"
     # A damaged attempt file refuses the push, with the permission too.
     mkdir -p "$(attempts_of 11)"
     printf 'a note\n' >"$(attempts_of 11)/notes.txt"
-    push_counted "$fixed_sha" absent --run-record "$record" --issue 11 --spent-budget-permission "$permission"
+    push_counted "$fixed_sha" absent --run-record "$(run_record run-11 1 "" "" 11)" --spent-budget-permission "$permission"
     assert_rc 3
     printf '%s' "$err" | grep -F "could not be read" >/dev/null || fail "a damaged attempt directory did not refuse the push: $err"
     [ "$(gates_run)" = "verify " ] || fail "a refused push ran a gate: '$(gates_run)'"
@@ -1881,10 +1919,10 @@ if command -v flock >/dev/null 2>&1; then
     budget_fixture same-gate same_gate_policy
     record="$(run_record run-a 1)"
     first_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
-    push_counted "$first_sha" absent --run-record "$record" --issue 7
+    push_counted "$first_sha" absent --run-record "$record"
     assert_rc 0
     second_sha="$(commit_on "${root}/work" "fix: code" code.sh "two")"
-    push_counted "$second_sha" "$first_sha" --run-record "$record" --issue 7 --spent-budget-permission "$permission"
+    push_counted "$second_sha" "$first_sha" --run-record "$record" --spent-budget-permission "$permission"
     assert_rc 3
     printf '%s' "$err" | grep -F "names the full gate as its lighter gate too" >/dev/null || fail "a policy without a lighter gate was not refused: $err"
     [ "$(gates_run)" = "verify " ] || fail "the full gate ran over a spent budget as its own lighter gate: '$(gates_run)'"
@@ -1895,18 +1933,18 @@ if command -v flock >/dev/null 2>&1; then
     budget_fixture docs-after-code
     record="$(run_record run-a 1)"
     first_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
-    push_counted "$first_sha" absent --run-record "$record" --issue 7
+    push_counted "$first_sha" absent --run-record "$record"
     assert_rc 0
     docs_sha="$(commit_on "${root}/work" "docs: note" note.md "a note")"
-    push_counted "$docs_sha" "$first_sha" --run-record "$record" --issue 7
+    push_counted "$docs_sha" "$first_sha" --run-record "$record"
     assert_rc 3
     # A branch whose whole diff is docs is not counted at all.
     budget_fixture docs-only
     record="$(run_record run-a 1)"
     docs_sha="$(commit_on "${root}/work" "docs: note" note.md "a note")"
     mkdir -p "$(attempts_of 7)"
-    printf '{"format":1,"issue":"7","attempt":1,"gate":"fixture-verify","commit":"x","clean":true}\n' >"$(attempts_of 7)/1.start.json"
-    push_counted "$docs_sha" absent --run-record "$record" --issue 7
+    printf '{"format":1,"issue":"owner/repo#7","attempt":1,"gate":"fixture-verify","id":"a","commit":"x","clean":true}\n' >"$(attempts_of 7)/1.start.json"
+    push_counted "$docs_sha" absent --run-record "$record"
     assert_rc 0
     [ "$(gates_run)" = "check " ] || fail "a docs-only push under a spent budget ran '$(gates_run)'"
     printf '%s' "$err" | grep -F "gate-runner:" >/dev/null && fail "the light gate of a docs push went through the gate runner: $err"
@@ -1994,9 +2032,9 @@ EOF
     # writes monitor.json; the owner command receives no writable state API.
     jq -n '{schema:2,run_id:"run-owner",outcome:null,dispatch_admission:{slate:"fixture",working:1,in_flight:1,at:"2026-01-01T00:00:00Z"}}' \
         >"$(dirname "$owner_state")/run.json"
-    printf 'fixture\n' >"$(dirname "$owner_state")/owner-slate"
-    # The record of the run names its full gate: the broker's runner reads it.
-    printf '{"rounds":{},"gates":{"round_code":"fixture-verify"}}\n' >"$(dirname "$owner_state")/policy.json"
+    # The record of the run: the broker's runner reads the full gate, the branch
+    # and the slate from it, and the issue from the slate's plan.
+    fixture_record "$root/work" run-owner "" "" "" "" fixture >/dev/null
     "$monitor" activate --active-state "$owner_pointer" --run-id run-owner --branch topic \
         --expected-predecessor absent --expected-generation 0 --registry-revision "$owner_base" \
         --writer feature-owner --repo-root "$root/work" >/dev/null
@@ -2294,25 +2332,7 @@ grep -q "required target 'fixture-verify' did not pass" "$test_tmp/owner-bypass.
     fail "the merge-base broker did not gate the bypass attempt: $(cat "$test_tmp/owner-bypass.log")"
 [ -z "$(git --git-dir="$root/origin.git" for-each-ref refs/heads/topic)" ] || fail 'branch broker bypass landed'
 
-echo "  -> the owner command hands the merge base's gate runner, the run's record and the issue to the broker"
-# A run whose record sets a limit needs its issue: without one the owner
-# command refuses before it reserves or runs anything. So does a record whose
-# policy file cannot be read.
-for limited in '{"rounds":{"full_gate_runs":1},"gates":{"round_code":"fixture-verify"}}' \
-    '{"rounds":{},"gates":{"round_code":"fixture-verify","max_concurrent_full_gates":1}}' 'not json'; do
-    limited_cases=$((${limited_cases:-0} + 1))
-    owner_fixture "needs-issue-${limited_cases}"
-    printf '%s\n' "$limited" >"$(dirname "$owner_state")/policy.json"
-    commit_on "$root/work" 'test: owner change' code.sh 'echo one' >/dev/null
-    owner_rc=0
-    owner_push no-issue >"$test_tmp/owner-no-issue.log" 2>&1 || owner_rc=$?
-    [ "$owner_rc" -eq 2 ] || fail "an owner push without --issue under a limit ended $owner_rc: $(cat "$test_tmp/owner-no-issue.log")"
-    grep -qF 'name the issue with --issue' "$test_tmp/owner-no-issue.log" || fail "the refusal does not ask for the issue: $(cat "$test_tmp/owner-no-issue.log")"
-    owner_nothing_reserved || fail 'an owner push without --issue under a limit reserved a push'
-    [ ! -e "$OWNER_GATE_MARKER" ] || fail 'an owner push without --issue under a limit ran a gate'
-    [ ! -e "${owner_state}.push-fix-lock" ] || fail 'an owner push without --issue under a limit took the lock of the run'
-done
-
+echo "  -> the owner command hands the merge base's gate runner and the run's record to the broker"
 owner_logging_taskfile() {
     cat >Taskfile.yml <<'EOF'
 version: '3'
@@ -2327,43 +2347,54 @@ tasks:
     cmds: ["true"]
 EOF
 }
+# The record of the owner's run with a budget of one full gate run.
+owner_budget_of_one() {
+    fixture_record "$root/work" run-owner 1 "" "" "" fixture >/dev/null
+}
 if command -v flock >/dev/null 2>&1; then
     owner_fixture counted owner_logging_taskfile
-    # The run's record holds a budget of one full gate run for each issue.
-    printf '{"rounds":{"full_gate_runs":1},"gates":{"round_code":"fixture-verify"}}\n' >"$(dirname "$owner_state")/policy.json"
+    owner_budget_of_one
     rm -f "$GATE_LOG"
     owner_permission="maintainer, 2026-12-25: fix rounds gate on targeted tests"
     owner_first="$(commit_on "$root/work" 'test: owner change' code.sh 'echo one')"
-    owner_push counted-1 --issue 7 >"$test_tmp/owner-counted-1.log" 2>&1 ||
+    owner_push counted-1 >"$test_tmp/owner-counted-1.log" 2>&1 ||
         fail "counted owner push: $(cat "$test_tmp/owner-counted-1.log")"
     grep -qF "gate-runner: admitted fixture-verify" "$test_tmp/owner-counted-1.log" ||
         fail "the owner push did not start the full gate through the merge base's gate runner: $(cat "$test_tmp/owner-counted-1.log")"
     [ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_first" ] || fail 'counted owner push did not land'
-    jq -e --arg sha "$owner_first" '.exit == 0 and .commit == $sha' "$root/work/.git/dev-flow-v2/gate-attempts/7/1.result.json" >/dev/null ||
-        fail 'the owner push did not count its full gate for the issue'
-    jq -e '.slate == "fixture"' "$root/work/.git/dev-flow-v2/gate-attempts/7/1.start.json" >/dev/null ||
-        fail "the slate did not come from the run's record"
+    owner_attempts="$root/work/.git/dev-flow-v2/gate-attempts/owner__repo__7"
+    jq -e --arg sha "$owner_first" '.exit == 0 and .commit == $sha' "$owner_attempts/1.result.json" >/dev/null ||
+        fail 'the owner push did not count its full gate for the issue of its run'
+    jq -e '.slate == "fixture" and .branch == "topic" and .issue == "owner/repo#7"' "$owner_attempts/1.start.json" >/dev/null ||
+        fail "the slate, the branch and the issue did not come from the run's record and its plan"
     owner_second="$(commit_on "$root/work" 'fix: owner change' code.sh 'echo two')"
     owner_rc=0
-    owner_push counted-2 --issue 7 >"$test_tmp/owner-counted-2.log" 2>&1 || owner_rc=$?
+    owner_push counted-2 >"$test_tmp/owner-counted-2.log" 2>&1 || owner_rc=$?
     [ "$owner_rc" -ne 0 ] || fail 'an owner push over a spent budget was not refused'
-    grep -qF "issue 7: the budget is spent (1 of 1) and the last full gate was green on ${owner_first}" "$test_tmp/owner-counted-2.log" ||
+    grep -qF "owner/repo#7: the budget is spent (1 of 1) and the last full gate was green on ${owner_first}" "$test_tmp/owner-counted-2.log" ||
         fail "the owner push over a spent budget did not say why: $(cat "$test_tmp/owner-counted-2.log")"
     [ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_first" ] || fail 'an owner push over a spent budget landed'
     [ "$(gates_run)" = "verify " ] || fail "an owner push over a spent budget ran a gate: '$(gates_run)'"
-    owner_push counted-3 --issue 7 --spent-budget-permission "$owner_permission" >"$test_tmp/owner-counted-3.log" 2>&1 ||
+    owner_push counted-3 --spent-budget-permission "$owner_permission" >"$test_tmp/owner-counted-3.log" 2>&1 ||
         fail "permitted owner push: $(cat "$test_tmp/owner-counted-3.log")"
-    grep -qF "ROUND-LIGHT-${owner_second}: full gate budget spent for issue 7 (1); last full gate green on ${owner_first}; ran fixture-check in place of fixture-verify; permitted by: ${owner_permission}" "$test_tmp/owner-counted-3.log" ||
+    grep -qF "ROUND-LIGHT-${owner_second}: full gate budget spent for owner/repo#7 (1); last full gate green on ${owner_first}; ran fixture-check in place of fixture-verify; permitted by: ${owner_permission}" "$test_tmp/owner-counted-3.log" ||
         fail "the permitted owner push printed no evidence line: $(cat "$test_tmp/owner-counted-3.log")"
     [ "$(gates_run)" = "verify check " ] || fail "the permitted owner push ran '$(gates_run)'"
     [ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_second" ] || fail 'the permitted owner push did not land'
+    # The owner command takes no issue: the run names it.
+    owner_rc=0
+    owner_push counted-4 --issue 7 >"$test_tmp/owner-counted-4.log" 2>&1 || owner_rc=$?
+    [ "$owner_rc" -eq 2 ] || fail "the owner command took --issue (ended $owner_rc)"
 else
     echo "  -> SKIP: the counted owner push needs flock(1), which is not installed here"
 fi
 
+echo "  -> a merge base whose broker cannot count: a run without a limit pushes with a warning, a run with one is refused"
 # A merge base from before the gate runner has a broker that knows none of
-# these options. The owner command hands it none, and says that nothing is
-# counted for that push.
+# these options. The owner command hands it none. Whether the run has a limit
+# on full gates is what the gate runner beside the owner command reads from
+# the run's record.
+ln -s "$asset_dir/../../dev-flow-support" "$owner_tools/dev-flow-support"
 export OLD_BROKER_ARGS="$test_tmp/old-broker.args"
 owner_old_broker() {
     cat >ai/skills/universal/review/assets/round-push.sh <<'EOF'
@@ -2377,13 +2408,47 @@ EOF
 owner_fixture old-broker owner_old_broker
 commit_on "$root/work" 'test: owner change' code.sh 'echo one' >/dev/null
 owner_rc=0
-owner_push old-1 --issue 7 --spent-budget-permission "the maintainer said so" >"$test_tmp/owner-old.log" 2>&1 || owner_rc=$?
+owner_push old-1 --spent-budget-permission "the maintainer said so" >"$test_tmp/owner-old.log" 2>&1 || owner_rc=$?
 [ "$owner_rc" -ne 0 ] || fail 'the stand-in broker was expected to refuse'
 [ -s "$OLD_BROKER_ARGS" ] || fail "the merge base's broker did not run: $(cat "$test_tmp/owner-old.log")"
-if grep -qE -- '^--(gate-runner-script|run-record|issue|spent-budget-permission)$' "$OLD_BROKER_ARGS"; then
+if grep -qE -- '^--(gate-runner-script|run-record|spent-budget-permission)$' "$OLD_BROKER_ARGS"; then
     fail "a broker from before the gate runner was handed its options: $(tr '\n' ' ' <"$OLD_BROKER_ARGS")"
 fi
 grep -qF 'the merge base is from before the gate runner' "$test_tmp/owner-old.log" ||
     fail "the owner command did not say that nothing is counted: $(cat "$test_tmp/owner-old.log")"
+# A run with a budget, a run with a ceiling in its slate's plan, and a run
+# whose record cannot be read: refused before the lock, the reservation and
+# the broker.
+owner_limit_cases=0
+owner_refused_before_anything() { # owner_refused_before_anything <what> <text of the refusal>
+    rm -f "$OLD_BROKER_ARGS"
+    commit_on "$root/work" 'test: owner change' code.sh 'echo one' >/dev/null
+    owner_rc=0
+    owner_push limited >"$test_tmp/owner-limited.log" 2>&1 || owner_rc=$?
+    [ "$owner_rc" -eq 2 ] || fail "$1: the owner push ended $owner_rc, expected the refusal: $(cat "$test_tmp/owner-limited.log")"
+    grep -qF "$2" "$test_tmp/owner-limited.log" || fail "$1: the refusal does not say '$2': $(cat "$test_tmp/owner-limited.log")"
+    [ ! -e "$OLD_BROKER_ARGS" ] || fail "$1: the broker that cannot count ran"
+    owner_nothing_reserved || fail "$1: a push was reserved"
+    [ ! -e "${owner_state}.push-fix-lock" ] || fail "$1: the lock of the run was taken"
+    return 0
+}
+for owner_limit in budget ceiling unreadable; do
+    owner_limit_cases=$((owner_limit_cases + 1))
+    owner_fixture "old-broker-limit-${owner_limit_cases}" owner_old_broker
+    case "$owner_limit" in
+    budget)
+        owner_budget_of_one
+        owner_refused_before_anything "a budget" "bring the branch up to date with the default branch first"
+        ;;
+    ceiling)
+        fixture_record "$root/work" run-owner "" 2 "" "" fixture >/dev/null
+        owner_refused_before_anything "a ceiling" "bring the branch up to date with the default branch first"
+        ;;
+    unreadable)
+        printf '{"policy_schema_version":3}\n' >"$(dirname "$owner_state")/policy.json"
+        owner_refused_before_anything "a record of another shape" "whether this run has a limit on full gates could not be read"
+        ;;
+    esac
+done
 
 echo "round-push helper: PASS"

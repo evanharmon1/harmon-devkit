@@ -77,7 +77,7 @@ per-file mutex and takes no slate lock.
 | `assets/plan-revise.mjs` | orchestrate | Write held-lock `genesis`, `add-issue` with lock-scope widening and resolved lane profile, dated `expand`, and `release`/`done` retirement decisions through candidate → validate → rename → canonical readback; compute intersections and refuse unresolved glob-aware collisions while preserving original fences. `base-move` retains its mechanical-only contract. Exports shared fence coverage helpers for lane provisioning. `bind-pr` (`--issue N --pr N`) records the delivery `issue.pr` binding on a live pre-handoff lane without changing `issue.verdict`, releasing the Working slot, or releasing the active claim. `handoff` (`--issue N --pr N --check-result FILE`) validates current passing handoff-check gate evidence (`status: "pass"`, `condition: "ready"\|"promoted"`, 40-hex `head`, `fingerprint`) against the live `OPEN` PR `headRefOid`, releases the branch's claim via `release-claim.sh` under the canonical `{repo, issue, branch}` key shared with `lifecycle-labels.sh` (`park`, `promote`, `close`), verifies both the issue and delivery PR have no surviving `claim:*`/`agent:*` markers, records `handed-off`, releases the Working slot, and retains the lane/profile for fix rounds while keeping its wave for prerequisite ordering, keeping overlaps and merge dependencies. The session stays idle until lane teardown after merge; `fix-request` and `reactivate` accept both retained handed-off lanes (admitting against Working capacity and restoring the claim) and live lanes with bound draft PRs (keeping the active claim and Working slot). Predecessors combine `merge_dependency` and `blocked_by` edges. Handed-off issues (never unhanded bound drafts) append to the tail of optional `merge_queue` once predecessors are done or queued, or wait unqueued while a predecessor is live and unqueued; `wave-release` likewise requires `done` or `handed-off` (bound PR). `handoff`, `done` and `release` also append waiting handed-off successors in dependency order, preserving the existing queue order. `queue-order --input FILE` takes `{ "issues": [N, ...] }`, a complete permutation of queued issues with PR bindings preserved; candidate validation refuses dependency inversions. `done` removes a handed-off issue from the queue and drops its overlaps. `base-move` ignores handed-off candidate paths; `--done N` removes merged queue entries and queues newly eligible handoffs. Otherwise it preserves the queue. |
 | `assets/render-dev-flow.sh` → `assets/render-dev-flow.mjs` | review, integrate, retro | Render a run record into its PR-body and comment projections. |
 | `assets/dev-flow-exit.sh` → `assets/dev-flow-exit.mjs` | review, retro | Compute a confidence stage's exit verdict from the run record. |
-| `assets/gate-runner.mjs` | whoever starts a heavy gate: lanes, implement, integrate, the round-push broker, standardize-repo's `verify-applied.sh` (§ "Starting a gate") | `run <gate>` waits until the machine has the memory and CPU of the gate's cost class, takes a slot, runs `task <gate>` and ends the way the gate did; `status [--json]` reports reserved or best-effort mode for the orchestrator's announcement. Slots are kernel file locks, so a dead owner's slot frees itself. With `--issue` it counts the full gate for the issue and holds the slate's ceiling; `status --issue` reports the attempts and `reopen --issue` sets an expired hold aside. Operating note: `docs/guides/gate-runner.md` in harmon-devkit. |
+| `assets/gate-runner.mjs` | whoever starts a heavy gate: lanes, implement, integrate, the round-push broker, standardize-repo's `verify-applied.sh` (§ "Starting a gate") | `run <gate>` waits until the machine has the memory and CPU of the gate's cost class, takes a slot, runs `task <gate>` and ends the way the gate did; `status [--json]` reports reserved or best-effort mode for the orchestrator's announcement. Slots are kernel file locks, so a dead owner's slot frees itself. With `--record <record directory>` it counts the full gate for the issue of that run and holds the slate's ceiling; `status --record` reports the attempts and `reopen --record` sets an expired hold aside. Operating note: `docs/guides/gate-runner.md` in harmon-devkit. |
 | `assets/lib/gate-ledger.mjs` | `gate-runner.mjs` | The write-once attempt files of an issue's full gates, under `<git-common-dir>/dev-flow-v2/gate-attempts/<issue>/`: a history, never read for concurrency. |
 | `assets/lib/toml-lite.mjs` | the readers above | Restricted TOML parser. |
 | `assets/lib/merge-base-policy.sh` | step 0 below, integrate | Decide the governing merge-base argument for a reader run directly: `--merge-base-policy <file>` when the merge base has `.devflow.toml`, `--merge-base-policy-absent` when it has none but the branch adds one (and only for a reader that supports the flag), neither flag when no side has a policy; indeterminate otherwise. A governing file itself. |
@@ -113,26 +113,26 @@ ends with the gate's own exit status. A light gate, such as the lint gate or
 the secret scan, starts with `task` as before. Where this skill is not vendored
 with the runner, `task <gate>` is still how a gate starts.
 
-**Inside a run the full gate is counted, and everything that is counted comes
-from the run's record.** The command names the issue and the record directory
-of the run, and nothing else:
+**Inside a run the full gate is counted, and the runner is told one thing: the
+record directory of the run.**
 
 ```sh
-node <runner> run <gate> --issue <n> --record <record directory>
+node <runner> run <gate> --record <record directory>
 ```
 
-The runner reads the full gate, the budget of full gate runs for the issue,
-the slate and the slate's ceiling of full gates at once from that directory
-(`policy.json` and `owner-slate`), and writes the attempts of the issue beside
-the runs. It refuses another gate than the record's full gate, and a record
-whose policy file it does not know. Outside a run nothing is counted: the first
-command is the whole of it.
+The runner reads the rest. From the record: the full gate, the run's budget of
+full gate runs, the branch and the slate. From the slate's plan: the issue the
+attempts are counted for, and the slate's ceiling of full gates at once. It
+writes the attempts of the issue beside the runs. It refuses another gate than
+the record's full gate, a checkout that is not on the run's branch, and a
+record or a plan whose shape it does not know. Outside a run nothing is
+counted: the first command is the whole of it.
 
 **In an orchestrated slate the lane starts its own full gate, with the command
 in its brief.** `lane-brief-values.mjs` writes the finished command into the
-brief: the runner of the checkout that provisioned the lane, the issue and the
-record directory. The lane runs it as printed, on a committed and clean tree.
-No step needs the slate owner's token.
+brief: the runner of the checkout that provisioned the lane, and the record
+directory. The lane runs it as printed, in its own worktree, on a committed and
+clean tree. No step needs the slate owner's token.
 
 While the runner waits, the lane changes nothing in the tree and polls the log.
 **The runner's last line says how a counted run ended, and `status` says it
@@ -140,27 +140,41 @@ again at any time.** Read those, not the number alone:
 
 | The runner ends with | It means | The lane |
 |---|---|---|
-| 0 | The gate passed, and the attempt the runner wrote down reads as green: the record's full gate, on one clean commit that did not move, with no stop signal sent on to it. | Goes on. |
-| another status of the gate | The gate ran and failed. The attempt is spent. | Fixes the cause. Another full gate needs budget; without it, see the last row. |
+| 0 | The gate passed, and the attempt the runner wrote down reads as green: the record's full gate, on one clean commit that did not move from the call to the end, with no stop signal sent on to it. | Goes on. |
+| another status of the gate | The gate ran and failed. The attempt is spent. | Fixes the cause, then starts the gate again. With budget left it runs. Without, the runner refuses it: see the last two rows. |
 | 124, with a `gate-runner:` line | The hold ran out before the gate was admitted. The gate did not start, and no attempt is spent. | Reports BLOCKED with that line. |
-| 125, with a `gate-runner:` line | Either the gate did not start (the budget is spent, an attempt file is damaged, the command is wrong), or it ran and ended 0 but its attempt does not read as green: the tree was not clean or moved, a stop signal was sent on, or the result could not be written down. The line says which. | Reports BLOCKED with that line. Only after a green last gate does the repository's rule for a spent budget apply instead (`AGENTS.md` § "Policy invariants"). |
+| 125, with a `gate-runner:` line that says the attempt is unknown | The gate ran and ended 0, but its attempt does not read as green: the tree was not clean or the commit moved, a stop signal was sent on, or the result could not be written down. The attempt is spent. | Reports BLOCKED with that line. A further gate is the next row's question. |
+| 125, with any other `gate-runner:` line | The gate did not start: the budget is spent, another runner took the attempt, the checkout is not on the run's branch, the tree is not clean, the checkout changed while the gate waited, an attempt file is damaged, or the command is wrong. The line says which. A gate that is refused for its checkout spends nothing: commit, leave the tree alone, and start it again. | Reports BLOCKED with that line, unless the line says that nothing was spent and the cause is the lane's own to put right. After a spent budget with a green last gate, the repository's rule for a spent budget applies instead (`AGENTS.md` § "Policy invariants"). After a spent budget with a red or unknown last gate, only the operator's word gives one more attempt. |
+
+**The way out of a spent budget is the operator's word for one more attempt.**
+No record is edited and no command raises a budget. When the orchestrator
+passes on the operator's instruction in words, the lane starts the gate once
+more with those words:
+
+```sh
+node <runner> run <gate> --record <record directory> --spent-budget-permission '<the operator's instruction>'
+```
+
+The runner accepts it only when the budget is spent and no attempt is running.
+The attempt's start file keeps the words, `status` shows them, and the count
+goes on: the attempt after that one needs the operator's word again.
 
 The orchestrator has two commands, and neither starts a gate:
 
-- `node <support-dir>/gate-runner.mjs status --issue <n> --record <record directory>`
-  reads the attempts of an issue: how many, how the last one ended, an open or
-  expired hold, and whether a request would be admitted, held or refused.
-  Anyone may run it.
-- `node <support-dir>/gate-runner.mjs reopen --issue <n> --record <record directory>`
+- `node <support-dir>/gate-runner.mjs status --record <record directory>`
+  reads the attempts of the run's issue: how many, how the last one ended, an
+  open or expired hold with its deadline, and whether a request would be
+  admitted, held or refused. Anyone may run it, from any checkout.
+- `node <support-dir>/gate-runner.mjs reopen --record <record directory>`
   sets an expired hold aside, so that the next request starts a new one. The
   orchestrator runs it, after the operator's decision.
 
-The fix-round push is counted the same way: `review/assets/push-fix-round.sh`
-takes `--issue <n>`, which a run whose record sets a limit must name, and
-gives its broker the run's record by itself. The broker
-starts the full gate through the runner and refuses a push over a spent budget,
-unless `--spent-budget-permission` gives it the operator's instruction in
-words.
+The fix-round push is counted the same way, always: `review/assets/push-fix-round.sh`
+gives its broker the run's record by itself. The broker starts the full gate
+through the runner and never over a spent budget: it refuses the push, unless
+`--spent-budget-permission` gives it the operator's instruction in words, and
+then it runs the lighter gate after a green full gate. It does not take the
+word for one more full gate; that is the runner's, above.
 
 The rules of the runner itself (the attempt files, the deadline of a hold, the
 slots, and the way out when a file is damaged) are in harmon-devkit's

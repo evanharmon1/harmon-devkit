@@ -1277,7 +1277,7 @@ table before their intended sections.
 | `{{scratch-dir}}` | Per-lane subdirectory of the scratchpad, for throwaway files only — nothing needed to resume lives there; never the scratchpad root |
 | `{{repo-tier}}` | `light`, `standard`, or `heavy` — resolved by the base template's strongest-signal-wins procedure, never by matching a row's description |
 | `{{gate-bounds-override}}` | Repository's own measured gate bounds, or `None — use the base template's table.` |
-| `{{gate-commands}}` | The repository's actual gate invocations, one per line |
+| `{{gate-commands}}` | The repository's actual gate invocations, one per line, without the full gate: the brief renders that command itself (`{{full-gate-command}}`), and building a brief refuses a `gate_commands` fact that names it |
 | `{{generation}}` | Active pointer generation |
 | `{{active-state-path}}` | `assets/dev-flow-monitor.sh active-path` |
 | `{{conductor-common-dir}}` | Conductor common Git directory containing the validated run record directory |
@@ -1305,7 +1305,7 @@ table before their intended sections.
 | `{{wall-clock-min}}` | Selected rounds policy |
 | `{{deadline}}` | Active `run.json.started_at` plus `wall_clock_min` |
 | `{{full-gate-budget}}` | Resolved `[rounds.*].full_gate_runs` per-issue full-gate ceiling (or `unbounded`) |
-| `{{full-gate-command}}` | The command the lane starts its own full gate with, built by `lane-brief-values.mjs`: the gate runner of the checkout that provisions the lane, the issue and the record directory of the run, complete as printed; a profile that names no full gate gets a sentence that says so |
+| `{{full-gate-command}}` | The command the lane starts its own full gate with, built by `lane-brief-values.mjs`: the gate runner of the checkout that provisions the lane and the record directory of the run, complete as printed; a profile that names no full gate gets a sentence that says so |
 | `{{post-budget-fix-gate}}` | Lighter fix-round gate used where the repository or operator permits it once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
 | `{{max-agent-runs}}` | Selected breadth envelope |
 | `{{max-parallel-agents}}` | Selected breadth envelope |
@@ -2292,17 +2292,19 @@ sets a per-slate ceiling on full gates running at once (default unbounded) and
 `[rounds.*].full_gate_runs` sets a per-issue budget of full gate runs (default
 unbounded, so a repository that sets neither key only gains the runner). The
 orchestrator sets both and starts no lane's gate: the lane's brief carries the
-finished command, and the lane runs it itself. The runner reads both limits
-from the record of the lane's run. Where the records of one slate hold
-different ceilings, the lowest among the full gates then running applies. The
-orchestrator reads the state of an issue with
-`gate-runner.mjs status --issue <n> --record <record directory>`, and after the
+finished command, and the lane runs it itself. The runner reads the budget
+from the record of the lane's run and the ceiling from the slate's plan. Where
+lane profiles in one slate record different values for
+`[gates].max_concurrent_full_gates`, the lowest applies to every lane of the
+slate. The orchestrator reads the state of a run's issue with
+`gate-runner.mjs status --record <record directory>`, and after the
 operator's decision sets an expired hold aside with
-`gate-runner.mjs reopen --issue <n> --record <record directory>`.
-For a fix-round push it gives `review/assets/push-fix-round.sh` the issue
-(`--issue <n>`; the command passes the run's record by itself)
-and, only on the operator's instruction, `--spent-budget-permission` with that
-instruction in words. A spent budget is a ceiling on work and never a verdict: if the full gate last ran red or
+`gate-runner.mjs reopen --record <record directory>`.
+`review/assets/push-fix-round.sh` passes the run's record to its broker by
+itself; only on the operator's instruction the orchestrator adds
+`--spent-budget-permission` with that instruction in words. When the operator
+allows one more full gate over a spent budget, the orchestrator passes those
+words on to the lane, which starts the gate with them. A spent budget is a ceiling on work and never a verdict: if the full gate last ran red or
 left no result when the budget is spent, report the lane as blocked and escalate —
 never as passing. Pass operator values to `devflow-policy.mjs resolve` as
 `--full-gate-runs <n>` and `--max-concurrent-full-gates <n>`. An operator value

@@ -136,13 +136,16 @@ export function buildBriefValues({ plan, lane, facts, nonce, at, generation, act
   // The command the lane starts its full gate with (dev-flow-support § "Starting
   // a gate"). It runs as printed: the runner of the checkout that provisions
   // the lane, since a branch does not supply the program that admits and counts
-  // its own gate, the issue, and the record of the run, from which that runner
-  // reads the full gate, the budget, the slate and its ceiling.
+  // its own gate, and the record of the run, from which that runner reads the
+  // rest. The brief renders it itself, so the gate commands that the
+  // orchestrator supplies as a fact must not name that gate a second time.
   const quoted = (text) => `'${text.replace(/'/g, `'\\''`)}'`
   const fullGateCommand = profile.gates?.round_code
-    ? `node ${quoted(fileURLToPath(new URL('../../dev-flow-support/assets/gate-runner.mjs', import.meta.url)))} run ${profile.gates.round_code}` +
-      ` --issue ${targetRepo && targetRepo !== plan.repo ? `${targetRepo}#` : ''}${issue.number} --record ${quoted(runDir)}`
+    ? `node ${quoted(fileURLToPath(new URL('../../dev-flow-support/assets/gate-runner.mjs', import.meta.url)))} run ${profile.gates.round_code} --record ${quoted(runDir)}`
     : 'No command can be given here: the profile of this lane names no full gate. Ask the orchestrator before you start one.'
+  if (profile.gates?.round_code && facts.gate_commands.split(/[^A-Za-z0-9_:.-]+/).includes(profile.gates.round_code)) {
+    throw new Refusal(`facts.gate_commands names the full gate (${profile.gates.round_code}): leave it out, the brief renders the command for that gate itself`)
+  }
   const deadline = new Date(Date.parse(at) + profile.caps.wall_clock_min * 60000).toISOString().replace(/\.000Z$/, 'Z')
   const projection = `rigor ${profile.rigor} (${profile.rigor_source}); caps ${JSON.stringify(profile.caps)}; breadth ${JSON.stringify(profile.breadth)}; tiers ${JSON.stringify(profile.role_tiers)}; strategy ${profile.strategy} (${profile.strategy_source}); projection file ${runDir}/policy.json`
   const sentinelPrefixes = { ready: 'MERGE-READY', handoff: 'DRAFT-PUBLISHED', blocked: 'BLOCKED' }
