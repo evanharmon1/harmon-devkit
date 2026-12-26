@@ -2427,7 +2427,8 @@ const initRepo = (dir) => {
   return g;
 };
 
-writeFileSync(join(bin, 'gitleaks'), '#!/usr/bin/env bash\ncat >/dev/null\n', { mode: 0o755 });
+// `detect` is the renderer's scan (the gate renders the policy disclosure); it reads a JSON report.
+writeFileSync(join(bin, 'gitleaks'), '#!/usr/bin/env bash\ncat >/dev/null\n[ "${1:-}" != detect ] || echo "[]"\n', { mode: 0o755 });
 writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const file = process.env.FIXTURE_GITHUB, d = JSON.parse(fs.readFileSync(file, 'utf8')), a = process.argv.slice(2);
@@ -2612,6 +2613,12 @@ const comments = () => read(data).comments;
   const evidence = r.publish('review', 1, head, r.projection('review', 1, head));
   assert.equal(evidence.status, 0, evidence.stderr);
   assert.match(comments().at(-1).body, /"line": null/);
+  // The gate also requires the run's rendered policy disclosure (harmon-devkit#1474).
+  const disclosure = exec('bash', [skill('dev-flow-support/assets/render-dev-flow.sh'), 'policy-disclosure', '--record', r.dir], r.repo);
+  assert.equal(disclosure.status, 0, disclosure.stderr);
+  const fixtures = read(data);
+  fixtures.prBody += `\n<!-- dev-flow:begin:policy-disclosure -->\n${disclosure.stdout.trimEnd()}\n<!-- dev-flow:end:policy-disclosure -->\n`;
+  put(data, fixtures);
   assert.equal(gate().condition, 'ready');
   console.log('PASS: a round with a null-line finding is receipted, verified and published, and passes the handoff check');
 }

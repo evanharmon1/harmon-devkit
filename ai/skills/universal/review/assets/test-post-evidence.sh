@@ -159,6 +159,8 @@ const p=process.env.POST_EVIDENCE_TEST_DATA;
 const d=JSON.parse(fs.readFileSync(p,'utf8'));
 const body=fs.readFileSync(0,'utf8');
 const args=process.argv.slice(2);
+// The gate renders the run's policy disclosure, and the renderer scans in this other form.
+if(args[0]==='detect') { console.log('[]'); process.exit(0); }
 if(args[0]!=='stdin'||!args.includes('--no-banner')||!args.includes('--redact')) process.exit(9);
 fs.appendFileSync(p+'.scans',JSON.stringify({args,body})+'\\n');
 if(d.scanDetection) { console.error('SYNTHETIC_DETECTED_VALUE'); process.exit(1); }
@@ -926,7 +928,9 @@ const integrationBodyFile=join(tmp,'integration-summary.md');
 put(integrationMarkerFile,integrationMarker);
 writeFileSync(integrationBodyFile,`Integration evidence\n\n\`\`\`json\n${JSON.stringify({run_id:integrationID,stage:'integration',round:1,
   reviewed_head:integrationHead,passes:[integrator],adjudication:read(actualAdjudication)})}\n\`\`\`\n`);
-const prBody='Integration fixture.\n\n## Deferred findings\n\nNone.\n';
+// The gate also requires the run's rendered policy disclosure (harmon-devkit#1474).
+const disclosure=command('bash',[join(assets,'../../dev-flow-support/assets/render-dev-flow.sh'),'policy-disclosure','--record',integrationDir]).trim();
+const prBody=`Integration fixture.\n\n## Deferred findings\n\nNone.\n\n<!-- dev-flow:begin:policy-disclosure -->\n${disclosure}\n<!-- dev-flow:end:policy-disclosure -->\n`;
 put(data,{integration:true,monitor:integrationState,head:integrationHead,base:integrationBase,
   assetBase:command('git',['-C',sourceRoot,'rev-parse','HEAD']),registryRevision:integrationBase,registry,
   prBody,posts:0,comments:[],login:'writer'});
