@@ -6,7 +6,7 @@
   "reviewed_head": "0101010101010101010101010101010101010101",
   "adjudications": [
     {
-      "finding_id": "review-r1-codex-cloud-1",
+      "finding_id": "review-r1-claude-cli-1",
       "reviewer_priority": "P1",
       "adjudicated_priority": "P1",
       "disposition": "fix",

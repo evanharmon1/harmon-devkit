@@ -13,7 +13,8 @@
 # Run it in the lane's worktree (or name it with --repo-root). --result is the
 # integrator's result file, unchanged (optional only with --promote on the
 # checker-only path). --actor-id is the GitHub account that posts the round's
-# evidence (required with --result). --sections defaults to deferred-findings.
+# evidence (required with --result). --sections defaults to
+# policy-disclosure,deferred-findings (the gate requires the former).
 # With --promote, after rendering the PR body (or on the checker-only path),
 # step 8 evaluates readiness-gate.sh, catches a behind draft up through
 # update-branch.sh (with fresh CI via settle-wait.sh checks and eligible Codex

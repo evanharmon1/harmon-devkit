@@ -169,6 +169,15 @@ async function main(o, bind) {
     else if (answer === 'absent') engineArgs.push('--merge-base-policy-absent')
     else if (answer !== 'none') stop(EXIT.blocked, `merge-base policy derivation answered ${JSON.stringify(answer)}`)
   }
+  // The run's added finders are judged by the merge base's registry too.
+  if (record.finder_selection?.length) {
+    if (!/^\/\/ dev-flow-capability: selection-registry-v1$/m.test(readFileSync(engine, 'utf8'))) stop(EXIT.blocked, `the exit engine ${engine} does not check added finders against the registry`)
+    scratch ??= mkdtempSync(join(tmpdir(), 'advance-to-integration-'))
+    const registry = join(scratch, 'agent-registry.json')
+    const { registryAt } = await import(pathToFileURL(join(support, 'dev-flow-exit.mjs')).href)
+    // Without one the engine decides: it needs none unless a finder was added.
+    if (registryAt(root, governingBase ?? laneMergeBase(root, head), registry)) engineArgs.push('--registry', registry, '--merge-base-registry', registry)
+  }
   const compute = (...extra) => {
     // Older trusted engines use 22 for clean caps too. The verdict action
     // below determines whether the run may advance.
