@@ -748,47 +748,63 @@ function runClosureProbeCases() {
       return refusalProblem(tool, `${found} resolves outside ${at("closure")}`, probe(at("closure")));
     });
     // One path, two readings. The file system follows `hop` before it goes up
-    // and arrives in x/elsewhere; Node goes up first and arrives in
-    // .claude/elsewhere. What is checked has to be what Node starts.
-    const nodeView = "closure/.claude/elsewhere/dev-flow-support/assets";
-    const twoReadings = ({ reader, link, stub }) => {
-      stub("closure/x/y/keep.mjs", "unused");
-      stub(`closure/x/elsewhere/dev-flow-support/assets/${reader}`, "file system's reading");
+    // and arrives below x/. Node up to 24 goes up first and arrives elsewhere;
+    // Node 26 reads the path as the file system does. What is checked has to be
+    // what Node starts, so these cases ask the running Node where it arrives and
+    // take the expected result from that, never from a version number.
+    const readings = (at, rel, fileSystem, upFirst) => {
+      const native = realpathSync.native(at(rel));
+      const node = realpathSync(at(rel));
+      if (native !== at(fileSystem) || ![native, at(upFirst)].includes(node)) {
+        throw new Error(`the case is not set up: the file system arrives at ${native}, Node at ${node}`);
+      }
+      return { started: node === native ? fileSystem : upFirst, differ: node !== native };
+    };
+    // The bad file goes to the place that Node starts. Where the readings differ,
+    // a clean reader lies at the other place, for a probe that looks there.
+    const twoReadings = ({ reader, at, put, link }, clean = 'console.log("STUB the place Node does not start");\n') => {
+      const [fileSystem, upFirst] = ["closure/x", "closure/.claude"].map((dir) => `${dir}/elsewhere/dev-flow-support/assets`);
+      for (const dir of ["closure/x/y", fileSystem, upFirst]) put(`${dir}/README`, "");
       link("closure/.claude/hop", "../x/y");
       link("closure/.claude/skills", "hop/../elsewhere");
+      const found = readings(at, "closure/.claude/skills/dev-flow-support/assets", fileSystem, upFirst);
+      if (found.differ) put(`${fileSystem}/${reader}`, clean);
+      return found;
     };
-    probeCase("refuses a linked reader that only Node's reading of the path finds", entry, (c) => {
-      twoReadings(c);
-      c.link(`${nodeView}/${c.reader}`, c.at(`outside/${c.reader}`));
-      return refusalProblem(c.tool, `${c.at(`${nodeView}/${c.reader}`)} is a symlink`, c.probe(c.at("closure")));
+    probeCase("refuses a linked reader at the place that Node starts", entry, (c) => {
+      const { started } = twoReadings(c);
+      c.link(`${started}/${c.reader}`, c.at(`outside/${c.reader}`));
+      return refusalProblem(c.tool, `${c.at(`${started}/${c.reader}`)} is a symlink`, c.probe(c.at("closure")));
     });
-    probeCase("refuses a linked lib/ that only Node's reading of the path finds", entry, (c) => {
-      twoReadings(c);
-      c.put(`${nodeView}/${c.reader}`, 'import "./lib/helper.mjs";\n');
+    probeCase("refuses a linked lib/ at the place that Node starts", entry, (c) => {
+      const { started } = twoReadings(c);
+      c.put(`${started}/${c.reader}`, 'import "./lib/helper.mjs";\n');
       c.stub("outside/lib/helper.mjs", "outside lib");
-      c.link(`${nodeView}/lib`, c.at("outside/lib"));
-      return refusalProblem(c.tool, `${c.at(`${nodeView}/lib`)} is a symlink`, c.probe(c.at("closure")));
+      c.link(`${started}/lib`, c.at("outside/lib"));
+      return refusalProblem(c.tool, `${c.at(`${started}/lib`)} is a symlink`, c.probe(c.at("closure")));
     });
-    probeCase("refuses when Node's reading of the path has no reader, and takes no later layout", entry, (c) => {
-      twoReadings(c);
-      c.put(`${nodeView}/README`, "");
+    // With one reading, a missing reader is an ordinary layout that is not there.
+    probeCase("takes no later layout when only the place that Node starts has no reader", entry, (c) => {
+      const { started, differ } = twoReadings(c);
       c.stub(`closure/scripts/${c.reader}`, "later layout");
-      return refusalProblem(c.tool, `${c.at(`${nodeView}/${c.reader}`)} is not a regular file`, c.probe(c.at("closure")));
+      const r = c.probe(c.at("closure"));
+      return differ ? refusalProblem(c.tool, `${c.at(`${started}/${c.reader}`)} is not a regular file`, r) : stubProblem("later layout", r);
     });
     probeCase("checks the flags a reader supports in the file that Node starts", entry, (c) => {
-      twoReadings(c);
-      c.put(`closure/x/elsewhere/dev-flow-support/assets/${c.reader}`, "// merge-base-policy-absent\n");
-      c.stub(`${nodeView}/${c.reader}`, "a reader without the flag");
+      const { started } = twoReadings(c, "// merge-base-policy-absent\n");
+      c.stub(`${started}/${c.reader}`, "a reader without the flag");
       const r = c.probe(c.at("closure"), "--merge-base-policy-absent");
       return r.status === 1 && r.stdout === "" && r.stderr.includes("predates --merge-base-policy-absent") ? null : `expected the flag refusal, got ${describeRun(r)}`;
     });
-    probeCase("refuses a closure path that Node reads as another directory", entry, ({ reader, tool, at, link, stub, probe }) => {
-      stub("x/y/keep.mjs", "unused");
+    probeCase("runs the closure that the caller filled, or refuses when Node reads its path as another", entry, ({ reader, tool, at, put, link, stub, probe }) => {
+      put("x/y/README", "");
       stub(`x/closure/scripts/${reader}`, "the closure the caller filled");
-      stub(`closure/scripts/${reader}`, "the closure Node starts");
+      stub(`closure/scripts/${reader}`, "another closure");
       link("hop", "x/y");
       link("given", "hop/../closure");
-      return refusalProblem(tool, `${at(`given/scripts/${reader}`)} resolves outside ${at("given")}`, probe(at("given")));
+      const { differ } = readings(at, "given", "x/closure", "closure");
+      const r = probe(at("given"));
+      return differ ? refusalProblem(tool, `${at(`given/scripts/${reader}`)} resolves outside ${at("given")}`, r) : stubProblem("the closure the caller filled", r);
     });
     // Root may search any directory, so this refusal cannot be provoked there.
     if (process.getuid?.() !== 0) {
