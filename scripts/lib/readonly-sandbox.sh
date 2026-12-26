@@ -286,7 +286,10 @@ sandbox_snapshot() {
     # absence. --no-optional-locks so the check cannot write an index into a
     # tree it is asserting is unchanged.
     printf 'git-status\n'
-    git --no-optional-locks -C "$readonly_sandbox_dir" status --porcelain \
+    # In a repository of its own no filter of the caller may start, such as Git LFS.
+    local -a scratch_git=(git --no-optional-locks -C "$readonly_sandbox_dir")
+    [ ! -d "$readonly_sandbox_dir/.git" ] || scratch_git=(sandbox_range_git --no-optional-locks)
+    "${scratch_git[@]}" status --porcelain \
         --untracked-files=all 2>/dev/null | LC_ALL=C sort
 }
 
@@ -446,10 +449,11 @@ sandbox_range_git() {
     )
 }
 
-# git on the real repository, which it only reads: the index and every new object
-# are in the scratch one, and nothing of the caller's configuration starts.
+# git on the real repository, which it only reads: new objects go to the scratch
+# one, no hook starts, and the index is a copy. The real one is copied once and
+# never given to a command that may write it.
 sandbox_source_git() {
-    GIT_INDEX_FILE="$readonly_sandbox_dir/.git/scope-index" GIT_NO_LAZY_FETCH=1 \
+    GIT_INDEX_FILE="${sandbox_source_index:-$readonly_sandbox_dir.index}" GIT_NO_LAZY_FETCH=1 \
         GIT_OBJECT_DIRECTORY="$readonly_sandbox_dir/.git/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$sandbox_source_objects" \
         git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.splitIndex=false "$@"
 }
@@ -470,7 +474,7 @@ sandbox_create_range() {
     }
 }
 sandbox_fill_range() {
-    local from to base head index sandbox_source_objects
+    local from to base head index sandbox_source_index="$readonly_sandbox_dir/.git/scope-index"
     sandbox_source_objects="$(git rev-parse --path-format=absolute --git-path objects)" &&
         from="$(git rev-parse --verify "$1^{tree}")" &&
         sandbox_range_git init -q --template= || return 1
@@ -480,12 +484,13 @@ sandbox_fill_range() {
         # A copy of the index, because its flags hide local edits that must not leave
         # the machine; with its time, or git misses an edit made in the same second.
         index="$(git rev-parse --git-path index)"
-        [ ! -f "$index" ] || cp -p "$index" "$readonly_sandbox_dir/.git/scope-index" || return 1
+        [ ! -f "$index" ] || { cp -p "$index" "$readonly_sandbox_dir.index" &&
+            cp -p "$readonly_sandbox_dir.index" "$sandbox_source_index"; } || return 1
         sandbox_source_git add -A && to="$(sandbox_source_git write-tree)" || return 1
     fi
     printf '%s\n' "$from" "$to" | sandbox_source_git rev-list --objects --stdin |
         sandbox_source_git pack-objects -q "$readonly_sandbox_dir/.git/objects/pack/pack" >/dev/null &&
-        rm -f "$readonly_sandbox_dir/.git/scope-index" &&
+        rm -f "$sandbox_source_index" &&
         base="$(sandbox_range_git commit-tree "$from" -m 'scope base')" &&
         head="$(sandbox_range_git commit-tree "$to" -p "$base" -m 'scope')" &&
         sandbox_range_git symbolic-ref HEAD refs/heads/scope &&
@@ -649,7 +654,7 @@ sandbox_verify() {
 
 sandbox_cleanup() {
     [ -n "$readonly_sandbox_dir" ] || return 0
-    rm -rf "$readonly_sandbox_dir.home"
+    rm -rf "$readonly_sandbox_dir.home" "$readonly_sandbox_dir.index"
     chmod -R u+w "$readonly_sandbox_dir" 2>/dev/null || true
     git worktree remove --force "$readonly_sandbox_dir" >/dev/null 2>&1 ||
         rm -rf "$readonly_sandbox_dir"

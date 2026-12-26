@@ -918,14 +918,14 @@ coderabbit_refuse() {
 }
 # The names of the resolved scope, one that was changed again more than once.
 # Staged and unstaged changes are listed apart, because together they hide one
-# that was staged and undone. ls-files compares contents, does not write the index,
-# and has the untracked names that the collected diff misses (#2617).
+# that was staged and undone. Untracked names come from ls-files, because the
+# collected diff misses some (#2617).
 coderabbit_scope() {
-    local -a names=(git diff --no-ext-diff --no-renames --no-relative --ignore-submodules=none --name-only -z)
+    local -a names=(sandbox_source_git -c diff.autoRefreshIndex=true diff --no-ext-diff --no-renames --no-relative --ignore-submodules=none --name-only -z)
     case "$review_diff_spec" in
     worktree | both:*)
         [ "$review_diff_spec" = worktree ] || "${names[@]}" "$review_diff_from" "$review_diff_to" || return 1
-        "${names[@]}" --cached "$scope_head" && git ls-files -z --modified --others --exclude-standard
+        "${names[@]}" --cached "$scope_head" && "${names[@]}" && sandbox_source_git ls-files -z --others --exclude-standard
         ;;
     *) "${names[@]}" "$review_diff_from" "$review_diff_to" ;;
     esac
