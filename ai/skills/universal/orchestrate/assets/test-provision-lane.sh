@@ -1398,7 +1398,7 @@ console.log('PASS: missing/reordered tier order and incomplete stages/gates are 
 const mismatched = f.args()
 const badPolicy = JSON.parse(readFileSync(f.policyFile))
 // Differs from the profile's apex challenger, yet stays at or above the frontier implementer.
-badPolicy.roles.challenger.tier = 'frontier'
+Object.assign(badPolicy.roles.challenger, { tier: 'frontier', profile_tier: 'frontier' })
 writeFileSync(f.policyFile, JSON.stringify(badPolicy))
 refusal(f, /does not match the lane profile/, command, mismatched)
 f.facts.claim_handoff.branch = 'wrong-branch'; f.saveFacts()

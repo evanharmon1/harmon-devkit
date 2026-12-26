@@ -1344,35 +1344,33 @@ function resolveConvergence(doc, levelName) {
   if (overrideTable === undefined) {
     return { converged: baseConverged, diverging: baseDiverging, overridden: false };
   }
-  // Present but not a table (e.g. `convergence = "stricter"`) exposes no
-  // converged/diverging and would otherwise report `overridden: true` while
-  // overriding nothing (harmon-devkit#734 gap 4).
-  if (overrideTable === null || typeof overrideTable !== "object" || Array.isArray(overrideTable)) {
-    throw new PolicyError(`[rigor.${levelName}].convergence must be a table, got ${JSON.stringify(overrideTable)}`);
+  // Anything else reports `overridden: true` while overriding nothing
+  // (harmon-devkit#734 gap 4, #2406). Presence is the key, never its truth.
+  requireClosedStageTable(overrideTable, ["converged", "diverging"], `[rigor.${levelName}].convergence`);
+  if (Object.keys(overrideTable).length === 0) {
+    throw new PolicyError(`[rigor.${levelName}].convergence must name at least one of converged, diverging`);
   }
-  const overConverged = overrideTable.converged
+  const hasConverged = Object.hasOwn(overrideTable, "converged");
+  const hasDiverging = Object.hasOwn(overrideTable, "diverging");
+  const overConverged = hasConverged
     ? validatePredicateExpr(overrideTable.converged, `[rigor.${levelName}.convergence].converged`)
     : baseConverged;
-  const overDiverging = overrideTable.diverging
+  const overDiverging = hasDiverging
     ? validatePredicateExpr(overrideTable.diverging, `[rigor.${levelName}.convergence].diverging`)
     : baseDiverging;
 
-  if (overrideTable.converged) checkTightenOnly(baseConverged, overConverged, "converged", `[rigor.${levelName}.convergence]`);
-  if (overrideTable.diverging) checkTightenOnly(baseDiverging, overDiverging, "diverging", `[rigor.${levelName}.convergence]`);
+  if (hasConverged) checkTightenOnly(baseConverged, overConverged, "converged", `[rigor.${levelName}.convergence]`);
+  if (hasDiverging) checkTightenOnly(baseDiverging, overDiverging, "diverging", `[rigor.${levelName}.convergence]`);
 
   return { converged: overConverged, diverging: overDiverging, overridden: true };
 }
 
-// validateResolvedPolicy replays a retained projection whose role tables carry
-// the effective tier (after operator, pin, label or derived inputs) beside the
-// authored `profile_tier`. The cross-role floor governs authored configuration
-// only, so on replay it reads `profile_tier`. A module-private key keeps an
-// authored [role.*].profile_tier from ever lifting the floor at load.
-const REPLAY_AUTHORED_TIERS = Symbol("replay-authored-tiers");
+// The cross-role floor judges an authored file at load, not a record that
+// validateResolvedPolicy replays (harmon-devkit#2406); only it holds this key.
+const REPLAY = Symbol("replay");
 
 function resolveRoles(doc, profile, levelName, tierOrder, { replay = false, warnings = [] } = {}) {
   const result = {};
-  const floorTier = {};
   for (const role of ROLES) {
     const profileKey = `${role}_tier`;
     const roleTable = doc.role?.[role] || {};
@@ -1399,26 +1397,29 @@ function resolveRoles(doc, profile, levelName, tierOrder, { replay = false, warn
     if (Array.isArray(tierOrder) && !tierOrder.includes(tier)) {
       throw new PolicyError(`role "${role}" tier "${tier}" is not in tier_order (${tierOrder.join(", ")})`);
     }
-    floorTier[role] = replay && fromProfile === undefined ? authoredTierOf(roleTable) : tier;
     result[role] = {
       tier,
       source: fromProfile !== undefined ? "rigor-profile" : "role-baseline",
       // A present scalar (`harnesses = "codex-cli"`) is rejected, never
       // widened to [] — no restriction at all (harmon-devkit#734 gap 3).
-      families: resolveStageArray(roleTable.families, `[role.${role}].families`, []),
-      harnesses: resolveStageArray(roleTable.harnesses, `[role.${role}].harnesses`, []),
+      families: resolveNameList(roleTable.families, `[role.${role}].families`),
+      harnesses: resolveNameList(roleTable.harnesses, `[role.${role}].harnesses`),
     };
+    // Only an omitted list means "no preference" (harmon-devkit#2406).
+    if (roleTable.harnesses !== undefined && result[role].harnesses.length === 0) {
+      throw new PolicyError(`[role.${role}].harnesses is empty — list at least one harness, or omit the key for no preference`);
+    }
   }
   // specs/dev-flow-v2.md: "Orchestrator, challenger, and reviewer are each at
   // least as capable as implementer" (harmon-devkit#734 gap 2). This checks the
   // configured tiers only; a runtime override that breaks the floor stays a
   // `role-tier-floor` disclosure in applyTierInputs.
-  if (Array.isArray(tierOrder)) {
-    const implementerRank = tierOrder.indexOf(floorTier.implementer);
+  if (!replay && Array.isArray(tierOrder)) {
+    const implementerRank = tierOrder.indexOf(result.implementer.tier);
     for (const role of FLOOR_ROLES) {
-      if (tierOrder.indexOf(floorTier[role]) < implementerRank) {
+      if (tierOrder.indexOf(result[role].tier) < implementerRank) {
         throw new PolicyError(
-          `[rigor.${levelName}]: role "${role}" tier "${floorTier[role]}" is below the implementer tier "${floorTier.implementer}"; ${FLOOR_ROLES.join(", ")} must each be at least as capable as the implementer`,
+          `[rigor.${levelName}]: role "${role}" tier "${result[role].tier}" is below the implementer tier "${result.implementer.tier}"; ${FLOOR_ROLES.join(", ")} must each be at least as capable as the implementer`,
         );
       }
     }
@@ -1440,6 +1441,14 @@ function resolveStageArray(value, label, fallback) {
     throw new PolicyError(`${label} must be an array, got ${JSON.stringify(value)}`);
   }
   return value;
+}
+
+// Element by element: a table in the list crashed cross-validation (#2406).
+function resolveNameList(value, label) {
+  const list = resolveStageArray(value, label, []);
+  const index = list.findIndex((name) => typeof name !== "string" || name.length === 0);
+  if (index !== -1) throw new PolicyError(`${label}[${index}] must be a nonempty string, got ${JSON.stringify(list[index])}`);
+  return list;
 }
 
 // Reviewer configuration is declarative data. Consumers implement the signals;
@@ -1743,7 +1752,7 @@ function resolveStrategy(doc, requestedStrategy) {
  * defaults to "registryDoc is not null/undefined", and the CLI passes it
  * explicitly so a supplied file whose JSON is `null` is refused as not an
  * object instead of reported as absent.
- * `taskTargets` is a Set<string> of bare target names, or null.
+ * `taskTargets` is a Set<string> of bare target names, null, or `{ unusable }`.
  */
 // The tier a role's AUTHORED configuration resolves to, before any issue,
 // pin, operator, or label tier input (applyTierInputs keeps it as
@@ -1979,15 +1988,16 @@ export function crossValidate(
 
   for (const key of GATE_KEYS) {
     const target = resolved.gates[key];
-    if (taskTargets && !taskTargets.has(target)) {
+    if (taskTargets instanceof Set && !taskTargets.has(target)) {
       const gateTable = resolved.run?.gates && Object.hasOwn(resolved.run.gates, key)
         ? `[run.${resolved.run.name}].gates`
         : "[gates]";
       errors.push(`${gateTable}.${key} = "${target}" is not an existing Taskfile target`);
     }
   }
-  if (!taskTargets) {
+  if (!(taskTargets instanceof Set)) {
     errors.push("indeterminate: no Taskfile target list was supplied — gate slugs could not be checked");
+    if (taskTargets?.unusable) errors.push(taskTargets.unusable);
   }
 
   // Stage-has-no-finders uses only the already-resolved policy shape
@@ -2099,7 +2109,9 @@ export function crossValidate(
           continue;
         }
         knownHarnesses.push({ slug: h, harness });
-        if (Array.isArray(harness.roles) && !harness.roles.includes(role)) {
+        if (harness.roles !== undefined && !Array.isArray(harness.roles)) {
+          errors.push(`[role.${role}].harnesses includes "${h}", whose registry roles field is not an array`);
+        } else if (harness.roles !== undefined && !harness.roles.includes(role)) {
           errors.push(`[role.${role}].harnesses includes "${h}", whose registry entry permits only role(s) ${harness.roles.join(", ")}`);
         }
       }
@@ -2163,6 +2175,7 @@ export function crossValidate(
       }
       if (s.pool) {
         // An empty pool is reported above, independent of the registry.
+        const errorsBeforePool = errors.length;
         for (const slug of s.pool) {
           if (!harnessSlugs.has(slug)) {
             errors.push(`[stage.${stage}].pool references unknown harness "${slug}"`);
@@ -2179,6 +2192,15 @@ export function crossValidate(
           } else if (!harness.roles.includes(role)) {
             errors.push(`[stage.${stage}].pool includes "${slug}", whose registry entry permits only role(s) ${harness.roles.join(", ")}, not ${role}`);
           }
+        }
+        // One member must also run the role at its authored tier (#2406). The
+        // role's families and harnesses are preferences and stay out of it.
+        const role = STAGE_ROLES[stage];
+        const tier = authoredTierOf(resolved.roles[role]);
+        const anyFamily = { families: [...familyBySlug.keys()] };
+        if (errors.length === errorsBeforePool && s.pool.length > 0 &&
+          !hasExecutableTuple({ role, roleConfig: anyFamily, tier, pool: s.pool, harnessBySlug, familyBySlug })) {
+          errors.push(`[stage.${stage}].pool (${s.pool.join(", ")}) has no harness that can run the ${role} at tier "${tier}"`);
         }
       }
     }
@@ -2607,6 +2629,7 @@ function resolveV3Gates(doc, pick, taskTargets, { warnings, indeterminate, error
     }
   } else {
     indeterminate.push(V3_NO_TARGET_LIST);
+    if (taskTargets?.unusable) indeterminate.push(taskTargets.unusable);
   }
   // One class for every gate the gate tables name, a cadence or the reuse
   // table: a gate without an entry is heavy, so an unclassified gate is never
@@ -3272,7 +3295,7 @@ function resolveV2Core(doc, opts = {}) {
   // permitted variation is the bottom rung's spelling (BUILTIN_TIER_ORDER's
   // comment): the previous ladder, `local` at the bottom, is still accepted.
   requireAcceptedTierOrder(tierOrder);
-  const replay = opts[REPLAY_AUTHORED_TIERS] === true;
+  const replay = opts[REPLAY] === true;
   const roles = resolveRoles(doc, profile, level, tierOrder, { replay, warnings: runWarnings });
   const stages = resolveStages(doc);
   const strategy = resolveStrategy(doc, requestedStrategy);
@@ -4001,6 +4024,32 @@ export function resolvePolicy(doc, opts = {}) {
   return applyFinderOverrides(resolved, opts.finderOverrides, opts.runId);
 }
 
+const RUNTIME_TIER_SOURCES = ["operator", "label"];
+const IMPLEMENTER_TIER_SOURCES = ["pinned", "derived"];
+
+// A record's role tiers must agree with its disclosures (harmon-devkit#2406).
+// This catches mistakes, not tampering. Older records disclose as one sentence.
+// Every role of a record that has any profile_tier is checked.
+function checkRecordedTier(policy, role) {
+  const { tier, profile_tier: authored, source } = policy.roles[role];
+  const where = `resolved policy roles.${role}`;
+  if (authored === undefined) throw new PolicyError(`${where}.profile_tier is missing, although other roles carry it`);
+  if (!policy.tier_order.includes(authored)) {
+    throw new PolicyError(`${where}.profile_tier ${JSON.stringify(authored)} is not in tier_order (${policy.tier_order.join(", ")})`);
+  }
+  if (tier === authored) return;
+  const differs = `${where}.tier "${tier}" differs from profile_tier "${authored}"`;
+  if (!RUNTIME_TIER_SOURCES.includes(source) && !(role === "implementer" && IMPLEMENTER_TIER_SOURCES.includes(source))) {
+    throw new PolicyError(`${differs} but its source ${JSON.stringify(source)} is not a runtime source`);
+  }
+  const sentence = `${role} tier ${tier} (profile ${authored}), source ${source}`;
+  // As render-dev-flow.mjs reads them, an entry with a `kind` is the older form.
+  const disclosed = Array.isArray(policy.disclosures) && policy.disclosures.some((d) => (d?.kind === undefined
+    ? d?.code === "off-profile-tier" && d.role === role && d.tier === tier && d.profile_tier === authored && d.source === source
+    : d.kind === "off-profile-tier" && typeof d.detail === "string" && (d.detail === sentence || d.detail.startsWith(`${sentence}: `))));
+  if (!disclosed) throw new PolicyError(`${differs} with no matching off-profile-tier disclosure`);
+}
+
 // Validate the retained projection's internal consistency, including replay of
 // its disclosures against its retained repository baseline. Resolution checks
 // override run IDs against the caller-supplied ID only; binding the projection
@@ -4058,7 +4107,9 @@ export function validateResolvedPolicy(policy) {
     spend: { [spend.policy]: Object.fromEntries(Object.entries(spend).filter(([, value]) => value !== null)) },
     gates: replayGates,
     tier_order: policy.tier_order,
-    role: policy.roles,
+    // A record writes an omitted harnesses list as []; authored, that is refused.
+    role: Object.fromEntries(Object.entries(policy.roles).map(([name, table]) =>
+      [name, table?.harnesses?.length === 0 ? { ...table, harnesses: undefined } : table])),
     stage: Object.fromEntries(Object.entries(policy.stages).map(([name, table]) => {
       const copy = { ...table };
       if (copy.pool === null) delete copy.pool;
@@ -4094,7 +4145,7 @@ export function validateResolvedPolicy(policy) {
       }
     }
   }
-  const checked = resolveV2WithSources(doc, { ...checkedOptions, [REPLAY_AUTHORED_TIERS]: true });
+  const checked = resolveV2WithSources(doc, { ...checkedOptions, [REPLAY]: true });
   // Defaults in authored TOML must not silently repair an incomplete resolved
   // document: the retained execution fields must already be the full output.
   const fields = {
@@ -4154,6 +4205,8 @@ export function validateResolvedPolicy(policy) {
       throw new PolicyError(`resolved policy roles.${role}.${key} is incomplete or noncanonical`);
     }
   }
+  // A record from before the field has it on no role and is left alone.
+  if (ROLES.some((role) => policy.roles[role].profile_tier !== undefined)) ROLES.forEach((role) => checkRecordedTier(policy, role));
   if (hasSessionDefaults && !isDeepStrictEqual(normalizedSessionDefaults, checked.session_defaults)) {
     throw new PolicyError("resolved policy session_defaults is incomplete or noncanonical");
   }
@@ -4232,7 +4285,7 @@ function withCandidateFinders(governing, candidate, registryDoc) {
         ...(registryDoc === undefined ? ["indeterminate: no candidate registry supplied — candidate finder references were not checked"] : []),
         ...indeterminate,
         // The branch's own gate targets: say so when no list could check them.
-        ...candidate.indeterminate.filter((e) => e === V3_NO_TARGET_LIST),
+        ...candidate.indeterminate.filter((e) => e === V3_NO_TARGET_LIST || e.startsWith("indeterminate: --task-targets ")),
       ],
       warnings: candidate.warnings.filter((w) => ["finder-list-short", "gate-target-unknown", "gate-cost-default"].includes(w.code)),
     },
@@ -4398,16 +4451,19 @@ function resolveMergeBase(opts) {
 // gate-slug checking is indeterminate rather than silently cwd-scoped.
 function readTaskTargets(explicitFile, taskfileDir) {
   if (explicitFile) {
-    // A truncated or wrong-shaped file resolves indeterminate, exactly like a
-    // failed --taskfile-dir below, never an uncaught exception
-    // (harmon-devkit#734 gap 8).
+    // A file that cannot be used resolves indeterminate, never an uncaught
+    // exception (harmon-devkit#734 gap 8), and says which file and why (#2406).
+    let cause = "could not be read";
     try {
-      const list = JSON.parse(readFileSync(explicitFile, "utf8"));
-      if (!Array.isArray(list) || list.some((name) => typeof name !== "string")) return null;
-      return new Set(list);
+      const text = readFileSync(explicitFile, "utf8");
+      cause = "did not parse as JSON";
+      const list = JSON.parse(text);
+      if (Array.isArray(list) && list.every((name) => typeof name === "string")) return new Set(list);
+      cause = "is not a JSON array of target names";
     } catch {
-      return null;
+      // `cause` names the step that threw.
     }
+    return { unusable: ["indeterminate: --task-targets", JSON.stringify(explicitFile), cause].join(" ") };
   }
   if (taskfileDir) {
     try {
