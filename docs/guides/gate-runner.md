@@ -498,8 +498,9 @@ later broker push, of that very commit too, runs the lighter gate.
 - **The entry of a green full gate alone opens the lighter gate.** Whoever can
   write into the git directory can fake it. The secret scan does not depend on
   it, and required CI decides whether the pull request is ready.
-- **A full gate before the run's record exists is not counted.** In a session
-  without a slate that is the first one, so the first fix push runs another.
+- **The broker does not see a full gate that ran without the run's record**, as in
+  a session without a slate or in a cloud lane. It counts against the session's
+  budget all the same, but the first fix push runs another one.
 
 ## Signals and nested gates
 

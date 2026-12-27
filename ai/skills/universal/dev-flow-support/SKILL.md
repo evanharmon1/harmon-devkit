@@ -181,14 +181,24 @@ The orchestrator has two commands, and neither starts a gate:
   sets an expired hold aside, so that the next request starts a new one. The
   orchestrator runs it, after the operator's decision.
 
-The fix-round push is counted the same way, always: `review/assets/push-fix-round.sh`
-gives its broker the run's record by itself. The broker starts the full gate
-through the runner and never over a spent budget. After a green last full gate
-it then runs `[gates].round_docs` and the secret scan by itself, for the verified
-commit and a later fix alike. In any other case, a new merge in the push included,
-it refuses and names the way out. That the targeted tests ran, that required CI will
-run the full gate on the head the pull request publishes and on each later push, and
-that the pull request says so stays with whoever pushes: the broker cannot check it.
+**The gate of a fix round** is stated here and nowhere else. It is what a code
+push owes when the full gate has run before, beside the secret scan that every
+push owes, and on a clean tree:
+
+- While full-gate budget is left, or none is set: the full gate, as above.
+- Once the budget is spent and the last full gate was green on a commit of this
+  change: `[gates].round_docs` and the targeted tests of the fix. This holds only
+  where `round_docs` names another target than `round_code`, the push adds no merge,
+  required CI will run the full gate on the pull request's head (not on a fork
+  whose jobs are skipped), and the pull request body names the commit of the last
+  full gate and what changed since.
+- In any other case: stop and ask the operator.
+
+A push through `review/assets/push-fix-round.sh` follows this rule by itself. Its
+broker runs the full gate or `round_docs`, and the secret scan, so the worker who
+made the fix runs only the targeted tests. Those, required CI and the pull request
+body it cannot check: they stay with whoever pushes. Where it refuses, it names the
+way out.
 
 The rules of the runner itself (the attempt files, the deadline of a hold, the
 slots, and the way out when a file is damaged) are in harmon-devkit's

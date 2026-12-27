@@ -88,6 +88,14 @@ if [ "${ROUND_PUSH_TEST_UNTERMINATED_PATHS:-0}" = 1 ]; then
         fi
     done
 fi
+# What another runner does while the broker reads the remote branch (gitleaks
+# calls ls-remote too, without a branch), and a base check that git cannot answer.
+case " $* " in
+*" ls-remote "*" refs/heads/"*) [ -z "${DURING_LS_REMOTE:-}" ] || sh -c "$DURING_LS_REMOTE" ;;
+esac
+for argument do
+    [ "$argument" != "${NO_ANSWER_FOR_BASE:-none}" ] || [ "${2:-}" != --is-ancestor ] || exit 128
+done
 exec "$ROUND_PUSH_TEST_REAL_GIT" "$@"
 EOF
 chmod +x "${test_tmp}/bin/git"
@@ -1901,13 +1909,20 @@ if command -v flock >/dev/null 2>&1; then
         fail "a push was not refused though an attempt started during its secret scan: $err"
     [ "$(remote_main)" = "$first_sha" ] || fail "a push landed though an attempt started during its secret scan"
     rm "$(attempts_of 7)/2.start.json"
+    # As late as the read of the remote branch, the last thing before the push.
+    DURING_LS_REMOTE="$other_runner" push_counted "$second_sha" "$first_sha" --run-record "$record"
+    assert_rc 3
+    printf '%s' "$err" | grep -F "owner/repo#7: the attempts changed since the lighter gate was allowed" >/dev/null ||
+        fail "a push was not refused though an attempt started while the remote was read: $err"
+    [ "$(remote_main)" = "$first_sha" ] || fail "a push landed though an attempt started while the remote was read"
+    rm "$(attempts_of 7)/2.start.json"
     DURING_CHECK="printf '%s\\n' '{\"format\":1,\"issue\":\"owner/repo#7\",\"attempt\":2,\"gate\":\"fixture-verify\",\"id\":\"b\",\"commit\":\"x\",\"clean\":true}' >'$(attempts_of 7)/2.start.json'" \
         push_counted "$second_sha" "$first_sha" --run-record "$record"
     assert_rc 3
     [ -e "$(attempts_of 7)/2.start.json" ] || fail "the stand-in for another runner did not start attempt 2 during the lighter gate"
     printf '%s' "$err" | grep -F "owner/repo#7: the attempts changed since the lighter gate was allowed" >/dev/null ||
         fail "a push was not refused though the attempts changed while its lighter gate ran: $err"
-    [ "$(gates_run)" = "verify check check " ] || fail "the case of the changed attempts ran '$(gates_run)'"
+    [ "$(gates_run)" = "verify check check check " ] || fail "the case of the changed attempts ran '$(gates_run)'"
     [ "$(remote_main)" = "$first_sha" ] || fail "a push landed though the attempts changed while its lighter gate ran"
 
     echo "  -> a gate that ended 0 without a green attempt does not pass, and the broker repeats the runner's reason"
@@ -2039,6 +2054,14 @@ if command -v flock >/dev/null 2>&1; then
         assert_rc 3
         printf '%s' "$err" | grep -F "that commit is the base or older, so no full gate saw this change; ${way_out}" >/dev/null || fail "a green gate on ${older}, not after the base, opened the lighter gate: $err"
     done
+    # No answer from git about the base is no yes, and an unknown remote head says what to do.
+    green_attempt 15 "$fixed_sha"
+    NO_ANSWER_FOR_BASE="$merge_base_sha" push_counted "$fixed_sha" absent --run-record "$(run_record run-15 1 "" "" 15)"
+    assert_rc 3
+    printf '%s' "$err" | grep -F "whether the last full gate saw this change could not be told (git ended 128)" >/dev/null || fail "an error of the base check opened the lighter gate: $err"
+    push_counted "$fixed_sha" 0123456789012345678901234567890123456789 --run-record "$(run_record run-15 1 "" "" 15)"
+    assert_rc 3
+    printf '%s' "$err" | grep -F "the way out is to fetch the remote branch and push again" >/dev/null || fail "commits that cannot be listed were not refused with the way out: $err"
     # A damaged attempt file refuses the push.
     mkdir -p "$(attempts_of 11)"
     printf 'a note\n' >"$(attempts_of 11)/notes.txt"

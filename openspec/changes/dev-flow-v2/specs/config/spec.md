@@ -104,8 +104,9 @@ reject values containing arguments, spaces, or paths. The push broker SHALL
 recompute the diff classification rather than trust the caller's assertion.
 Where the run's budget of full gate runs is spent and the last full gate was
 green on a commit of this change, and the push adds no merge after it, the broker
-SHALL run `round_docs` in place of `round_code` and say so in its evidence. Where
-both name one target, and in every other case, it SHALL refuse the push.
+SHALL run `round_docs` in place of `round_code` and say so in its evidence. Any
+other push that needs `round_code` while that budget is spent SHALL be refused,
+also where both name one target.
 
 #### Scenario: Config attempts to mint a shell command
 

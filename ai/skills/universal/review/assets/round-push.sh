@@ -1309,13 +1309,16 @@ if [ "$required_target" = "$full_target" ]; then
             refuse "${issue}: ${attempts_reason}, and the policy names the full gate as its lighter gate too; the way out is a policy whose [gates].round_docs names another target"
         git merge-base --is-ancestor "$last_green" "$resolved" 2>/dev/null ||
             refuse "${issue}: ${attempts_reason}, but that commit is not part of what is pushed; ${one_more}"
-        ! git merge-base --is-ancestor "$last_green" "$closure_base" 2>/dev/null ||
+        base_rc=0
+        git merge-base --is-ancestor "$last_green" "$closure_base" 2>/dev/null || base_rc=$?
+        [ "$base_rc" -le 1 ] || refuse "whether the last full gate saw this change could not be told (git ended ${base_rc})"
+        [ "$base_rc" -eq 1 ] ||
             refuse "${issue}: ${attempts_reason}, but that commit is the base or older, so no full gate saw this change; ${one_more}"
         # Only what this push adds: a merge the remote branch has is not in it.
         since=("^${last_green}")
         [ "$expect" = absent ] || since+=("^${expect}")
         merges="$(git rev-list --min-parents=2 "$resolved" "${since[@]}")" ||
-            refuse "the commits since the last full gate could not be listed"
+            refuse "the commits since the last full gate could not be listed; the way out is to fetch the remote branch and push again"
         [ -z "$merges" ] ||
             refuse "${issue}: ${attempts_reason}, and a merge came after it; a merge keeps the full gate, so ${one_more}"
         gate_target=$round_docs

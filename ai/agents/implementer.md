@@ -134,14 +134,11 @@ the change you were asked to make.
 ## 5. Exit gate
 
 Before reporting, run the gate your brief names and read the exit code. "Should
-pass" is not a result. For a first implementation, and where the brief names
-none, that is the repo's definition-of-done gate — `task verify` where it exists.
-For a fix round it is the lighter gate and the targeted tests: never start a
-second full gate that the brief does not name. The full gate is a heavy gate:
-where the dev-flow skills are vendored, start it through their gate runner, with the command your brief gives, and not with `task` directly.
-A brief for work inside a run that names no gate at all is a gap to report,
-not a reason for the plain command: the plain one of
-`dev-flow-support/SKILL.md` § "Starting a gate" is for work outside a run.
+pass" is not a result. A fix round has a gate of its own, and the full gate starts
+through the gate runner, not with `task` directly: `dev-flow-support/SKILL.md`
+§ "Starting a gate", where it is vendored. A brief for work inside a run that names no gate
+is a gap to report; outside a run, a first implementation then owes the repo's
+definition-of-done gate — `task verify` where it exists.
 
 Never `--no-verify`. Never weaken, skip, or disable a gate, hook, linter, or
 test to get the change through. If a gate is wrong, say so in the report and

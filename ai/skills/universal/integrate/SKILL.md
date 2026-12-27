@@ -2190,8 +2190,8 @@ noise behind the reviewer:
   `gh run view <run-id> --repo "$repo" --log-failed`; without an explicit
   ID, `gh run view` opens an interactive selector and may show an
   unrelated run. Reproduce locally where the repo mirrors CI (here,
-  `task ci` runs the same targets; it is a heavy gate, so start it through
-  the gate runner, as § 5 does for `verify`). If there is a reasonable fix — a real lint/test/build issue,
+  `task ci` runs the same targets; it contains a full `verify`, so start it
+  through the gate runner, without `--record`). If there is a reasonable fix — a real lint/test/build issue,
   a missing wiring step, a broken workflow file — fix it in this round.
 - Distinguish unfixable failures: external-service quotas, runner or
   infra outages, and permissions/secrets only the maintainer controls are
@@ -2501,17 +2501,9 @@ is optional in addition, never a substitute for per-thread replies.
 
 - Every remediation-round fix must **pass its round gate** before each push —
   actually run it and confirm exit 0, not just intend to; a fix that can't
-  pass locally doesn't get pushed. `<round gate>` below stands for:
-  - while full-gate budget is left, or none is set: the definition-of-done
-    gate, as `node <runner> run verify --record <record directory>` (outside
-    a run without `--record` and its value; `dev-flow-support/SKILL.md`
-    § "Starting a gate" has the runner and what each ending means);
-  - once the budget is spent and the last full gate was green:
-    `[gates].round_docs` and the targeted tests of the fix. After a red or
-    unknown full gate, or for a push that carries a local base merge, stop and
-    ask the operator instead (`AGENTS.md` § "Policy invariants").
-
-  Neither includes a secret scan, so **the secret-scan target is part of
+  pass locally doesn't get pushed. `<round gate>` below stands for the gate of
+  a fix round (`dev-flow-support/SKILL.md` § "Starting a gate") without its
+  secret scan, which the chain names itself: **the secret-scan target is part of
   the same gate chain, not a separate prose reminder** — include it in
   every worked recipe below rather than assuming an installed `pre-push`
   hook already covers it. **Do not assume that**: a hook family can be
@@ -2540,8 +2532,8 @@ is optional in addition, never a substitute for per-thread replies.
   *and* to the commit it gated: fresh per-run output file, token minted
   before the gate starts and carrying the SHA under test —
   `sha="$(git rev-parse HEAD)"; t="VERIFY-GREEN-$sha-$$"; out="$(mktemp)"`,
-  run the chain above with every output in `"$out"` and
-  `printf '\n%s\n' "$t" >>"$out"` in place of the push — the
+  then `{ <round gate>; } >"$out" 2>&1 && [ "$(git rev-parse HEAD)" = "$sha" ] && task security:secrets >>"$out" 2>&1 && printf '\n%s\n' "$t" >>"$out"`,
+  with that one `$sha` and no second capture — the
   leading newline is load-bearing: without it, gate output that ends
   without a newline glues itself to the token and a green gate is
   refused forever — push as
