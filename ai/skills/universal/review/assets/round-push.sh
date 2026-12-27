@@ -97,6 +97,7 @@ Usage:
     [--rigor LEVEL] [--strategy NAME] \
     [--registry FILE] [--task-targets FILE] [--taskfile-dir DIR] \
     --run-record DIR \
+    [--fix-test NAME]... \
     [-c NAME=VALUE]...
 
 The policy's full gate is its round_code target. Whenever that is the target
@@ -119,9 +120,16 @@ When the budget is spent, push never runs the full gate. After a green last
 full gate on a commit of this change, where the push adds no merge after it, it
 runs round_docs (where that is another target) and the secret scan, and prints
 `ROUND-LIGHT-<sha>: ...` as evidence. In every other case it refuses and names the
-way out. That the targeted tests ran, that required CI will run the full gate on the
-head the pull request publishes and on each later push, and that the pull request
-says so stays the caller's.
+way out. That required CI will run the full gate on the head the pull request
+publishes and on each later push, and that the pull request says so stays the
+caller's.
+
+--fix-test NAME, repeatable, names a Taskfile target of the pushed tree that shows
+the fix works. push runs it after the gate, whichever ran, refuses when it fails, and
+prints `ROUND-TESTS-<sha>: ...` as evidence. A name is owed where the lighter gate
+stands in and the push adds code that neither the last full gate nor the remote branch
+has. A missing or wrong name is refused before any gate; one of the policy's [gates]
+is a wrong name. Whether a named test shows the fix, push cannot tell.
 
 preflight is read-only, identical to the older gauntlet helper: it requires
 the forge to report push permission and prints the remote branch's current
@@ -316,6 +324,7 @@ rigor=
 strategy=
 gate_runner_script=
 run_record=
+fix_tests=()
 want_json=0
 git_args=()
 git_arg_count=0
@@ -428,6 +437,14 @@ while [ "$#" -gt 0 ]; do
         run_record=$2
         shift 2
         ;;
+    --fix-test)
+        [ "$#" -ge 2 ] || die_usage "--fix-test needs a value"
+        # The policy reader's pattern of a gate name: no option, variable or path.
+        [[ "$2" =~ ^[a-z0-9]+(-[a-z0-9]+)*(:[a-z0-9]+(-[a-z0-9]+)*)*$ ]] ||
+            refuse "--fix-test '$2' is no plain target name; name one Taskfile target, for example test:unit"
+        case " ${fix_tests[*]-} " in *" $2 "*) ;; *) fix_tests+=("$2") ;; esac
+        shift 2
+        ;;
     --json)
         want_json=1
         shift
@@ -521,8 +538,12 @@ changed_paths() {
     # gitlink. Neither is reachable through the -c allowlist, but ambient
     # config (an operator's own gitconfig, not necessarily anything
     # branch-controlled) is enough on its own.
+    paths_between "$mb" "$target"
+}
+
+paths_between() {
     git_with_args diff --no-renames --no-relative --ignore-submodules=none \
-        --name-only -z "${mb}..${target}"
+        --name-only -z "$1..$2"
 }
 
 # --against must be a symbolic ref (e.g. origin/main), never a bare commit
@@ -1025,7 +1046,7 @@ if [ "$mode" = preflight ]; then
     { [ -z "$sha$expect$against$closure_base$policy$devflow_policy_script" ] &&
         [ -z "$gitleaks_script$gitleaks_config$registry$task_targets$taskfile_dir" ] &&
         [ -z "$rigor$strategy" ] && [ "$want_json" -eq 0 ] &&
-        [ -z "$gate_runner_script$run_record" ]; } ||
+        [ -z "$gate_runner_script$run_record${fix_tests[*]-}" ]; } ||
         die_usage "plan/push-only arguments are not valid in preflight mode"
     [ -n "$remote" ] || die_usage "--remote is required"
     [ -n "$branch" ] || die_usage "--branch is required"
@@ -1073,7 +1094,7 @@ fi
 if [ "$mode" = plan ]; then
     # preflight/push-only options are rejected the same way preflight
     # rejects plan/push-only ones (Codex cloud review, confirmed).
-    [ -z "$remote$branch$host$repo$expect$gitleaks_script$gitleaks_config$gate_runner_script$run_record" ] ||
+    [ -z "$remote$branch$host$repo$expect$gitleaks_script$gitleaks_config$gate_runner_script$run_record${fix_tests[*]-}" ] ||
         die_usage "preflight/push-only arguments are not valid in plan mode"
     [ -n "$against" ] || die_usage "plan requires --against"
     require_against_is_ref
@@ -1203,8 +1224,10 @@ esac
 # full round gate (harmon-devkit#791). That early check does not replace
 # the immediately-before-use check further below — see the comment there
 # for why the scanner members are verified a second time.
-closure_verify_tmp="$(mktemp)"
-trap 'rm -f "$closure_verify_tmp"' EXIT
+# One work folder and one trap: a second trap would replace the first.
+work="$(mktemp -d "${TMPDIR:-/tmp}/round-push.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+closure_verify_tmp="${work}/member"
 verify_scanner_closure
 verify_closure_member "$policy" ".devflow.toml"
 devflow_policy_canonical="$(resolve_closure_canonical \
@@ -1215,20 +1238,24 @@ devflow_policy_canonical="$(resolve_closure_canonical \
     refuse "--closure-base (${closure_base}) carries devflow-policy.mjs at none of the known canonical paths (ai/skills/universal/dev-flow-support/assets/, .claude/skills/dev-flow-support/assets/, .agents/skills/dev-flow-support/assets/, scripts/) — its provenance cannot be verified"
 verify_runner_closure
 [ -z "$registry" ] || verify_closure_member "$registry" "agent-registry.json"
-rm -f "$closure_verify_tmp"
 
 # Recompute the diff class and required target ourselves — never trust a
 # caller-supplied target (config spec "Gates are repository-owned Taskfile
 # target slugs": "The push broker SHALL recompute the diff classification
 # rather than trust the caller's assertion").
-paths_file="$(mktemp)"
-patterns_file="$(mktemp)"
-trap 'rm -f "$paths_file" "$patterns_file"' EXIT
+paths_file="${work}/paths"
+patterns_file="${work}/patterns"
 changed_paths "$sha" >"$paths_file"
 resolve_policy
 jq -r '.gates.docs_only_paths[]' <<<"$resolved_json" >"$patterns_file"
 diff_class="$(classify_diff "$patterns_file" "$paths_file")"
 required_target="$(required_target_for "$diff_class")"
+
+# A named test is no second way to a gate: the full one would run uncounted.
+for name in ${fix_tests[@]+"${fix_tests[@]}"}; do
+    jq -e --arg name "$name" '[.gates | .round_code, .round_docs, .secret_scan, .pre_pr] | index($name) | not' <<<"$resolved_json" >/dev/null ||
+        refuse "--fix-test '${name}' is one of the policy's [gates]; name the target of the test that shows the fix"
+done
 
 # The run's record and the merge base's policy have to name the same full
 # gate, and the record the branch that is pushed, for every diff and before
@@ -1324,6 +1351,12 @@ if [ "$required_target" = "$full_target" ]; then
             refuse "the commits since the last full gate could not be listed: the remote branch has commits this checkout does not know; the way out is to fetch it, rebase the commits that are not pushed yet onto it, and push again"
         [ -z "$merges" ] ||
             refuse "${issue}: ${attempts_reason}, and a merge came after it; a merge keeps the full gate, so ${one_more}"
+        # A name is owed for code that neither that gate nor the remote branch has.
+        new_since=$last_green
+        [ "$expect" = absent ] || ! git merge-base --is-ancestor "$last_green" "$expect" 2>/dev/null || new_since=$expect
+        paths_between "$new_since" "$resolved" >"${work}/new-paths"
+        [ "${#fix_tests[@]}" -gt 0 ] || [ "$(classify_diff "$patterns_file" "${work}/new-paths")" = docs ] ||
+            refuse "${issue}: this push adds code since ${new_since}, and no test is named for it; the way out is --fix-test with the narrowest Taskfile target that shows the fix works"
         gate_target=$round_docs
         light_evidence="full gate budget spent for ${issue}; last full gate green on ${last_green}; ran ${round_docs} in place of ${full_target}; allowed by [rounds.*].full_gate_runs = $(jq -r '.budget' <<<"$attempts") of the run's policy"
         ;;
@@ -1338,11 +1371,24 @@ if [ "$required_target" = "$full_target" ]; then
         ;;
     esac
 fi
+# The one line that starts a light target: the lighter gate and each named test.
+start_light() {
+    env -u GIT_NO_REPLACE_OBJECTS task "$1"
+}
+# An unknown target is refused before the gate. The listing is quick and runs
+# nothing of the branch. An alias is refused too: it could be one of a gate. A
+# listing that fails decides nothing: the test then fails when it is started.
+if [ "${#fix_tests[@]}" -gt 0 ] && targets="$(task --list-all --json --no-status 2>/dev/null)"; then
+    for name in "${fix_tests[@]}"; do
+        jq -e --arg name "$name" 'any(.tasks[]; .name == $name)' <<<"$targets" >/dev/null ||
+            refuse "--fix-test '${name}' is no target of the pushed tree's Taskfile; name one that it has, or add one in the fix"
+    done
+fi
 gate_rc=0
 if [ "$gate_target" = "$full_target" ]; then
     env -u GIT_NO_REPLACE_OBJECTS node "$gate_runner_script" run "$gate_target" --record "$run_record" || gate_rc=$?
 else
-    env -u GIT_NO_REPLACE_OBJECTS task "$gate_target" || gate_rc=$?
+    start_light "$gate_target" || gate_rc=$?
 fi
 if [ "$gate_rc" -ne 0 ]; then
     # For the full gate the runner's own reason is repeated: how the attempt
@@ -1353,6 +1399,11 @@ if [ "$gate_rc" -ne 0 ]; then
     fi
     refuse "required target '${gate_target}' did not pass (exit ${gate_rc})${gate_reason}"
 fi
+
+# They are the branch's code, like the gate: every check that follows it follows them.
+for name in ${fix_tests[@]+"${fix_tests[@]}"}; do
+    start_light "$name" || refuse "named test '${name}' did not pass (exit $?)"
+done
 
 # The scanner's own closure members are verified AGAIN here, immediately
 # before the scan reads them (Codex cloud review, confirmed): unlike
@@ -1366,10 +1417,7 @@ fi
 # immutable git object, closes that regardless of when the tampering
 # happened. The early check exists only so an incomplete closure is refused
 # before the gate is spent on it.
-closure_verify_tmp="$(mktemp)"
-trap 'rm -f "$closure_verify_tmp"' EXIT
 verify_scanner_closure
-rm -f "$closure_verify_tmp"
 
 # Secret scan runs unconditionally, every push, via the closure's own
 # extracted scanner and config — never the worktree's .gitleaks.toml (or,
@@ -1401,6 +1449,7 @@ fi
 printf 'ROUND-GREEN-%s-%s-%s\n' "$resolved" "$gate_target" "$diff_class"
 # A lighter gate that stood in for the full gate says so.
 [ -z "$light_evidence" ] || printf 'ROUND-LIGHT-%s: %s\n' "$resolved" "$light_evidence"
+[ "${#fix_tests[@]}" -eq 0 ] || printf 'ROUND-TESTS-%s: %s\n' "$resolved" "${fix_tests[*]}"
 
 head_sha="$(git rev-parse HEAD)"
 [ "$head_sha" = "$resolved" ] ||
@@ -1436,10 +1485,7 @@ fi
 # it runs before the destination check below: after that check only git runs, so
 # nothing that a gate could have changed can still redirect the push.
 if [ -n "$light_evidence" ]; then
-    closure_verify_tmp="$(mktemp)"
-    trap 'rm -f "$closure_verify_tmp"' EXIT
     verify_runner_closure
-    rm -f "$closure_verify_tmp"
     attempts_now="$(node "$gate_runner_script" status --record "$run_record" --json)" ||
         refuse "the full gate attempts of this run could not be read again after the lighter gate"
     [ "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts_now")" = "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts")" ] ||

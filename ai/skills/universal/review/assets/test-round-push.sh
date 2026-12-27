@@ -333,7 +333,7 @@ fixture_record() {
 # actually exists at SHA, checked first via `cat-file -e`.
 extract_closure() {
     local repo=$1 sha=$2 dest paths=("${CLOSURE_FILES[@]}")
-    dest="$(mktemp -d)"
+    dest="$(mktemp -d "${test_tmp}/closure.XXXXXX")"
     if git -C "$repo" cat-file -e "${sha}:.gitleaksignore" 2>/dev/null; then
         paths+=(.gitleaksignore)
     fi
@@ -460,6 +460,12 @@ assert_rc 2
 printf '%s' "$err" | grep -Fi "not valid in push mode" >/dev/null ||
     fail "push must refuse --json, a plan-only option: $err"
 
+for misplaced in preflight plan; do
+    run "$misplaced" --fix-test fixture-test
+    assert_rc 2
+    printf '%s' "$err" | grep -F "arguments are not valid in ${misplaced} mode" >/dev/null || fail "${misplaced} took --fix-test: $err"
+done
+
 echo "  -> --branch must match the checked-out branch, not merely be syntactically valid"
 root="$(new_fixture branch-binding)"
 cd "${root}/work"
@@ -486,7 +492,7 @@ echo "  -> the gate's own output is never captured to a file that could leak or 
 grep -F -- 'gate_log' "$helper" >/dev/null &&
     fail "a captured gate log is exactly what let a failing gate's output — which can legitimately contain credentials — get replayed into a refusal message, and it was never registered for cleanup either (Codex cloud review, confirmed both); the gate must inherit this script's own stdout/stderr instead"
 grep -F -- '    env -u GIT_NO_REPLACE_OBJECTS node "$gate_runner_script" run "$gate_target" --record "$run_record" || gate_rc=$?' "$helper" >/dev/null &&
-    grep -F -- '    env -u GIT_NO_REPLACE_OBJECTS task "$gate_target" || gate_rc=$?' "$helper" >/dev/null ||
+    grep -F -- '    env -u GIT_NO_REPLACE_OBJECTS task "$1"' "$helper" >/dev/null ||
     fail "the required target must run with its output inherited and GIT_NO_REPLACE_OBJECTS unset, through the gate runner or directly"
 
 echo "  -> the write is bound to the validated push URL, not a fresh remote-name resolution"
@@ -1643,6 +1649,9 @@ tasks:
     cmds: ['echo verify >>"$GATE_LOG"', 'test ! -e fail-verify', 'test -z "${LEAVE_BEHIND:-}" || touch left-behind']
   fixture-check:
     cmds: ['echo check >>"$GATE_LOG"', 'test -z "${DURING_CHECK:-}" || sh -c "$DURING_CHECK"']
+  fixture-test:
+    aliases: [short-name]
+    cmds: ['echo test >>"$GATE_LOG"', 'test -z "${DURING_TEST:-}" || sh -c "$DURING_TEST"']
 EOF
     [ -z "${2:-}" ] || "$2"
     git_q "${root}/work" add -A
@@ -1827,9 +1836,9 @@ if command -v flock >/dev/null 2>&1; then
     [ "$(gates_run)" = "verify check " ] || fail "the push of the verified commit ran '$(gates_run)', expected the lighter gate"
     [ "$(remote_main)" = "$first_sha" ] || fail "the push of the verified commit did not land"
     second_sha="$(commit_on "${root}/work" "fix: code" code.sh "two")"
-    push_counted "$second_sha" "$first_sha" --run-record "$record"
+    push_counted "$second_sha" "$first_sha" --run-record "$record" --fix-test fixture-test
     assert_rc 0
-    [ "$(gates_run)" = "verify check check " ] || fail "the push of a later fix ran '$(gates_run)', expected the lighter gate and never the full one"
+    [ "$(gates_run)" = "verify check check test " ] || fail "the push of a later fix ran '$(gates_run)', expected the lighter gate, the named test and never the full gate"
     printf '%s\n' "$out" | grep -Fx "ROUND-GREEN-${second_sha}-fixture-check-code" >/dev/null || fail "the marker does not name the gate that ran: $out"
     printf '%s\n' "$out" | grep -Fx "ROUND-LIGHT-${second_sha}: full gate budget spent for owner/repo#7; last full gate green on ${first_sha}; ran fixture-check in place of fixture-verify; allowed by [rounds.*].full_gate_runs = 1 of the run's policy" >/dev/null ||
         fail "the evidence line does not name the issue, the last full gate, both gates and the budget: $out"
@@ -1847,6 +1856,107 @@ if command -v flock >/dev/null 2>&1; then
     assert_rc 3
     printf '%s' "$err" | grep -F "secret scan found findings" >/dev/null || fail "the push was not refused by the secret scan: $err"
     [ "$(remote_main)" = "$second_sha" ] || fail "the lighter gate let a secret through"
+
+    echo "  -> over a spent budget a code fix without a named test is refused before any gate; the verified commit and a docs commit owe none"
+    budget_fixture names
+    record="$(run_record run-a 1)"
+    first_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
+    lane_gate "$record"
+    # The verified commit itself is no fix.
+    push_counted "$first_sha" absent --run-record "$record"
+    assert_rc 0
+    [ "$(remote_main)" = "$first_sha" ] || fail "the verified commit did not land without a named test"
+    printf '%s\n' "$out" | grep -F "ROUND-TESTS-" >/dev/null && fail "a push without a named test claims one: $out"
+    rm -f "$GATE_LOG"
+    fix_sha="$(commit_on "${root}/work" "fix: code" code.sh "two")"
+    refused_without_a_name() { # refused_without_a_name <what> <sha> <expected remote head> <since>
+        push_counted "$2" "$3" --run-record "$record"
+        assert_rc 3
+        printf '%s' "$err" | grep -F "owner/repo#7: this push adds code since $4, and no test is named for it; the way out is --fix-test " >/dev/null ||
+            fail "$1 without a named test was not refused with the way out: $err"
+        [ -z "$(gates_run)" ] || fail "$1 without a named test ran '$(gates_run)'"
+        [ "$(remote_main)" = "$first_sha" ] || fail "$1 without a named test landed"
+    }
+    refused_without_a_name "a code fix" "$fix_sha" "$first_sha" "$first_sha"
+    # A docs commit on top of a fix that is not pushed yet does not hide it.
+    docs_sha="$(commit_on "${root}/work" "docs: note" note.md "a note")"
+    refused_without_a_name "a code fix below a docs commit" "$docs_sha" "$first_sha" "$first_sha"
+    push_counted "$docs_sha" "$first_sha" --run-record "$record" --fix-test fixture-test --fix-test fixture-test
+    assert_rc 0
+    [ "$(gates_run)" = "check test " ] || fail "a test that was named twice was not run once after the lighter gate: '$(gates_run)'"
+    printf '%s\n' "$out" | grep -Fx "ROUND-TESTS-${docs_sha}: fixture-test" >/dev/null || fail "the evidence line does not name the commit and the test: $out"
+    # What the remote branch has owes no name again: only the docs commit is new.
+    docs_sha="$(commit_on "${root}/work" "docs: another note" note.md "another note")"
+    push_counted "$docs_sha" "$(remote_main)" --run-record "$record"
+    assert_rc 0
+    [ "$(remote_main)" = "$docs_sha" ] || fail "a docs commit on a pushed fix did not land without a named test"
+
+    echo "  -> a named test that fails, and a name that is no test's, refuse the push"
+    rm -f "$GATE_LOG"
+    pushed_sha="$docs_sha"
+    fix_sha="$(commit_on "${root}/work" "fix: code" code.sh "three")"
+    DURING_TEST="exit 1" push_counted "$fix_sha" "$pushed_sha" --run-record "$record" --fix-test fixture-test
+    assert_rc 3
+    printf '%s' "$err" | grep -F "named test 'fixture-test' did not pass (exit " >/dev/null || fail "a red named test did not refuse the push: $err"
+    printf '%s\n' "$out" | grep -F "ROUND-" >/dev/null && fail "a push with a red named test printed evidence: $out"
+    [ "$(gates_run)" = "check test " ] || fail "the push with a red named test ran '$(gates_run)'"
+    rm -f "$GATE_LOG"
+    name_refused() { # name_refused <name> <text of the refusal>
+        push_counted "$fix_sha" "$pushed_sha" --run-record "$record" --fix-test fixture-test --fix-test "$1"
+        assert_rc 3
+        printf '%s' "$err" | grep -F -- "$2" >/dev/null || fail "the name '$1' was not refused with '$2': $err"
+        [ -z "$(gates_run)" ] || fail "a push with the name '$1' ran '$(gates_run)'"
+    }
+    for name in "" --version A=b a/b.sh "a b" fixture-test: "fixture-test"$'\n'"x"; do
+        name_refused "$name" "is no plain target name; name one Taskfile target"
+    done
+    for name in fixture-verify fixture-check fixture-secrets fixture-pre-pr; do
+        name_refused "$name" "is one of the policy's [gates]; name the target of the test that shows the fix"
+    done
+    for name in no-such-test short-name; do
+        name_refused "$name" "'${name}' is no target of the pushed tree's Taskfile; name one that it has, or add one in the fix"
+    done
+    # Where the targets cannot be listed the name is refused when it is started.
+    mkdir -p "${test_tmp}/no-listing"
+    printf '#!/usr/bin/env bash\n[ "$1" != --list-all ] || exit 1\nexec %q "$@"\n' "$(command -v task)" >"${test_tmp}/no-listing/task"
+    chmod +x "${test_tmp}/no-listing/task"
+    PATH="${test_tmp}/no-listing:$PATH" push_counted "$fix_sha" "$pushed_sha" --run-record "$record" --fix-test no-such-test
+    assert_rc 3
+    printf '%s' "$err" | grep -F "named test 'no-such-test' did not pass (exit " >/dev/null || fail "an unknown test without a listing did not refuse the push: $err"
+    [ "$(remote_main)" = "$pushed_sha" ] || fail "a push with a refused name landed"
+
+    echo "  -> what a named test changes is seen like what a gate changes"
+    changed_by_test() { # changed_by_test <command> <text of the refusal>
+        DURING_TEST="$1" push_counted "$fix_sha" "$pushed_sha" --run-record "$record" --fix-test fixture-test
+        assert_rc 3
+        printf '%s' "$err" | grep -F "$2" >/dev/null || fail "a named test that ran '$1' was not refused with '$2': $err"
+        [ "$(remote_main)" = "$pushed_sha" ] || fail "a push landed after a named test ran '$1'"
+    }
+    changed_by_test "touch left-behind" "the worktree changed during the gate"
+    rm "${root}/work/left-behind"
+    changed_by_test "git remote set-url --push origin ssh://git@github.com/owner/repo" "the push destination changed since it was validated"
+    git_q "${root}/work" remote set-url --push origin ssh://git@github.com/owner/repo.git
+    for member in "${scan_args[1]}" "${scan_args[5]}"; do
+        cp "$member" "${test_tmp}/member.saved"
+        changed_by_test "echo '# changed' >>'${member}'" "$(basename "$member") does not match"
+        cp "${test_tmp}/member.saved" "$member"
+    done
+
+    echo "  -> a test target that the pushed commit adds can be named, and a push leaves no file behind, landed or refused"
+    printf "  new-test:\n    cmds: ['echo new >>\"\$GATE_LOG\"']\n" >>"${root}/work/Taskfile.yml"
+    git_q "${root}/work" commit -am "fix: with a test target of its own"
+    fix_sha="$(git rev-parse HEAD)"
+    rm -f "$GATE_LOG"
+    mkdir "${test_tmp}/push-tmp"
+    DURING_TEST="exit 1" TMPDIR="${test_tmp}/push-tmp" push_counted "$fix_sha" "$pushed_sha" --run-record "$record" --fix-test fixture-test
+    assert_rc 3
+    [ -z "$(ls -A "${test_tmp}/push-tmp")" ] || fail "a refused push left files behind: $(ls -A "${test_tmp}/push-tmp")"
+    TMPDIR="${test_tmp}/push-tmp" push_counted "$fix_sha" "$pushed_sha" --run-record "$record" --fix-test new-test --fix-test fixture-test
+    assert_rc 0
+    [ -z "$(ls -A "${test_tmp}/push-tmp")" ] || fail "a push that landed left files behind: $(ls -A "${test_tmp}/push-tmp")"
+    [ "$(gates_run)" = "check test check new test " ] || fail "the tests of the two pushes ran as '$(gates_run)'"
+    printf '%s\n' "$out" | grep -Fx "ROUND-TESTS-${fix_sha}: new-test fixture-test" >/dev/null || fail "the evidence line does not name both tests: $out"
+    [ "$(remote_main)" = "$fix_sha" ] || fail "the push with a test target of its own did not land"
 
     echo "  -> the lighter path scans the whole history of the change, and a red lighter gate or a tree it changed refuses the push"
     budget_fixture light-guards
@@ -1886,6 +1996,13 @@ if command -v flock >/dev/null 2>&1; then
         push_counted "$second_sha" "$first_sha" --run-record "$record"
         assert_rc 0
         [ "$(gates_run)" = "verify verify verify " ] || fail "with a budget of '${limit}' two pushes after the lane's gate ran '$(gates_run)'"
+        if [ -z "$limit" ]; then
+            second_sha="$(commit_on "${root}/work" "fix: code" code.sh "three")"
+            push_counted "$second_sha" "$(remote_main)" --run-record "$record" --fix-test fixture-test
+            assert_rc 0
+            [ "$(gates_run)" = "verify verify verify verify test " ] || fail "a test that is named beside the full gate did not run after it: '$(gates_run)'"
+            printf '%s\n' "$out" | grep -Fx "ROUND-TESTS-${second_sha}: fixture-test" >/dev/null || fail "a test beside the full gate has no evidence line: $out"
+        fi
         printf '%s\n' "$out" | grep -F "ROUND-LIGHT-" >/dev/null && fail "a push on the full gate claims a lighter one: $out"
         [ "$(remote_main)" = "$second_sha" ] || fail "a push on the full gate did not land"
     done
@@ -1904,7 +2021,7 @@ if command -v flock >/dev/null 2>&1; then
     printf '#!/usr/bin/env bash\n[ -z "${DURING_SCAN:-}" ] || sh -c "$DURING_SCAN"\nexec %q "$@"\n' "$(command -v gitleaks)" >"${test_tmp}/at-scan/gitleaks"
     chmod +x "${test_tmp}/at-scan/gitleaks"
     other_runner="printf '%s\\n' '{\"format\":1,\"issue\":\"owner/repo#7\",\"attempt\":2,\"gate\":\"fixture-verify\",\"id\":\"b\",\"commit\":\"x\",\"clean\":true}' >'$(attempts_of 7)/2.start.json'"
-    DURING_SCAN="$other_runner" PATH="${test_tmp}/at-scan:$PATH" push_counted "$second_sha" "$first_sha" --run-record "$record"
+    DURING_SCAN="$other_runner" PATH="${test_tmp}/at-scan:$PATH" push_counted "$second_sha" "$first_sha" --run-record "$record" --fix-test fixture-test
     assert_rc 3
     [ -e "$(attempts_of 7)/2.start.json" ] || fail "the stand-in for another runner did not start attempt 2 during the scan"
     printf '%s' "$err" | grep -F "owner/repo#7: the attempts changed since the lighter gate was allowed" >/dev/null ||
@@ -1912,19 +2029,19 @@ if command -v flock >/dev/null 2>&1; then
     [ "$(remote_main)" = "$first_sha" ] || fail "a push landed though an attempt started during its secret scan"
     rm "$(attempts_of 7)/2.start.json"
     # As late as the read of the remote branch, the last thing before the push.
-    DURING_LS_REMOTE="$other_runner" push_counted "$second_sha" "$first_sha" --run-record "$record"
+    DURING_LS_REMOTE="$other_runner" push_counted "$second_sha" "$first_sha" --run-record "$record" --fix-test fixture-test
     assert_rc 3
     printf '%s' "$err" | grep -F "owner/repo#7: the attempts changed since the lighter gate was allowed" >/dev/null ||
         fail "a push was not refused though an attempt started while the remote was read: $err"
     [ "$(remote_main)" = "$first_sha" ] || fail "a push landed though an attempt started while the remote was read"
     rm "$(attempts_of 7)/2.start.json"
     DURING_CHECK="printf '%s\\n' '{\"format\":1,\"issue\":\"owner/repo#7\",\"attempt\":2,\"gate\":\"fixture-verify\",\"id\":\"b\",\"commit\":\"x\",\"clean\":true}' >'$(attempts_of 7)/2.start.json'" \
-        push_counted "$second_sha" "$first_sha" --run-record "$record"
+        push_counted "$second_sha" "$first_sha" --run-record "$record" --fix-test fixture-test
     assert_rc 3
     [ -e "$(attempts_of 7)/2.start.json" ] || fail "the stand-in for another runner did not start attempt 2 during the lighter gate"
     printf '%s' "$err" | grep -F "owner/repo#7: the attempts changed since the lighter gate was allowed" >/dev/null ||
         fail "a push was not refused though the attempts changed while its lighter gate ran: $err"
-    [ "$(gates_run)" = "verify check check check " ] || fail "the case of the changed attempts ran '$(gates_run)'"
+    [ "$(gates_run)" = "verify check test check test check test " ] || fail "the case of the changed attempts ran '$(gates_run)'"
     [ "$(remote_main)" = "$first_sha" ] || fail "a push landed though the attempts changed while its lighter gate ran"
 
     echo "  -> a lighter gate that changes the runner's copy, or a file it imports, refuses the push before that copy runs"
@@ -2012,7 +2129,7 @@ if command -v flock >/dev/null 2>&1; then
         [ "$where" = local ] || git -C "${root}/origin.git" fetch -q "${root}/work" main:main
         on_remote="$(remote_main)"
         fix_sha="$(commit_on "${root}/work" "fix: code" code.sh "$where")"
-        push_counted "$fix_sha" "$on_remote" --run-record "$record"
+        push_counted "$fix_sha" "$on_remote" --run-record "$record" --fix-test fixture-test
         if [ "$where" = remote ]; then
             assert_rc 0
             [ "$(remote_main)" = "$fix_sha" ] || fail "a fix on top of a merge that the remote has did not land"
@@ -2022,7 +2139,7 @@ if command -v flock >/dev/null 2>&1; then
             [ "$(remote_main)" = "$on_remote" ] || fail "a push that adds a merge of its own landed"
         fi
     done
-    [ "$(gates_run)" = "verify check " ] || fail "the pushes around the two merges ran '$(gates_run)'"
+    [ "$(gates_run)" = "verify check test " ] || fail "the pushes around the two merges ran '$(gates_run)'"
 
     echo "  -> a red, unknown or running last gate, another gate's green, a foreign commit, an expired hold and a policy without a lighter gate are refused, with the way out"
 
@@ -2534,6 +2651,8 @@ tasks:
     cmds: ['echo verify >>"$GATE_LOG"']
   fixture-check:
     cmds: ['echo check >>"$GATE_LOG"']
+  fixture-test:
+    cmds: ['echo test >>"$GATE_LOG"']
   fixture-secrets:
     cmds: ["true"]
   fixture-pre-pr:
@@ -2568,11 +2687,13 @@ if command -v flock >/dev/null 2>&1; then
         fail "the words were not refused as an unknown argument: $(cat "$test_tmp/owner-counted-2.log")"
     [ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_first" ] || fail 'an owner push with an unknown argument landed'
     [ "$(gates_run)" = "verify " ] || fail "an owner push with an unknown argument ran a gate: '$(gates_run)'"
-    owner_push counted-3 >"$test_tmp/owner-counted-3.log" 2>&1 ||
+    owner_push counted-3 --fix-test fixture-test >"$test_tmp/owner-counted-3.log" 2>&1 ||
         fail "owner push over a spent budget: $(cat "$test_tmp/owner-counted-3.log")"
     grep -qF "ROUND-LIGHT-${owner_second}: full gate budget spent for owner/repo#7; last full gate green on ${owner_first}; ran fixture-check in place of fixture-verify; allowed by [rounds.*].full_gate_runs = 1 of the run's policy" "$test_tmp/owner-counted-3.log" ||
         fail "the owner push over a spent budget printed no evidence line: $(cat "$test_tmp/owner-counted-3.log")"
-    [ "$(gates_run)" = "verify check " ] || fail "the owner push over a spent budget ran '$(gates_run)'"
+    grep -qxF "ROUND-TESTS-${owner_second}: fixture-test" "$test_tmp/owner-counted-3.log" ||
+        fail "the owner command did not hand the named test to the broker: $(cat "$test_tmp/owner-counted-3.log")"
+    [ "$(gates_run)" = "verify check test " ] || fail "the owner push over a spent budget ran '$(gates_run)'"
     [ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_second" ] || fail 'the owner push over a spent budget did not land'
     # The owner command takes no issue: the run names it.
     owner_rc=0
@@ -2637,12 +2758,14 @@ EOF
 owner_fixture old-broker owner_old_broker
 commit_on "$root/work" 'test: owner change' code.sh 'echo one' >/dev/null
 owner_rc=0
-owner_push old-1 --spent-budget-permission "the maintainer said so" >"$test_tmp/owner-old.log" 2>&1 || owner_rc=$?
+owner_push old-1 --spent-budget-permission "the maintainer said so" --fix-test fixture-test >"$test_tmp/owner-old.log" 2>&1 || owner_rc=$?
 [ "$owner_rc" -ne 0 ] || fail 'the stand-in broker was expected to refuse'
 [ -s "$OLD_BROKER_ARGS" ] || fail "the merge base's broker did not run: $(cat "$test_tmp/owner-old.log")"
-if grep -qE -- '^--(gate-runner-script|run-record|spent-budget-permission)$' "$OLD_BROKER_ARGS"; then
+if grep -qE -- '^--(gate-runner-script|run-record|spent-budget-permission|fix-test)$' "$OLD_BROKER_ARGS"; then
     fail "a broker from before the gate runner was handed its options: $(tr '\n' ' ' <"$OLD_BROKER_ARGS")"
 fi
+grep -qF 'does not know --fix-test: it does NOT run the named tests (--fix-test fixture-test)' "$test_tmp/owner-old.log" ||
+    fail "the owner command did not say that the named test was not run: $(cat "$test_tmp/owner-old.log")"
 grep -qF 'the merge base is from before the gate runner' "$test_tmp/owner-old.log" ||
     fail "the owner command did not say that nothing is counted: $(cat "$test_tmp/owner-old.log")"
 # A run with a budget, a run with a ceiling in its slate's plan, and a run
