@@ -21,6 +21,7 @@
 #   PR-MERGED <lane>: owner/repo#<n> head=<sha8>
 #   PR-CLOSED <lane>: owner/repo#<n> head=<sha8>
 #   OBSERVATION-DEGRADED <lane>: <detail> (herdr names the shared list read)
+#   OBSERVATION-DEGRADED <agent>: no usable listing for <N>m
 #   USAGE-PAUSED <lane>
 #   WALLCLOCK <lane|run>: <text>
 #
@@ -627,7 +628,6 @@ observation_record_failure() {
         return $?
     fi
     if [ $((now - first_failure)) -ge "$degrade_window_seconds" ]; then
-        [[ "$key" != run:HERDR-LIST || ${#bound_panes[@]} -eq 0 ]] || local now=$((now + 45))
         state_set DEGRADE "$key" "$first_failure" "$notified" "$attempt:$now"
         persist_state
         return 1
@@ -984,7 +984,7 @@ bind_attempt() {
     local identity="$repo:$branch:$lane_label" detail row
     detail="$(state_get ATTEMPT "$lane" detail || true)"
     if [[ "$detail" == *$'\t'* ]]; then detail=${detail#*$'\t'}; else detail=; fi
-    if [ -n "$pane_id" ] && [ "$detail" != "$pane_id" ]; then
+    if [[ $detail && $pane_id && $detail != "$pane_id" ]]; then
         for ((row = state_count - 1; row >= 0; row--)); do
             case "${state_kinds[$row]}:${state_keys[$row]}" in
             AGENT:"$lane" | USAGE:"$lane" | PROMPT:"$progress_key" | PROGRESS:"$progress_key" | METADATA:"$progress_key" | SENTINEL-PANE:"$lane":* | DEGRADE:"$lane":HERDR-*) state_delete "${state_kinds[$row]}" "${state_keys[$row]}" ;;
@@ -993,7 +993,7 @@ bind_attempt() {
     fi
     if [ "$(state_get ATTEMPT "$lane" || true)" != "$nonce" ] ||
         [ "$(state_get ATTEMPT "$lane" extra || true)" != "$identity" ] ||
-        [ "$detail" != "$pane_id" ]; then
+        [[ $pane_id && $detail != "$pane_id" ]]; then
         state_set ATTEMPT "$lane" "$nonce" "$identity" "$pane_suffix"
     fi
 }
@@ -1607,7 +1607,7 @@ while true; do
                 since="$(state_get DEGRADE "$lane:HERDR-ENTRY" || state_get DEGRADE run:HERDR-LIST)"
                 if [[ "$since" =~ ^[0-9]+$ ]] && [ $((now - since)) -ge "$degrade_window_seconds" ] && state_get ATTEMPT "$lane" >/dev/null; then
                     state_delete ATTEMPT "$lane"
-                    echo "pane not watched: $lane"
+                    echo "OBSERVATION-DEGRADED $lane: no usable listing for $(((now - since) / 60))m"
                 fi
             fi
             if [ "$agents_available" -eq 1 ]; then

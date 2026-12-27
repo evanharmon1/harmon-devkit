@@ -1999,7 +1999,7 @@ The watcher also emits these supervision events:
 - `OBSERVATION-DEGRADED <lane>: <detail>` fires once per failure episode when a
   Herdr or `gh` read fails (`herdr` names the shared agent-list read). A failed
   read is never absence or health: investigate the endpoint, and expect the
-  affected timed specs to retire for this process if it keeps failing.
+  affected unbound lanes to retire. Bound lanes emit `OBSERVATION-DEGRADED <agent>: no usable listing for <N>m` at expiry and retry every poll.
 - `HEARTBEAT <lane>: state=<state> age=<seconds>s pr=<state>; ...` summarizes
   every lane after `--heartbeat-minutes` (default 15), including cloud lanes.
   Cloud age measures branch/PR changes; unavailable local progress has age

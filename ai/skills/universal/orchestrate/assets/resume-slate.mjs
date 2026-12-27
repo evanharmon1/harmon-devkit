@@ -296,7 +296,7 @@ function paneState({ rows, health, identity, nonce, startedAt, surface }) {
   if (agents.length !== 1) throw new Error(`the watcher observes ${agents.length} panes for this attempt`)
   const [[name, [, , threshold, pane]]] = agents
   const agent = name.slice('ATTEMPT '.length)
-  if (pane !== undefined && (surface.reason || surface.agent !== agent || surface.pane !== pane)) {
+  if ((surface.agent && surface.agent !== agent) || (pane !== undefined && pane !== surface.pane)) {
     throw new Error('watcher does not match the recorded surface')
   }
   if (rows().get(`AGENT ${agent}`)?.[0] === 'absent') throw new Error(`agent ${agent} is gone`)

@@ -1061,6 +1061,19 @@ checkPane('manual watcher beside a launch record', () => {
   save(stateFile, knownState.replace(/\tw1:p\w+$/gm, ''))
   assert.deepEqual(cardsAt(atMinute(12)).kinds, afterWait.kinds)
 })
+checkPane('manual row for a different recorded agent', () => {
+  save(stateFile, knownState.replace(/\tw1:p\w+$/gm, ''))
+  save(surfacePath('paused'), { ...pausedSurface, agent: 'replacement' })
+  const seen = cardsAt(atMinute(12))
+  save(surfacePath('paused'), pausedSurface)
+  assert.deepEqual(seen.kinds, ['question lane-702', 'stalled lane-701'])
+  assert.equal(paneOf(seen.projection, 'paused').status, 'missing')
+})
+checkPane('manual re-arm preserves a bound stall and its original threshold', () => {
+  watchAt(atMinute(12), { specs: [specOf('stalled')], panes: { stalled: 'working' }, options: ['--stall-minutes', '60'] })
+  assert.match(currentRows(), /^ATTEMPT\therdr-stalled\t.*\t10\tw1:p701$/m)
+  assert.equal(paneOf(cardsAt(atMinute(12)).projection, 'stalled').stalled.threshold_minutes, 10)
+})
 checkPane('repository case in ATTEMPT', () => {
   save(stateFile, knownState.replaceAll('acme/cards:', 'Acme/Cards:'))
   assert.deepEqual(cardsAt(atMinute(12)).kinds, afterWait.kinds)
@@ -1086,9 +1099,11 @@ checkPane('one failed list, backoff, then recovery', () => {
   assert.deepEqual(printedPoll(13, agents).kinds, afterWait.kinds)
   assert.deepEqual(paneRows(currentRows()), paneRows(knownState))
 })
+const stamp = minute => Date.parse(atMinute(minute)) / 1000
+const snapshot = minute => readFileSync(join(cardPanes, 'state-' + stamp(minute)), 'utf8')
+let outageEvents
 checkPane('window expires once and listing recovers in the same watcher', () => {
   const { executable: file, argv } = initial.watcher
-  const stamp = minute => Date.parse(atMinute(minute)) / 1000
   save(join(cardPanes, 'clock'), String(stamp(12)))
   save(join(cardPanes, 'list'), { result: { agents } })
   save(join(cardPanes, 'failed'), '')
@@ -1109,15 +1124,42 @@ esac`)
   assert.equal(run.status, 0, run.stderr)
   assert.match(run.stderr, /lane-watch: Herdr agent list observation failed/)
   assert.equal(readFileSync(herdrCalls, 'utf8').split('\n').filter(line => line.startsWith('agent read herdr-asking ')).length, 1)
-  assert.equal((run.stdout.match(/pane not watched: herdr-stalled/g) ?? []).length, 1)
-  const snapshot = minute => readFileSync(join(cardPanes, 'state-' + stamp(minute)), 'utf8')
+  outageEvents = run.stdout
   save(stateFile, snapshot(23))
   assert.doesNotMatch(currentRows(), /^ATTEMPT/m)
   assert.match(cardsAt(atMinute(23)).board, /pane not watched: lane-701, lane-702, lane-707, lane-712/)
   save(stateFile, snapshot(25))
   assert.match(currentRows(), /^ATTEMPT\therdr-stalled\t.*w1:p701$/m)
   assert.match(cardsAt(atMinute(25)).board, /pane not watched: lane-712\n/)
-  assert.equal(readFileSync(herdrCalls, 'utf8').split('\n').filter(line => line === 'agent list').length, 5)
+  assert.equal(readFileSync(herdrCalls, 'utf8').split('\n').filter(line => line === 'agent list').length, 6)
+})
+checkPane('same panes retain their episodes after a prolonged outage', () => {
+  save(stateFile, snapshot(25))
+  const restored = cardsAt(atMinute(25))
+  for (const name of launchNames) {
+    const before = paneOf(afterWait.projection, name)
+    const after = paneOf(restored.projection, name)
+    assert.equal(after.changed_at, before.changed_at)
+    assert.equal(after.prompt_since, before.prompt_since)
+    assert.equal(after.usage_paused, before.usage_paused)
+  }
+  for (const card of afterWait.kinds) assert.ok(restored.kinds.includes(card), card)
+  assert.doesNotMatch(outageEvents, /^(AGENT herdr-(stalled|prompted|paused):|USAGE-PAUSED herdr-paused|STALL herdr-stalled:)/m)
+})
+checkPane('re-arm immediately at expiry', () => {
+  save(stateFile, snapshot(23))
+  const restarted = printedPoll(23, agents)
+  assert.match(restarted.calls, /^agent list\n/)
+  assert.match(restarted.board, /pane not watched: lane-712\n/)
+})
+checkPane('coverage loss follows the lane-watch event grammar', () => {
+  const grammar = spawnSync('bash', ['-eu', '-c',
+    'source <(sed -n "/^lane_pattern=/,/^grammar_status=0/p" "$1"); grep -Env "$event_grammar"',
+    'grammar', join(sourceRoot, 'scripts/test-lane-watch.sh')], { input: outageEvents, encoding: 'utf8' })
+  assert.equal(grammar.status, 1, grammar.stderr + grammar.stdout)
+  for (const { name } of agents) {
+    assert.equal(outageEvents.split('\n').filter(line => line === `OBSERVATION-DEGRADED ${name}: no usable listing for 11m`).length, 1)
+  }
 })
 for (const entries of [[pausedAgent, { ...pausedAgent, pane_id: 'w1:pY' }], [{ ...pausedAgent, pane_id: undefined }],
   [{ ...pausedAgent, pane_id: 'bad' }], [{ ...pausedAgent, agent_status: null }], [{ ...pausedAgent, pane_id: 'w1:pY', agent_status: 'bad status' }]]) {
