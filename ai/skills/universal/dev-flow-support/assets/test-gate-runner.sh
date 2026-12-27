@@ -1929,19 +1929,23 @@ ADMISSION_LOOKS="$tmp/lower-third.looks" AT_ADMISSION_DONE="$tmp" PATH="$tmp/at-
     launch lower-third run verify --record "$third_record" --wait-max 3600 --poll 0.1
 third_gate=$launched
 wait_for "the third gate to be held by the ceiling of 2" said lower-third.err "the ceiling of slate one: 2 of 2 full gate(s) running"
+third_looked_again() {
+    [ "$(wc -l <"$tmp/lower-third.looks")" -ge "$1" ]
+}
+wait_for_third_runner() {
+    local looks_before
+    looks_before="$(wc -l <"$tmp/lower-third.looks")"
+    (wait_for "the third runner to look twice more $1" third_looked_again "$((looks_before + 2))") ||
+        fail "third runner: $(cat "$tmp/lower-third.err")"
+}
+# The first look after publication may have read the old ceiling before
+# taking the admission lock. The second began with the new ceiling.
+# After one gate ends, two more looks prove the third still waits with one slot held.
 record run-low ceiling=1 issue=12 >/dev/null
+wait_for_third_runner "after the ceiling changed"
 kill -TERM "$first_gate"
 ended "$first_gate"
-# The runner says a wait line of one kind once a minute, so the case does not
-# wait for the line with the new numbers. It waits until the third runner has
-# looked twice more, which it does at its poll: the second of those looks
-# began after a whole look with one gate of the slate running. Under the
-# ceiling of 2 that look would have started the gate.
-looks_before="$(wc -l <"$tmp/lower-third.looks")"
-third_looked_again() {
-    [ "$(wc -l <"$tmp/lower-third.looks")" -ge "$((looks_before + 2))" ]
-}
-wait_for "the third runner to look twice more" third_looked_again
+wait_for_third_runner "after the first gate ended"
 entered 2 || fail "a gate started over the ceiling that joined the plan while it waited"
 [ ! -e "$(attempts 13)/1.start.json" ] || fail "the third gate started under the ceiling it was called with, not the slate's of that moment"
 issue_status "$third_record" | jq -e '.ceiling == 1' >/dev/null || fail "status does not show the lower ceiling that joined the plan: $(issue_status "$third_record")"
