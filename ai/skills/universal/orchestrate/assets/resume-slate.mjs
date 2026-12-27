@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Read-only slate reconstruction. Output argv as JSON data, never shell text.
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
@@ -268,14 +268,37 @@ function watcherHealth(rows, nowMs) {
   return { state: age < limit * 60 ? 'healthy' : 'stale', ...seen, interval_minutes: Number(interval), stale_after_minutes: limit }
 }
 
+// The orchestrator records a launch before the first poll. A previous watch cannot identify a new pane.
+function launchSurface(root, expected, report) {
+  const file = join(root, 'slates', expected.slate, 'orchestrator', expected.run_id, expected.nonce, 'surface.json')
+  try {
+    if (!lstatSync(file).isFile() || realpathSync(file) !== file) return { reason: 'linked or non-file surface' }
+    const record = readJson(file, file)
+    if (Object.entries(expected).some(([key, value]) => record[key] !== value)) return { reason: 'surface belongs to another attempt' }
+    const { agent, pane, workspace, tab } = record
+    if (![agent, pane, workspace, tab].every(value => typeof value === 'string') ||
+        !/^[a-z][a-z0-9_-]{0,31}$/.test(agent) || !/^w[A-Za-z0-9]+$/.test(workspace) ||
+        !/^w[A-Za-z0-9]+:p[A-Za-z0-9]+$/.test(pane) || !/^w[A-Za-z0-9]+:t[A-Za-z0-9]+$/.test(tab) ||
+        ![pane, tab].every(id => id.startsWith(workspace + ':'))) return { reason: 'invalid Herdr surface' }
+    if (!report.startsWith('/') || /[:\x00-\x1f]/.test(report)) return { reason: 'unusable report path' }
+    return { agent, pane }
+  } catch (error) {
+    return error.code === 'ENOENT' ? { reason: 'no recorded surface', absent: true } : { reason: 'unreadable surface' }
+  }
+}
+
 // What the watcher saw in the pane of this attempt. The row that names the attempt ties the agent to the lane; a
 // pane that last changed before the run started was read for an earlier run under the same names.
-function paneState({ rows, health, identity, nonce, startedAt }) {
+function paneState({ rows, health, identity, nonce, startedAt, surface }) {
   if (health.state !== 'healthy') throw new Error(`the watcher is not known to run: ${health.reason ?? health.state}`)
-  const agents = [...rows()].filter(([key, [value, owner]]) => key.startsWith('ATTEMPT ') && value === nonce && owner?.toLowerCase() === identity.toLowerCase())
+  const agents = [...rows()].filter(([key, [value, owner]]) => key.startsWith('ATTEMPT ') && value === nonce && owner === identity)
   if (agents.length !== 1) throw new Error(`the watcher observes ${agents.length} panes for this attempt`)
-  const [[name, [, , threshold]]] = agents
+  const [[name, [, , threshold, pane]]] = agents
   const agent = name.slice('ATTEMPT '.length)
+  // A hand-armed legacy watcher has neither a surface record nor a pane ID.
+  if (!(surface.absent && pane === undefined) && (surface.reason || surface.agent !== agent || surface.pane !== pane)) {
+    throw new Error('watcher does not match the recorded surface')
+  }
   if (rows().get(`AGENT ${agent}`)?.[0] === 'absent') throw new Error(`agent ${agent} is gone`)
   const [fingerprint, changed, flag] = rows().get(`PROGRESS ${agent}:${nonce}`) ?? []
   if (!/^[0-9]+:[0-9]+$/.test(fingerprint ?? '')) throw new Error(`the watcher has read no pane of agent ${agent}`)
@@ -781,6 +804,7 @@ function main() {
   const result = { slate, lanes: [], undispatched: [], blockers: [], terminal_pointers: '', watcher: null, unwatched: [] }
   const contexts = []
   const specs = []
+  const launches = []
   const unpinned = []
   const statusArgs = []
   const deadlines = []
@@ -945,7 +969,8 @@ function main() {
       const repo = address?.repo ?? itemRepository(plan, lane) ?? new URL(facts.issue.url).pathname.split('/').slice(1, 3).join('/')
       if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || !/^[A-Za-z0-9_-]+$/.test(lane.lane) ||
           !/^[A-Za-z0-9_-]+$/.test(nonce) || lane.branch.includes(':')) throw new Error('lane cannot be represented by watcher spec')
-      if (summary.facts) summary.facts.pane = fact(PANE_SOURCE, () => paneState({ rows: watch, health, identity: `${repo}:${lane.branch}:${lane.lane}`, nonce, startedAt: run.started_at }))
+      const surface = launchSurface(root, { slate, run_id: runId, nonce, lane: lane.lane, branch: lane.branch, repo }, facts.report_path)
+      launches.push({ summary, surface, repo, nonce, report: facts.report_path, index: specs.length })
       specs.push(`${lane.lane}:${lane.branch}:${nonce}:${repo}:cloud`)
       statusArgs.push('--status-file', `${lane.lane}=${statusFile}`)
       statusArgs.push('--status-root', `${lane.lane}=${resolve(facts.worktree_path)}`)
@@ -955,6 +980,21 @@ function main() {
       result.blockers.push({ lane: lane.lane, run_id: runId, issue: issueMeta, reason: error.message,
         ...(factsByRun.has(runId) ? { facts: factsByRun.get(runId) } : {}) })
     }
+  }
+  // Decide collisions together so neither claimant wins by plan order.
+  for (const launch of launches) {
+    const { summary, repo, nonce, report, index } = launch
+    const { lane, branch, started_at: startedAt } = summary
+    let { surface } = launch
+    const { agent, pane } = surface
+    if (agent && (launches.some(other => other !== launch && (other.surface.agent === agent || other.surface.pane === pane)) ||
+        planned.some(other => other.lane !== lane && other.lane === agent))) surface = { reason: 'shared agent or pane' }
+    if (!surface.reason) {
+      specs[index] = `${agent}:${branch}:${nonce}:${repo}:${report}:${lane}`
+      statusArgs.push('--pane', `${lane}=${pane}`)
+    }
+    summary.pane_watch = surface.reason ? { mode: 'cloud', reason: surface.reason } : { mode: 'local', agent, pane }
+    if (summary.facts) summary.facts.pane = fact(PANE_SOURCE, () => paneState({ rows: watch, health, identity: `${repo}:${branch}:${lane}`, nonce, startedAt, surface }))
   }
   // Open deliveries the plan binds to an issue or queues, with no lane entry to carry them.
   const laneIssues = new Set(planned.map(lane => issueKey(plan, lane.issue, itemRepository(plan, lane))))

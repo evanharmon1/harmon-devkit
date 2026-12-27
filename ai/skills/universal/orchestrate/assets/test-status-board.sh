@@ -849,7 +849,7 @@ assert.deepEqual([paneOf(cardProjection, 'parked').agent, paneOf(cardProjection,
 assert.match(paneOf(cardProjection, 'otherBranch').reason, /observes 0 panes for this attempt/)
 assert.match(paneOf(cardProjection, 'earlierRun').reason, /before this run started/)
 const cardParts = partsOf(cardBoard)
-assert.match(cardParts[0], / · watcher healthy \(last heartbeat 12m ago\)\n/)
+assert.match(cardParts[0], / · watcher healthy \(last heartbeat 12m ago\), pane not watched: lane-710, lane-711\n/)
 // One box for a lane, in its own fence between the table and the links, by urgency; what each says and asks for.
 assert.deepEqual(cardParts.map(part => part.includes('╭─') ? 'card' : part.slice(0, 5)), ['```te', '| Lan', ...Array(9).fill('card'), 'Links', 'Needs'])
 const toMore = 'decide: more rounds, split, or stop'
@@ -942,7 +942,7 @@ const healthOf = (now, state = written) => {
   else save(stateFile, state)
   const { board, kinds } = cardsAt(now)
   save(stateFile, written)
-  const [, word, age] = / · watcher (\w+)(?: \(last heartbeat (\w+) ago\))?\n/.exec(board)
+  const [, word, age] = / · watcher (\w+)(?: \(last heartbeat (\w+) ago\))?(?:, pane not watched: [^\n]+)?\n/.exec(board)
   assert.equal(board.includes('pane-prompt cards are not known'), word !== 'healthy')
   return [`${word}${age ? ` (${age})` : ''}`, kinds]
 }
@@ -982,6 +982,114 @@ assert.doesNotMatch(watchAt('2026-12-20T10:16:00Z', { options: ['--stall-minutes
 const observed = cardsAt('2026-12-20T10:16:00Z')
 assert.deepEqual(observed.kinds, [...statusCards, 'stalled lane-701'])
 assert.equal(cardsOnBoard(observed.board).at(-1).said, 'no pane change for 16m (limit 15m)')
+// #2592. Start from the printed command and an empty state, without any manually supplied spec.
+const surfacePath = name => join(cardRepo.root, 'slates', cardSlateId, 'orchestrator', cardLanes[name].run_id, 'a1', 'surface.json')
+const surface = name => {
+  const { lane, run_id, branch, issue } = cardLanes[name]
+  return { lane, run_id, branch, slate: cardSlateId, repo: 'acme/cards', nonce: 'a1', agent: agentOf(name),
+    workspace: 'w1', tab: `w1:t${issue}`, pane: `w1:p${issue}` }
+}
+const launchNames = ['stalled', 'prompted', 'paused']
+for (const name of launchNames) save(surfacePath(name), surface(name))
+const agents = launchNames.map(name => ({ name: agentOf(name), pane_id: surface(name).pane, agent_status: name === 'prompted' ? 'blocked' : 'working' }))
+const herdrCalls = join(cardPanes, 'calls')
+const githubCalls = join(cardPanes, 'github')
+executable('herdr', `echo "$*" >> '${herdrCalls}'
+case "$1 $2" in
+  'agent list') cat '${cardPanes}/list' && test ! -e '${cardPanes}/failed' ;;
+  'agent explain') echo '{"fallback_reason":null}' ;;
+  'agent read') cat '${cardPanes}'/"$3" ;;
+  *) exit 1 ;;
+esac`)
+const previousGh = readFileSync(join(cardBin, 'gh'), 'utf8')
+executable('gh', `echo "$*" >> '${githubCalls}'
+case "$*" in *--include*) printf 'HTTP/2 404\\n\\n{}\\n'; exit 0 ;; esac
+${previousGh}`)
+const atMinute = minute => `2026-12-20T11:${String(minute).padStart(2, '0')}:00Z`
+const printedPoll = (minute, listing, command = cardsAt(atMinute(minute)).projection.watcher) => {
+  save(join(cardPanes, 'clock'), String(Date.parse(atMinute(minute)) / 1000))
+  save(join(cardPanes, 'list'), listing === null ? '{cut' : { result: { agents: listing } })
+  save(herdrCalls, '')
+  save(githubCalls, '')
+  rmSync(join(cardPanes, 'running'), { force: true })
+  const ran = spawnSync('bash', [command.executable, '--iterations', '2', ...command.argv],
+    { cwd: tools, encoding: 'utf8', env: { ...process.env, PATH: cardBin + ':' + process.env.PATH } })
+  assert.equal(ran.status, 0, ran.stderr + ran.stdout)
+  save(stateFile, readFileSync(join(cardPanes, 'running'), 'utf8'))
+  return { ...cardsAt(atMinute(minute)), events: ran.stdout, calls: readFileSync(herdrCalls, 'utf8') }
+}
+rmSync(stateFile)
+planCards([...launchNames, 'quiet'])
+const initial = cardsAt(atMinute(0)).projection
+assert.ok(initial.watcher.argv.includes('lane-712:feat/712:a1:acme/cards:cloud'))
+assert.equal(initial.lanes.find(item => item.lane === 'lane-712').pane_watch.reason, 'no recorded surface')
+for (const name of launchNames) {
+  const { agent, branch, run_id, pane, lane } = surface(name)
+  assert.ok(initial.watcher.argv.includes(`${agent}:${branch}:a1:acme/cards:${cardRepo.root}/runs/${run_id}/lane-report-a1.md:${lane}`))
+  assert.ok(initial.watcher.argv.includes(`${lane}=${pane}`))
+  save(join(cardPanes, pane), name === 'prompted' ? 'Do you want to proceed?' : 'working')
+}
+const firstPoll = printedPoll(0, agents, initial.watcher)
+assert.match(firstPoll.events, /PROMPT herdr-prompted:/)
+assert.match(firstPoll.events, /LANE-STATUS herdr-stalled: seq=1 state=working/)
+assert.match(firstPoll.events, /BRANCH lane-712: absent/)
+save(join(cardPanes, surface('paused').pane), 'Usage limit reached')
+const afterWait = printedPoll(11, agents)
+assert.match(afterWait.events, /STALL herdr-stalled: no pane change for 11m/)
+assert.match(afterWait.events, /USAGE-PAUSED herdr-paused/)
+assert.deepEqual(cardsOnBoard(afterWait.board).map(card => card.title),
+  ['QUESTION · #702 Card prompted', 'STALLED · #701 Card stalled', 'USAGE PAUSED · #707 Card paused'])
+assert.match(afterWait.board, /watcher healthy .*pane not watched: lane-712\n/)
+const knownState = readFileSync(stateFile, 'utf8')
+const [stalledAgent, promptAgent, pausedAgent] = agents
+const pausedSurface = surface('paused')
+planCards(['stalled', 'paused', 'quiet'])
+// A replacement under the same name cannot inherit the old card, even before the next poll.
+save(surfacePath('paused'), { ...pausedSurface, pane: 'w1:pX' })
+assert.deepEqual(cardsAt(atMinute(12)).kinds, ['stalled lane-701'])
+save(surfacePath('paused'), pausedSurface)
+for (const invalid of [[], [{ ...pausedAgent, pane_id: 'w1:pX' }], [{ ...pausedAgent, name: 'other' }],
+  [pausedAgent, { ...pausedAgent, pane_id: 'w1:pY' }], [{ ...pausedAgent, pane_id: undefined }]]) {
+  save(stateFile, knownState)
+  const poll = printedPoll(12, [stalledAgent, ...invalid])
+  assert.deepEqual(poll.kinds, ['stalled lane-701'])
+  assert.match(poll.calls, /agent read w1:p701 /)
+  assert.doesNotMatch(poll.calls, /agent (?:read|explain) (?!w1:p701 )/)
+  assert.match(poll.board, /watcher healthy .*pane not watched: lane-707, lane-712\n/)
+  assert.match(readFileSync(githubCalls, 'utf8'), /--head feat\/707/)
+}
+console.log('Mixed slate board\n' + cardsAt(atMinute(12)).board)
+// A failed shared listing confirms no pane. Both local lanes and the cloud neighbour keep GitHub coverage.
+save(stateFile, knownState)
+const failedList = printedPoll(12, null)
+assert.deepEqual(failedList.kinds, [])
+assert.doesNotMatch(failedList.calls, /agent (?:read|explain)/)
+for (const number of [701, 707, 712]) assert.match(readFileSync(githubCalls, 'utf8'), new RegExp('--head feat/' + number))
+// Even a complete-looking listing is unusable if the command failed.
+save(stateFile, knownState)
+save(join(cardPanes, 'failed'), '')
+const failedCommand = printedPoll(12, agents)
+assert.deepEqual(failedCommand.kinds, [])
+assert.doesNotMatch(failedCommand.calls, /agent (?:read|explain)/)
+rmSync(join(cardPanes, 'failed'))
+// Reject cross-lane, prior attempt and other slate records, including each half of a collision.
+planCards(launchNames)
+for (const change of [{ lane: 'lane-702' }, { nonce: 'previous' }, { slate: 'elsewhere' },
+  { agent: promptAgent.name }, { pane: promptAgent.pane_id }]) {
+  save(stateFile, knownState)
+  save(surfacePath('paused'), { ...pausedSurface, ...change })
+  const collision = 'agent' in change || 'pane' in change
+  const projected = cardsAt(atMinute(13)).projection
+  assert.ok(projected.watcher.argv.includes('lane-707:feat/707:a1:acme/cards:cloud'))
+  assert.equal(projected.watcher.argv.includes('lane-702:feat/702:a1:acme/cards:cloud'), collision)
+  assert.equal(paneOf(projected, 'paused').status, 'missing')
+  const poll = printedPoll(13, agents, projected.watcher)
+  assert.deepEqual(poll.kinds, collision ? ['stalled lane-701'] : ['question lane-702', 'stalled lane-701'])
+  assert.doesNotMatch(poll.calls, /agent (?:read|explain) (?:herdr-paused|w1:p707) /)
+}
+for (const name of launchNames) rmSync(surfacePath(name))
+executable('gh', previousGh)
+pass('resume arms the real watcher for recorded panes only and preserves its neighbours')
 // An ended pull request leaves one thing to do, and Next says it.
 planCards(['cycles'])
 save(stateFile, `TERMINAL\tacme/cards#813\tCLOSED:${cardRepo.baseHead}\t\n`)

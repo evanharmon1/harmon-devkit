@@ -777,10 +777,9 @@ directory: live runs, stages, generations, branches, bound PRs, lane statuses,
 unreconciled reservations, terminal pointer prune candidates, and watcher argv.
 Run it from the conductor checkout (or pass `--repo-root DIR`). Its JSON output
 includes `watcher.argv` for `lane-watch.sh`; review it before re-arming the watcher.
-The recovered watcher observes GitHub and durable lane status without guessing
-lost session names. Reconnect local session supervision explicitly when needed.
-Recovered live lanes preserve bound PR numbers and use each brief's recorded
-local worktree for status head checks, including foreign and unpushed branches.
+A unique matching `surface.json` gives a local spec and `--pane LABEL=PANE_ID`.
+Otherwise `pane_watch` explains the GitHub-only spec. Both preserve PR bindings
+and check status against the brief's worktree, even on foreign, unpushed branches.
 Saved statuses are labelled `current`, `stale`, or `unverifiable` against the
 captured `local_branch_head`; an unavailable local head cannot attest a status.
 Watcher arguments bind the conductor's registry path and immutable kickoff
@@ -894,13 +893,11 @@ the reason, and takes no other fact with it:
   lane that was reactivated for a fix is `working` again). `back-in-draft` is a
   promoted pull request that the watcher read as a draft more than two minutes
   after the promotion: it waits for a live check, not for a merge.
-- `pane`: what the watcher saw in the pane of the lane's current attempt: its
-  stall flag with the threshold that the pane has exceeded, an approval prompt, a reached
-  usage limit. The watcher's state file names the agent, nonce, branch and lane
-  label of each pane it observes (the reader contract at the top of
-  `assets/lane-watch.sh`). The fact is missing while the watcher is not healthy,
-  when no pane is observed for this attempt (a `cloud` spec has none), when the
-  agent is gone, and when the pane last changed before the run started.
+- `pane`: stalls, approval prompts and usage limits for this attempt (see
+  `assets/lane-watch.sh`). Each poll checks the exact agent name and bound pane ID.
+  Without a unique match the agent counts as absent. A healthy watcher's line
+  names lanes without pane observations. For bound panes even an exhausted list
+  read leaves PR and status checks running. Manual specs keep their old behaviour.
 
 The rollup states `watcher_health`: `healthy` with a heartbeat newer than twice
 the watcher's own interval (at least two minutes), else `stale`; `unknown` when
@@ -1813,6 +1810,9 @@ for workspace, tab, pane, and agent primitives:
    `<git-common-dir>/dev-flow-v2/slates/<slate-id>/orchestrator/<run-id>/<attempt-nonce>/`,
    confirm prompt delivery (`--wait --until working`), and begin supervision
    (`assets/lane-watch.sh` / `assets/settle-wait.sh`).
+   At each launch or relaunch, before supervision, write `surface.json` there with
+   `slate`, `run_id`, `nonce`, `lane`, `branch`, `repo` (owner/repo) and the actual
+   Herdr `agent` name and `workspace`, `tab`, `pane` IDs from `herdr agent list`.
 2. **Tabs, panes, and limits:** One named Herdr tab per local PR-owning lane
    is the default; use a pane split for side-by-side helper jobs or
    operator-requested layout overrides, and never create a persistent tab for a

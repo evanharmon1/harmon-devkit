@@ -57,7 +57,7 @@
 #     that runs has this row: its first save writes it, and every way out but a
 #     hard kill removes it. Of two watchers on one file, the one that goes on
 #     writes it again with its next poll.
-#   ATTEMPT <agent> <nonce> <owner/repo>:<branch>:<lane label> <minutes>  whose the
+#   ATTEMPT <agent> <nonce> <owner/repo>:<branch>:<lane label> <minutes> [<pane id>]  whose the
 #     agent's pane rows are, and the stall threshold that the pane has exceeded,
 #     empty without a flag or a known one. Only a lane observed in a pane has it.
 #   PROGRESS <agent>:<nonce> <fingerprint> <epoch of the last change> <flag>  1 is a
@@ -83,7 +83,8 @@ Options:
 
   --brief PATH                    Validated rendered lane brief (repeatable)
   --status-file LABEL=PATH        Explicit status path for a lane label (repeatable)
-  --status-root LABEL=PATH        Recorded local repository for cloud status head checks (repeatable)
+  --status-root LABEL=PATH        Recorded local repository for status head checks (repeatable)
+  --pane LABEL=PANE_ID            Require this Herdr pane for the named local lane (repeatable)
   --pr LABEL=NUMBER               Watch a bound PR instead of discovering by branch (repeatable)
   --state-file PATH               Persist emitted state across restarts
   --slate ID                      Slate ID for heartbeat lifecycle-label audit (or inferred from --state-file .../slates/<id>/...)
@@ -118,6 +119,7 @@ slate_id=
 brief_files=()
 status_files=()
 status_roots=()
+bound_panes=()
 bound_prs=()
 registry="$repo_root/agent-registry.json"
 registry_revision=
@@ -140,7 +142,7 @@ stall_minutes=10
 heartbeat_minutes=15
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    --brief | --status-file | --status-root | --pr | --state-file | --slate | --registry | --registry-revision | --workspace-root | --interval-seconds | --pr-interval-seconds | --timeout-seconds | --degrade-window-seconds | --prompt-reemit-seconds | --stall-minutes | --heartbeat-minutes | --iterations)
+    --brief | --status-file | --status-root | --pane | --pr | --state-file | --slate | --registry | --registry-revision | --workspace-root | --interval-seconds | --pr-interval-seconds | --timeout-seconds | --degrade-window-seconds | --prompt-reemit-seconds | --stall-minutes | --heartbeat-minutes | --iterations)
         [ "$#" -ge 2 ] || {
             usage >&2
             exit 2
@@ -149,6 +151,10 @@ while [ "$#" -gt 0 ]; do
         --brief) brief_files+=("$2") ;;
         --status-file) status_files+=("$2") ;;
         --status-root) status_roots+=("$2") ;;
+        --pane)
+            [[ "$2" =~ ^[A-Za-z0-9_-]+=w[A-Za-z0-9]+:p[A-Za-z0-9]+$ ]] || exit 2
+            bound_panes+=("$2")
+            ;;
         --pr) bound_prs+=("$2") ;;
         --state-file) state_file=$2 ;;
         --slate) slate_id=$2 ;;
@@ -318,6 +324,7 @@ state_delete() {
 }
 
 load_state() {
+    local attempt_detail=$'^[0-9]*(\tw[A-Za-z0-9]+:p[A-Za-z0-9]+)?$'
     [ -n "$state_file" ] && [ -f "$state_file" ] || return 0
     while IFS=$'\t' read -r kind lane value extra detail; do
         case "$kind" in
@@ -326,7 +333,9 @@ load_state() {
         SENTINEL) state_set SENTINEL-PANE "$lane:$value" 1 ;;
         SENTINEL-PANE | SENTINEL-REPORT) state_set "$kind" "$lane:$value" 1 ;;
         ATTEMPT)
-            [[ "$extra" =~ ^[^:]+:[^:]+:[^:]+$ && "$detail" =~ ^[0-9]*$ ]] || continue
+            # read collapses adjacent tabs when there was no stall threshold.
+            [[ "$detail" != w* ]] || detail=$'\t'$detail
+            [[ "$extra" =~ ^[^:]+:[^:]+:[^:]+$ && "$detail" =~ $attempt_detail ]] || continue
             state_set "$kind" "$lane" "$value" "$extra" "$detail"
             ;;
         PROGRESS)
@@ -763,6 +772,11 @@ parse_spec() {
     fi
     [ -z "$remainder" ] || return 1
     lane_label=${lane_label:-$lane}
+    pane_id=
+    for binding in "${bound_panes[@]+"${bound_panes[@]}"}"; do
+        [ "${binding%%=*}" != "$lane_label" ] || pane_id=${binding#*=}
+    done
+    pane_suffix=${pane_id:+$'\t'$pane_id}
     # An open delivery retains both session and PR supervision, even after the
     # implementation deadline. This grants observation, never more work time.
     case "$(state_get OPEN-PR "$lane:$nonce" || true)" in
@@ -849,18 +863,14 @@ observe_lane_status() {
     if [ "$workspace_root_explicit" -eq 1 ]; then
         branch_root="$workspace_root/${repo#*/}"
     fi
-    # Recovered cloud lanes have no session, but their validated brief names
-    # the local repository holding even an unpushed branch. Never borrow the
-    # conductor's same-named branch for a foreign repository.
-    if [ "$extra" = cloud ]; then
-        branch_root=
-        for status_entry in "${status_roots[@]+"${status_roots[@]}"}"; do
-            if [ "${status_entry%%=*}" = "$lane_label" ]; then
-                branch_root=${status_entry#*=}
-            fi
-        done
-        [ -n "$branch_root" ] || return 1
-    fi
+    # Only a local spec without a recorded root can default to the checkout.
+    [ "$extra" != cloud ] || branch_root=
+    for status_entry in "${status_roots[@]+"${status_roots[@]}"}"; do
+        if [ "${status_entry%%=*}" = "$lane_label" ]; then
+            branch_root=${status_entry#*=}
+        fi
+    done
+    [ -n "$branch_root" ] || return 1
     # Explicit paths win, then discover the record directory from a bound brief.
     for status_entry in "${status_files[@]+"${status_files[@]}"}"; do
         if [ "${status_entry%%=*}" = "$lane_label" ]; then
@@ -968,10 +978,13 @@ fallback_approval_request() {
 # The attempt that this agent's pane rows belong to (see the reader contract).
 # A new attempt replaces the row, and with it the threshold of the old one.
 bind_attempt() {
-    local identity="$repo:$branch:$lane_label"
+    local identity="$repo:$branch:$lane_label" detail
+    detail="$(state_get ATTEMPT "$lane" detail || true)"
+    if [[ "$detail" == *$'\t'* ]]; then detail=${detail#*$'\t'}; else detail=; fi
     if [ "$(state_get ATTEMPT "$lane" || true)" != "$nonce" ] ||
-        [ "$(state_get ATTEMPT "$lane" extra || true)" != "$identity" ]; then
-        state_set ATTEMPT "$lane" "$nonce" "$identity"
+        [ "$(state_get ATTEMPT "$lane" extra || true)" != "$identity" ] ||
+        [ "$detail" != "$pane_id" ]; then
+        state_set ATTEMPT "$lane" "$nonce" "$identity" "$pane_suffix"
     fi
 }
 
@@ -1023,9 +1036,9 @@ observe_pane_progress() {
     # A raised flag keeps the threshold on record, whatever this arm uses. Without one (just raised, by an older
     # version, or lost while the pane was not observed) it gets the limit of this arm, once the pane exceeds it.
     if [ "$stalled" != 1 ]; then
-        state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label"
-    elif [ -z "$(state_get ATTEMPT "$lane" detail || true)" ] && [ $((now - changed)) -ge $((stall_minutes * 60)) ]; then
-        state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label" "$stall_minutes"
+        state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label" "$pane_suffix"
+    elif [ "$(state_get ATTEMPT "$lane" detail || true)" = "$pane_suffix" ] && [ $((now - changed)) -ge $((stall_minutes * 60)) ]; then
+        state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label" "$stall_minutes$pane_suffix"
     fi
 }
 
@@ -1531,7 +1544,7 @@ while true; do
             [ "$deadline_applies" -eq 0 ] || [ "$now" -lt "$deadline" ] || continue
         fi
         active_specs=$((active_specs + 1))
-        if [ -z "$extra" ] && [ "$herdr_list_retired" -eq 1 ]; then
+        if [ -z "$extra" ] && [ -z "$pane_id" ] && [ "$herdr_list_retired" -eq 1 ]; then
             observation_failed "Herdr agent list observation failed"
             active_specs=$((active_specs - 1))
             continue
@@ -1539,7 +1552,7 @@ while true; do
         progress_key="$lane:$nonce"
         agent_state=cloud
         if [ -z "$extra" ]; then
-            bind_attempt
+            [ -n "$pane_id" ] || bind_attempt
             agent_state=unknown
             pane_available=0
             pane_visible=
@@ -1556,11 +1569,12 @@ while true; do
                 # one well-formed entry is the listing, and anything else
                 # (a duplicate name, a status that is not a single-line token)
                 # is malformed, never a pick.
-                if listed_state="$(jq -er --arg lane "$lane" '
+                if listed_state="$(jq -er --arg lane "$lane" --arg pane "$pane_id" '
                       [.result.agents[] | select(.name == $lane)]
-                      | if length == 0 then ""
+                      | if length == 0 or ($pane != "" and (length != 1 or .[0].pane_id != $pane)) then ""
                         elif length == 1 and (.[0].agent_status | type == "string" and test("\\A[A-Za-z0-9_-]+\\z"))
                         then .[0].agent_status
+                        elif $pane != "" then ""
                         else error("malformed") end
                     ' <<<"$agents" 2>/dev/null)"; then
                     herdr_episode_recover "$lane:HERDR-ENTRY" read-succeeded
@@ -1579,8 +1593,14 @@ while true; do
                         }
                 fi
             fi
+            # Unconfirmed bindings follow the absent path, even during list backoff.
+            if [ -n "$pane_id" ] && [ "$agents_available" -eq 0 ]; then
+                agents_available=1
+                listed_state=
+            fi
             if [ "$agents_available" -eq 1 ]; then
                 if [ -z "$listed_state" ]; then
+                    [ -z "$pane_id" ] || state_delete ATTEMPT "$lane"
                     # A successful list is authoritative about disappearance,
                     # regardless of what a pane or explain call would report.
                     agent_state=absent
@@ -1595,7 +1615,7 @@ while true; do
             elif [ "$agents_available" -eq 0 ] || [ -n "$listed_state" ]; then
                 now="$(date -u +%s)"
                 if observation_ready "$lane:HERDR-VISIBLE"; then
-                    if pane_visible="$(bounded "$timeout_seconds" herdr agent read "$lane" --source visible --lines 80)"; then
+                    if pane_visible="$(bounded "$timeout_seconds" herdr agent read "${pane_id:-$lane}" --source visible --lines 80)"; then
                         herdr_episode_recover "$lane:HERDR-VISIBLE" read-succeeded
                         pane_available=1
                     else
@@ -1616,7 +1636,7 @@ while true; do
             if [ "$agents_available" -eq 1 ] && [ -n "$listed_state" ]; then
                 now="$(date -u +%s)"
                 if observation_ready "$lane:HERDR-EXPLAIN"; then
-                    if explanation="$(bounded "$timeout_seconds" herdr agent explain "$lane" --json)" &&
+                    if explanation="$(bounded "$timeout_seconds" herdr agent explain "${pane_id:-$lane}" --json)" &&
                         jq -e 'type == "object" and has("fallback_reason") and (.fallback_reason == null or (.fallback_reason | type == "string"))' >/dev/null 2>&1 <<<"$explanation"; then
                         herdr_episode_recover "$lane:HERDR-EXPLAIN" read-succeeded
                         explain_available=1
@@ -1704,7 +1724,7 @@ while true; do
                 pane_recent=
                 now="$(date -u +%s)"
                 if observation_ready "$lane:HERDR-RECENT"; then
-                    if pane_recent="$(bounded "$timeout_seconds" herdr agent read "$lane" --source recent-unwrapped --lines 80)"; then
+                    if pane_recent="$(bounded "$timeout_seconds" herdr agent read "${pane_id:-$lane}" --source recent-unwrapped --lines 80)"; then
                         herdr_episode_recover "$lane:HERDR-RECENT" read-succeeded
                         sentinel="$(terminal_sentinel "$lane_label" "$nonce" <<<"$pane_recent")"
                         [ -z "$sentinel" ] || pane_only=1
@@ -1755,7 +1775,8 @@ while true; do
                 fi
                 pane_terminal="$(terminal_sentinel "$lane_label" "$nonce" <<<"$pane_visible")"
                 now="$(date -u +%s)"
-                observe_pane_progress "$progress_key" "$pane_visible" "$metadata" "${sentinel:-$pane_terminal}"
+                [ -z "$pane_id" ] || bind_attempt
+                observe_pane_progress "$progress_key" "$pane_visible" "$metadata$pane_suffix" "${sentinel:-$pane_terminal}"
                 if tail -n 8 <<<"$pane_visible" | grep -F 'Usage limit reached' >/dev/null; then
                     if [ "$(state_get USAGE "$lane" || printf 0)" -eq 0 ]; then
                         state_set USAGE "$lane" 1
