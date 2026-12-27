@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.87.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.86.0...v0.87.0) (2026-12-27)
+
+
+### Features
+
+* **dev-flow-support:** flag edits that can weaken a gate ([#2644](https://github.com/evanharmon1/harmon-devkit/issues/2644)) ([ca4d0b0](https://github.com/evanharmon1/harmon-devkit/commit/ca4d0b05f7806cc2534e858a43f1d64f7bcb296c))
+* **devflow-policy:** resolve the batch table and its limits in schema version 3 ([#2610](https://github.com/evanharmon1/harmon-devkit/issues/2610)) ([897ca0a](https://github.com/evanharmon1/harmon-devkit/commit/897ca0afcdf0bde2caec2dc1eb57fd1f91a569fa))
+* **devflow-policy:** resolve the gate cadence, cost and reuse tables of schema version 3 ([#2589](https://github.com/evanharmon1/harmon-devkit/issues/2589)) ([d1133b9](https://github.com/evanharmon1/harmon-devkit/commit/d1133b9193fdbd453ec0efe56f2077753ed71e1e))
+* **gate-runner:** admit a heavy gate only when the machine has room for it ([#2608](https://github.com/evanharmon1/harmon-devkit/issues/2608)) ([e58ce30](https://github.com/evanharmon1/harmon-devkit/commit/e58ce308262aa2bbf54927dfef6b753390f48075))
+* **gate-runner:** start full gates through the runner, within the issue and slate limits ([#2629](https://github.com/evanharmon1/harmon-devkit/issues/2629)) ([d773d36](https://github.com/evanharmon1/harmon-devkit/commit/d773d36c375fa20453000ec59894266a4221a439))
+* **orchestrate:** bring back the board's attention cards and watcher health from stated sources ([#2591](https://github.com/evanharmon1/harmon-devkit/issues/2591)) ([fc8550f](https://github.com/evanharmon1/harmon-devkit/commit/fc8550f1ec03e2fde25384ad516d999944526f1d))
+* **review:** run CodeRabbit locally over exactly the scope of the round ([#2630](https://github.com/evanharmon1/harmon-devkit/issues/2630)) ([338771f](https://github.com/evanharmon1/harmon-devkit/commit/338771f17e7ecab81a0dbdfe29330701aa30b4dc))
+
+
+### Bug Fixes
+
+* **dev-flow-support:** check a run's added finders against the registry before an exit ([#2626](https://github.com/evanharmon1/harmon-devkit/issues/2626)) ([1380b06](https://github.com/evanharmon1/harmon-devkit/commit/1380b06e533a37c7578b4dbbd59495d66b314421))
+* **dev-flow-support:** keep an issue's derived tier when a rigor is chosen ([#2647](https://github.com/evanharmon1/harmon-devkit/issues/2647)) ([c6cc491](https://github.com/evanharmon1/harmon-devkit/commit/c6cc491f6a21eb627a500f423d415d7454a0a2f7))
+* **dev-flow-support:** refuse linked files in a --closure and cover every reader layout ([#2619](https://github.com/evanharmon1/harmon-devkit/issues/2619)) ([e01b10f](https://github.com/evanharmon1/harmon-devkit/commit/e01b10f3a4ab646bfb489894938e4dd6021ec932))
+* **dev-flow-support:** settle finding origins for moved submodules and files without a text diff ([#2588](https://github.com/evanharmon1/harmon-devkit/issues/2588)) ([9e68eec](https://github.com/evanharmon1/harmon-devkit/commit/9e68eecb946866f4cc9b1cb91501c53d453b4f0b))
+* **devflow-policy:** refuse malformed policy input and keep recorded policies readable ([#2634](https://github.com/evanharmon1/harmon-devkit/issues/2634)) ([a6d07b9](https://github.com/evanharmon1/harmon-devkit/commit/a6d07b9da29cc9c876b5a05dd4d2a37727b17b69))
+* **integrate:** hold the handoff check when a PR lacks the run's rendered policy disclosure ([#2621](https://github.com/evanharmon1/harmon-devkit/issues/2621)) ([96e9bf7](https://github.com/evanharmon1/harmon-devkit/commit/96e9bf71c60c41dcb128fbf55654c01554e44677))
+* **integrate:** keep a with-push pass going when one reviewer refuses or CI settles late ([#2616](https://github.com/evanharmon1/harmon-devkit/issues/2616)) ([8e975aa](https://github.com/evanharmon1/harmon-devkit/commit/8e975aace015fc1125fa9aa7e9fa1455a53368ba))
+* **integrate:** keep declared bot status text out of the readiness fingerprint ([#2632](https://github.com/evanharmon1/harmon-devkit/issues/2632)) ([c37ebff](https://github.com/evanharmon1/harmon-devkit/commit/c37ebff0b721de9949fa67adab79fc3f1981706e))
+* **orchestrate:** settle the status board's deferred findings on state, links and text ([#2606](https://github.com/evanharmon1/harmon-devkit/issues/2606)) ([73c7b2d](https://github.com/evanharmon1/harmon-devkit/commit/73c7b2df9607fa955daebadc72792c137ad19ca5))
+* **review:** judge a change to the exit engine only with the merge base's own tools ([#2612](https://github.com/evanharmon1/harmon-devkit/issues/2612)) ([434ef8a](https://github.com/evanharmon1/harmon-devkit/commit/434ef8a7d67fd1920751471fbdfaf6a32c9fab6a))
+* **review:** refuse a finder pass when the working tree changed while it ran ([#2618](https://github.com/evanharmon1/harmon-devkit/issues/2618)) ([f26f14c](https://github.com/evanharmon1/harmon-devkit/commit/f26f14cf75f8059cf3b692a885b0d4155b2c7293))
+* **round-push:** follow the full-gate budget without asking the operator ([#2645](https://github.com/evanharmon1/harmon-devkit/issues/2645)) ([6603e60](https://github.com/evanharmon1/harmon-devkit/commit/6603e60b1344c4811f5c532763f196b7130dfb6c))
+* **template:** apply harmon-init v5.27.0 ([#2603](https://github.com/evanharmon1/harmon-devkit/issues/2603)) ([39a9895](https://github.com/evanharmon1/harmon-devkit/commit/39a9895a7e2bc36c937f2cb72e9a5c8d69e208eb))
+* **tests:** ask the gate runner's status again while another gate decides ([#2648](https://github.com/evanharmon1/harmon-devkit/issues/2648)) ([af00585](https://github.com/evanharmon1/harmon-devkit/commit/af0058586997e0126388f786999c39dfb90bd6fe))
+* **tests:** run the handoff driver's test cases side by side ([#2646](https://github.com/evanharmon1/harmon-devkit/issues/2646)) ([238c2e0](https://github.com/evanharmon1/harmon-devkit/commit/238c2e0b4038124f352e63feae1363a3760e95c0))
+
 ## [0.86.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.85.0...v0.86.0) (2026-12-24)
 
 

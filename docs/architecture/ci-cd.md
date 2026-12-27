@@ -52,7 +52,10 @@ scheduling only.
 
 ## Workflows
 
-- `build.yml` — on push/PR to `main`: changes, check, repo-guards, devcontainer-permissions, the native test-contracts/test-helpers/test-skills jobs, security, then the aggregate **`verify`** job. Security always runs gitleaks + dependency audit + Semgrep CE SAST.
+- `build.yml` runs changes, check, repo-guards, devcontainer-permissions,
+  test-contracts, test-helpers, the three skills jobs and security on pushes
+  and PRs to `main`. The **`verify`** job checks each result by name.
+  Security always runs gitleaks + dependency audit + Semgrep CE SAST.
   It also runs for pull requests into, and pushes to, `batch/**`; those runs
   report the aggregate as **`verify-batch`** instead of `verify`. See "Batch
   branches in CI" in [devflow.md](../guides/devflow.md).
@@ -66,11 +69,15 @@ scheduling only.
   head before merge, which arrives as a `synchronize`.
   **One list, not two**: `repo-guards` runs `task ci:repo-guards`, which
   calls the instruction audit and `test:suite`. This skills source preserves its
-  native dogfood links and omits consumer `verify:skills` checks. The three
-  project test jobs each run their matching Taskfile group. Local `task test`
-  combines those groups with the shared project tests that CI runs in
-  `repo-guards`. The parity guard checks for missing groups and duplicate
-  ownership. The `check` job also runs project validation.
+  native dogfood links and omits consumer `verify:skills` checks. Local
+  `task test` includes the shared tests that CI runs in `repo-guards`.
+  The `check` job also runs project validation.
+  Local `task test:project:skills` retains one flat dependency list.
+  In CI, `test-skills` runs the tooling group alone, `test-skills-records`
+  runs the four longest remaining groups together, and `test-skills-support`
+  runs the rest. When adding a group, list it locally and in exactly one
+  `test:project:skills:<suffix>` target. The parity guard compares the lists.
+  Use each job's group timings in the step summary to rebalance them.
   The suite is the Taskfile's one list of `test:*` guards shared with local
   `verify`. `task test:verify-ci-parity` remains a separate workflow step,
   outside the aggregate it guards: it fails if the workflow drops the

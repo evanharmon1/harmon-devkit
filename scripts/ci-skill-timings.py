@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Stream a `task --verbose` run through unchanged and time each task (harmon-devkit#2358).
 
-The Build workflow's test-skills job runs
+Each Build skills job invokes its own aggregate, for example
 
-    task test:project:skills --verbose 2>&1 | python3 -u scripts/ci-skill-timings.py
+    task test:project:skills:tooling --verbose 2>&1 | python3 -u scripts/ci-skill-timings.py
 
 under `shell: bash` (GitHub runs it with `-eo pipefail`), so the job still fails
 exactly when the task fails: this filter never decides the exit status. Every

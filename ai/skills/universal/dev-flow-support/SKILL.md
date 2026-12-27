@@ -197,10 +197,13 @@ push owes, and on a clean tree. (A change that is documentation as a whole owes
 - In any other case: stop and ask the operator.
 
 A push through `review/assets/push-fix-round.sh` follows this rule by itself. Its
-broker runs the full gate or `round_docs`, and the secret scan, so the worker who
-made the fix runs only the targeted tests. Those, required CI and the pull request
-body it cannot check: they stay with whoever pushes. Where it refuses, it names the
-way out.
+broker runs the full gate or `round_docs`, the targeted tests that the push names
+with `--fix-test`, and the secret scan. The fixer names the narrowest target that
+shows the fix and does not run it once more by hand right before the push. The
+broker cannot tell whether that target tests the fix; that, required CI and the
+pull request body stay with whoever pushes. A merge base whose broker does not know
+`--fix-test` is refused: bring the branch up to date, or run the tests yourself and
+push without the option. Where the broker refuses, it names the way out.
 
 The rules of the runner itself (the attempt files, the deadline of a hold, the
 slots, and the way out when a file is damaged) are in harmon-devkit's
