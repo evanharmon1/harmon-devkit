@@ -25,6 +25,14 @@ gitleaks_config_src="${repo_root}/.gitleaks.toml"
 test_tmp="$(mktemp -d -t round-push-test-XXXXXX)"
 trap 'rm -rf "$test_tmp"' EXIT
 
+# The broker's scan of this repository's own tree, beside the cases: it takes
+# about 20 seconds, and its result is read at the end. task security:secrets
+# reads only the history, so nothing else notices a file for which the broker
+# would refuse every push.
+(cd "$repo_root" && exec env -u GITHUB_STEP_SUMMARY "$gitleaks_scan_src" --config "$gitleaks_config_src" --range HEAD..HEAD) \
+    >"${test_tmp}/own-tree.log" 2>&1 &
+own_tree_scan=$!
+
 export GIT_CONFIG_GLOBAL="${test_tmp}/gitconfig"
 # Config injected through the environment outranks every file, so isolating the
 # global file alone is not isolation: a host that sets
@@ -2905,5 +2913,9 @@ for owner_limit in budget ceiling unreadable; do
         ;;
     esac
 done
+
+echo "  -> the broker's scan passes on this repository's own tree"
+wait "$own_tree_scan" ||
+    fail "the broker's scan refuses this repository's own tree, so every push: $(tail -n 3 "${test_tmp}/own-tree.log"); gitleaks detect --no-git --redact --verbose --source . names the line"
 
 echo "round-push helper: PASS"
