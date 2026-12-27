@@ -1069,10 +1069,49 @@ checkPane('manual row for a different recorded agent', () => {
   assert.deepEqual(seen.kinds, ['question lane-702', 'stalled lane-701'])
   assert.equal(paneOf(seen.projection, 'paused').status, 'missing')
 })
-checkPane('manual re-arm preserves a bound stall and its original threshold', () => {
-  watchAt(atMinute(12), { specs: [specOf('stalled')], panes: { stalled: 'working' }, options: ['--stall-minutes', '60'] })
-  assert.match(currentRows(), /^ATTEMPT\therdr-stalled\t.*\t10\tw1:p701$/m)
-  assert.equal(paneOf(cardsAt(atMinute(12)).projection, 'stalled').stalled.threshold_minutes, 10)
+save(join(cardPanes, stalledAgent.name), 'working')
+const armStall = (minute, bound, limit) => printedPoll(minute, [stalledAgent], {
+  executable: initial.watcher.executable,
+  argv: ['--state-file', stateFile, '--registry', join(cardRepo.repo, 'agent-registry.json'), '--stall-minutes', String(limit),
+    ...(bound ? ['--pane', 'lane-701=w1:p701'] : []), '2099-01-01T00:00:00Z', specOf('stalled')]
+})
+const assertStall = (poll, bound, threshold) => {
+  assert.ok(poll.kinds.includes('stalled lane-701'), poll.board)
+  assert.equal(paneOf(poll.projection, 'stalled').stalled.threshold_minutes, threshold)
+  assert.deepEqual(currentRows().match(/^ATTEMPT\therdr-stalled\t.*$/m)[0].split('\t').slice(4),
+    bound ? [String(threshold), 'w1:p701'] : [String(threshold)])
+}
+for (const first of [true, false]) for (const second of [true, false]) {
+  checkPane('stall across watcher bindings ' + [first, second], () => {
+    rmSync(stateFile)
+    armStall(0, first, 10)
+    const raised = armStall(11, second, 10)
+    assert.match(raised.events, /STALL herdr-stalled:/)
+    assertStall(raised, second, 10)
+    const retained = armStall(12, first, 60)
+    assert.doesNotMatch(retained.events, /STALL herdr-stalled:/)
+    assertStall(retained, first, 10)
+    save(stateFile, currentRows().replace(/^(ATTEMPT\therdr-stalled\t[^\t]+\t[^\t]+\t)10/m, '$1'))
+    assertStall(armStall(13, second, 30), second, 30)
+  })
+}
+checkPane('gone for one poll then back with identical text on new panes', () => {
+  const gone = printedPoll(12, [stalledAgent])
+  assert.equal(gone.events.match(/^AGENT herdr-(paused|prompted): .* -> absent$/gm)?.length, 2)
+  const replacements = [promptAgent, pausedAgent].map(agent => ({ ...agent, pane_id: agent.pane_id + 'R' }))
+  for (const [index, name] of ['prompted', 'paused'].entries()) {
+    const pane = replacements[index].pane_id
+    save(surfacePath(name), { ...surface(name), pane })
+    save(join(cardPanes, pane), readFileSync(join(cardPanes, surface(name).pane), 'utf8'))
+  }
+  const returned = printedPoll(13, [stalledAgent, ...replacements])
+  for (const name of ['prompted', 'paused']) save(surfacePath(name), surface(name))
+  assert.match(returned.events, /AGENT herdr-paused: absent -> working/)
+  assert.match(returned.events, /AGENT herdr-prompted: absent -> blocked/)
+  assert.match(returned.events, /USAGE-PAUSED herdr-paused/)
+  assert.match(returned.events, /PROMPT herdr-prompted:/)
+  for (const name of ['prompted', 'paused']) assert.equal(paneOf(returned.projection, name).changed_at, atMinute(13))
+  assert.deepEqual(returned.kinds, afterWait.kinds)
 })
 checkPane('repository case in ATTEMPT', () => {
   save(stateFile, knownState.replaceAll('acme/cards:', 'Acme/Cards:'))

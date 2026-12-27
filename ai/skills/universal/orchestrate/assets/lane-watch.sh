@@ -983,9 +983,11 @@ fallback_approval_request() {
 bind_attempt() {
     local identity="$repo:$branch:$lane_label" detail row
     detail="$(state_get ATTEMPT "$lane" detail || true)"
+    local threshold=${detail%%$'\t'*}
     if [[ "$detail" == *$'\t'* ]]; then detail=${detail#*$'\t'}; else detail=; fi
-    if [[ $detail && $pane_id && $detail != "$pane_id" ]]; then
+    if [[ ${1:-} == gone || ($detail && $pane_id && $detail != "$pane_id") ]]; then
         for ((row = state_count - 1; row >= 0; row--)); do
+            [[ ${1:-} == gone && ${state_kinds[$row]} == AGENT ]] && continue
             case "${state_kinds[$row]}:${state_keys[$row]}" in
             AGENT:"$lane" | USAGE:"$lane" | PROMPT:"$progress_key" | PROGRESS:"$progress_key" | METADATA:"$progress_key" | SENTINEL-PANE:"$lane":* | DEGRADE:"$lane":HERDR-*) state_delete "${state_kinds[$row]}" "${state_keys[$row]}" ;;
             esac
@@ -993,8 +995,10 @@ bind_attempt() {
     fi
     if [ "$(state_get ATTEMPT "$lane" || true)" != "$nonce" ] ||
         [ "$(state_get ATTEMPT "$lane" extra || true)" != "$identity" ] ||
-        [[ $pane_id && $detail != "$pane_id" ]]; then
+        [ "$(state_get PROGRESS "$progress_key" detail || true)" != 1 ]; then
         state_set ATTEMPT "$lane" "$nonce" "$identity" "$pane_suffix"
+    else
+        state_set ATTEMPT "$lane" "$nonce" "$identity" "${threshold:-$stall_minutes}$pane_suffix"
     fi
 }
 
@@ -1043,13 +1047,7 @@ observe_pane_progress() {
         persist_state
     fi
     state_set PROGRESS "$key" "$fingerprint" "$changed" "$stalled"
-    # A raised flag keeps the threshold on record, whatever this arm uses. Without one (just raised, by an older
-    # version, or lost while the pane was not observed) it gets the limit of this arm, once the pane exceeds it.
-    if [ "$stalled" != 1 ]; then
-        state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label" "$pane_suffix"
-    elif [ "$(state_get ATTEMPT "$lane" detail || true)" = "$pane_suffix" ] && [ $((now - changed)) -ge $((stall_minutes * 60)) ]; then
-        state_set ATTEMPT "$lane" "$nonce" "$repo:$branch:$lane_label" "$stall_minutes$pane_suffix"
-    fi
+    bind_attempt
 }
 
 observe_prompt() {
@@ -1612,6 +1610,7 @@ while true; do
             fi
             if [ "$agents_available" -eq 1 ]; then
                 if [ -z "$listed_state" ]; then
+                    [ -z "$pane_id" ] || bind_attempt gone
                     [ -z "$pane_id" ] || state_delete ATTEMPT "$lane"
                     # A successful list is authoritative about disappearance,
                     # regardless of what a pane or explain call would report.
