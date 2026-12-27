@@ -285,10 +285,11 @@ to each tool's own convention (`Taskfile.yml`, `.yamllint.yml`; GitHub Actions
 accepts either). Never rename a tool's file to homogenize extensions across the
 repo. Severity: **none** (listed only so audits don't wrongly raise it).
 
-**F. Duplicate / `-max` Claude workflows to consolidate.** Standard set is exactly
-three: `claude-plan.yml`, `claude-implement.yml`, `claude-review.yml`. Old repos
+**F. Duplicate / `-max` Claude workflows to consolidate.** Standard set is
+`claude-plan.yml` and `claude-implement.yml`, plus `claude-review.yml` (from
+harmon-init v5.16.0 on, only when `use_claude_review=true`). Old repos
 carry duplicates like `claude-review-max.yml` / `claude-implement-max.yml`. Fix:
-delete the `-max` duplicates, keep the three canonical workflows. Severity:
+delete the `-max` duplicates, keep the canonical workflows. Severity:
 **should** (blocker if a duplicate fires redundant/conflicting automation).
 
 **G. CodeQL selection drift.** The template ships a CodeQL workflow only when
