@@ -2745,11 +2745,13 @@ echo "  -> a merge base whose broker cannot count: a run without a limit pushes 
 # on full gates is what the gate runner beside the owner command reads from
 # the run's record.
 ln -s "$asset_dir/../../dev-flow-support" "$owner_tools/dev-flow-support"
-export OLD_BROKER_ARGS="$test_tmp/old-broker.args"
+export OLD_BROKER_ARGS="$test_tmp/old-broker.args" OLD_BROKER_REAL="$helper"
 owner_old_broker() {
     cat >ai/skills/universal/review/assets/round-push.sh <<'EOF'
 #!/usr/bin/env bash
-# Stands in for a broker that starts the gate itself.
+# Stands in for a broker that starts the gate itself. It answers preflight, so
+# that the arguments it keeps are those of the push.
+[ "$1" != preflight ] || exec "$OLD_BROKER_REAL" "$@"
 printf '%s\n' "$@" >"$OLD_BROKER_ARGS"
 exit 3
 EOF
@@ -2760,7 +2762,7 @@ commit_on "$root/work" 'test: owner change' code.sh 'echo one' >/dev/null
 owner_rc=0
 owner_push old-1 --spent-budget-permission "the maintainer said so" --fix-test fixture-test >"$test_tmp/owner-old.log" 2>&1 || owner_rc=$?
 [ "$owner_rc" -ne 0 ] || fail 'the stand-in broker was expected to refuse'
-[ -s "$OLD_BROKER_ARGS" ] || fail "the merge base's broker did not run: $(cat "$test_tmp/owner-old.log")"
+[ "$(head -n 1 "$OLD_BROKER_ARGS")" = push ] || fail "the merge base's broker did not run: $(cat "$test_tmp/owner-old.log")"
 if grep -qE -- '^--(gate-runner-script|run-record|spent-budget-permission|fix-test)$' "$OLD_BROKER_ARGS"; then
     fail "a broker from before the gate runner was handed its options: $(tr '\n' ' ' <"$OLD_BROKER_ARGS")"
 fi
