@@ -88,6 +88,8 @@ if [ "${ROUND_PUSH_TEST_UNTERMINATED_PATHS:-0}" = 1 ]; then
         fi
     done
 fi
+# Every git call, for the case that asks what runs before the push.
+[ -z "${ORDER_LOG:-}" ] || printf 'git %s\n' "$*" >>"$ORDER_LOG"
 # What another runner does while the broker reads the remote branch (gitleaks
 # calls ls-remote too, without a branch), and a base check that git cannot answer.
 case " $* " in
@@ -1924,6 +1926,41 @@ if command -v flock >/dev/null 2>&1; then
         fail "a push was not refused though the attempts changed while its lighter gate ran: $err"
     [ "$(gates_run)" = "verify check check check " ] || fail "the case of the changed attempts ran '$(gates_run)'"
     [ "$(remote_main)" = "$first_sha" ] || fail "a push landed though the attempts changed while its lighter gate ran"
+
+    echo "  -> a lighter gate that changes the runner's copy, or a file it imports, refuses the push before that copy runs"
+    budget_fixture runner-after-gate
+    record="$(run_record run-a 1)"
+    first_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
+    lane_gate "$record"
+    runner_dir="$(dirname "${scan_args[5]}")"
+    for member in gate-runner.mjs lib/gate-ledger.mjs devflow-policy.mjs lib/toml-lite.mjs; do
+        cp "${runner_dir}/${member}" "${test_tmp}/member.saved"
+        # The changed copy leaves a mark when it runs.
+        DURING_CHECK="printf '%s\\n' 'import { writeFileSync as mark } from \"node:fs\"; mark(\"${test_tmp}/changed-copy-ran\", \"\");' >>'${runner_dir}/${member}'" \
+            push_counted "$first_sha" absent --run-record "$record"
+        assert_rc 3
+        printf '%s' "$err" | grep -F "${member} does not match" >/dev/null || fail "a ${member} that the lighter gate changed was not refused: $err"
+        [ ! -e "${test_tmp}/changed-copy-ran" ] || fail "the ${member} that the lighter gate changed ran"
+        [ "$(remote_main)" = absent ] || fail "a push landed after the lighter gate changed ${member}"
+        cp "${test_tmp}/member.saved" "${runner_dir}/${member}"
+    done
+
+    echo "  -> between the check of the destination and the push, only git runs"
+    mkdir -p "${test_tmp}/ordered"
+    for tool in node jq task gitleaks; do
+        printf '#!/usr/bin/env bash\nprintf "%%s\\n" "%s $*" >>"$ORDER_LOG"\nexec %q "$@"\n' "$tool" "$(command -v "$tool")" >"${test_tmp}/ordered/${tool}"
+        chmod +x "${test_tmp}/ordered/${tool}"
+    done
+    rm -f "${test_tmp}/order.log"
+    ORDER_LOG="${test_tmp}/order.log" PATH="${test_tmp}/ordered:$PATH" push_counted "$first_sha" absent --run-record "$record"
+    assert_rc 0
+    [ "$(remote_main)" = "$first_sha" ] || fail "the push whose order is read did not land"
+    [ "$(grep -c '^node .*gate-runner.mjs status ' "${test_tmp}/order.log")" -eq 2 ] || fail "the attempts were not read twice: $(cat "${test_tmp}/order.log")"
+    # From the last read of the destination up to the push.
+    awk '/^git (.* )?remote get-url --push / { kept = ""; seen = 1; next } /^git (.* )?push / { exit } seen { kept = kept $0 "\n" } END { printf "%s", kept }' \
+        "${test_tmp}/order.log" >"${test_tmp}/order.last"
+    [ -s "${test_tmp}/order.last" ] || fail "the transport settings were not read between the destination and the push"
+    if grep -v '^git ' "${test_tmp}/order.last"; then fail "something else than git runs between the check of the destination and the push"; fi
 
     echo "  -> a gate that ended 0 without a green attempt does not pass, and the broker repeats the runner's reason"
     budget_fixture not-green

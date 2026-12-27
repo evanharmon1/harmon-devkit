@@ -824,6 +824,25 @@ verify_scanner_closure() {
     verify_closure_gitleaksignore
 }
 
+# Verifies the policy reader and the gate runner (harmon-devkit#2541) with what
+# they import: a branch may not supply the program that admits and counts its
+# own gate. Node resolves an import relative to the importing file, so each file
+# is checked against the directory at --closure-base that the canonical path
+# resolved to, and the runner has to sit beside the reader. push runs this twice
+# too: before any of them runs, and again before the runner's second look,
+# because a gate has run the branch's code in between.
+verify_runner_closure() {
+    local dir canonical
+    dir="$(dirname "$devflow_policy_script")"
+    canonical="$(dirname "$devflow_policy_canonical")"
+    verify_closure_member "$devflow_policy_script" "$devflow_policy_canonical"
+    verify_closure_member "${dir}/lib/toml-lite.mjs" "${canonical}/lib/toml-lite.mjs"
+    verify_closure_member "$gate_runner_script" "${canonical}/gate-runner.mjs"
+    verify_closure_member "${dir}/lib/gate-ledger.mjs" "${canonical}/lib/gate-ledger.mjs"
+    [ "$(cd "$(dirname "$gate_runner_script")" 2>/dev/null && pwd -P)" = "$(cd "$(dirname "$devflow_policy_script")" && pwd -P)" ] ||
+        refuse "--gate-runner-script is not beside --devflow-policy-script, so the reader it imports is not the verified one"
+}
+
 # ---------------------------------------------------------------------------
 # Shared push-url / remote-head helpers, unchanged from the gauntlet helper.
 # ---------------------------------------------------------------------------
@@ -1194,23 +1213,7 @@ devflow_policy_canonical="$(resolve_closure_canonical \
     ".agents/skills/dev-flow-support/assets/devflow-policy.mjs" \
     "scripts/devflow-policy.mjs")" ||
     refuse "--closure-base (${closure_base}) carries devflow-policy.mjs at none of the known canonical paths (ai/skills/universal/dev-flow-support/assets/, .claude/skills/dev-flow-support/assets/, .agents/skills/dev-flow-support/assets/, scripts/) — its provenance cannot be verified"
-verify_closure_member "$devflow_policy_script" "$devflow_policy_canonical"
-# toml-lite.mjs is derived from whichever canonical path resolved, on BOTH
-# sides: Node resolves the import relative to the entrypoint's own directory,
-# so the closure blob it is checked against must come from the matching
-# directory at --closure-base rather than a fixed `scripts/lib/` guess.
-verify_closure_member "$(dirname "$devflow_policy_script")/lib/toml-lite.mjs" \
-    "$(dirname "$devflow_policy_canonical")/lib/toml-lite.mjs"
-# The gate runner (harmon-devkit#2541) is the merge base's copy too: a branch
-# may not supply the program that admits and counts its own gate. It imports
-# the policy reader and its own library by relative path, so it has to sit
-# beside the reader that was verified just above, and both files are checked
-# against that same directory at --closure-base.
-[ "$(cd "$(dirname "$gate_runner_script")" 2>/dev/null && pwd -P)" = "$(cd "$(dirname "$devflow_policy_script")" && pwd -P)" ] ||
-    refuse "--gate-runner-script is not beside --devflow-policy-script, so the reader it imports is not the verified one"
-verify_closure_member "$gate_runner_script" "$(dirname "$devflow_policy_canonical")/gate-runner.mjs"
-verify_closure_member "$(dirname "$gate_runner_script")/lib/gate-ledger.mjs" \
-    "$(dirname "$devflow_policy_canonical")/lib/gate-ledger.mjs"
+verify_runner_closure
 [ -z "$registry" ] || verify_closure_member "$registry" "agent-registry.json"
 rm -f "$closure_verify_tmp"
 
@@ -1426,6 +1429,23 @@ else
     lease="--force-with-lease=refs/heads/${branch}:"
 fi
 
+# The lighter gate was allowed for the attempts as they were read above. They
+# are read again after everything that takes time: another attempt ends it. The
+# lighter gate ran the branch's code and the runner's copy lies outside the
+# worktree, so the runner is verified again first, like the scanner above. And
+# it runs before the destination check below: after that check only git runs, so
+# nothing that a gate could have changed can still redirect the push.
+if [ -n "$light_evidence" ]; then
+    closure_verify_tmp="$(mktemp)"
+    trap 'rm -f "$closure_verify_tmp"' EXIT
+    verify_runner_closure
+    rm -f "$closure_verify_tmp"
+    attempts_now="$(node "$gate_runner_script" status --record "$run_record" --json)" ||
+        refuse "the full gate attempts of this run could not be read again after the lighter gate"
+    [ "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts_now")" = "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts")" ] ||
+        refuse "${issue}: the attempts changed since the lighter gate was allowed ($(jq -r '.reason' <<<"$attempts_now")); push again for the attempts as they are now"
+fi
+
 # Push to the destination and transport settings validated BEFORE the
 # gate ran (captured above as $gated_push_url/$transport_before), never a
 # fresh
@@ -1457,15 +1477,6 @@ resolve_push_url
     refuse "the push destination changed since it was validated (was ${gated_push_url}, now ${push_url}); reconcile before pushing"
 [ "$(transport_fingerprint "$push_url")" = "$transport_before" ] ||
     refuse "a transport override (SSH command or HTTP proxy/TLS/resolve setting, bare or URL-scoped) changed since it was validated; reconcile before pushing"
-
-# The lighter gate was allowed for the attempts as they were read above. They
-# are read again as the last step before the push: another attempt ends it.
-if [ -n "$light_evidence" ]; then
-    attempts_now="$(node "$gate_runner_script" status --record "$run_record" --json)" ||
-        refuse "the full gate attempts of this run could not be read again after the lighter gate"
-    [ "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts_now")" = "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts")" ] ||
-        refuse "${issue}: the attempts changed since the lighter gate was allowed ($(jq -r '.reason' <<<"$attempts_now")); push again for the attempts as they are now"
-fi
 
 # git_with_args still carries the caller's -c transport overrides.
 # refs/remotes/<remote>/<branch> is updated by hand afterward, since a
