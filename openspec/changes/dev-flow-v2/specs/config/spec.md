@@ -103,8 +103,9 @@ The `[gates]` table SHALL name `round_code`, `round_docs`, `secret_scan`, and
 reject values containing arguments, spaces, or paths. The push broker SHALL
 recompute the diff classification rather than trust the caller's assertion.
 Where the run's budget of full gate runs is spent and the last full gate was
-green on a commit of the push with no merge after it, the broker SHALL run
-`round_docs` in place of `round_code` and say so in its evidence.
+green on a commit of this change, and the push adds no merge after it, the broker
+SHALL run `round_docs` in place of `round_code` and say so in its evidence. Where
+both name one target, and in every other case, it SHALL refuse the push.
 
 #### Scenario: Config attempts to mint a shell command
 

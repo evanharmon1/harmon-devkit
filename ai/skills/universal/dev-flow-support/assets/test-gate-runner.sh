@@ -2676,7 +2676,6 @@ text skills/repo/standardize-repo/references/mode-adopt-existing.md|2
 text skills/repo/standardize-repo/references/mode-audit.md|2
 text skills/repo/standardize-repo/references/mode-update-handoff.md|1
 text skills/repo/standardize-repo/references/post-generation-checklist.md|2
-text skills/universal/integrate/SKILL.md|2
 STARTS
 # Why each is right:
 #   cross-model-adversarial-review.sh  a permission named "task" in another
@@ -2717,8 +2716,6 @@ STARTS
 #                             a line that says "verify" as a verb
 #                             (post-generation-checklist.md), and a table row
 #                             that holds both words (mode-update-handoff.md)
-#   integrate/SKILL.md        its two recipes start verify through the runner and
-#                             the secret scan with task, on one line
 possible_starts "$repo_root/ai" >"$tmp/starts.found"
 diff "$tmp/starts.expected" "$tmp/starts.found" >"$tmp/starts.diff" ||
     fail "a skill, brief or agent file has a line that could start a heavy gate with task, and the list has no reason for it (< expected, > found): $(cat "$tmp/starts.diff")"

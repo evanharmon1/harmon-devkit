@@ -766,7 +766,7 @@ publishing.
   **`task verify` itself** ran, not just the last gate of any kind — step 7's
   security gate only runs `task security`, so a step-6 review fix landing
   after step 5's verify but before step 7 is not re-verified by step 7 alone.
-  Where anything changed since `task verify` last ran, re-run it with a
+  Where anything changed since `task verify` last ran, re-run it while budget is left, with a
   **clean tree**, so it cannot pass on the strength of uncommitted or
   untracked files the push would then omit. It starts through the gate runner
   again (step 5), which counts it. A resolved full-gate budget
@@ -776,8 +776,8 @@ publishing.
   spent, stop and escalate (do not push and do not substitute a lighter gate
   on your own). Where the gate is counted, the runner refuses a full gate over
   the budget, and after a green one the round-push broker runs the lighter gate
-  by itself; the targeted tests, that required CI will run the full gate on the
-  pushed head, and the record in the pull request body stay with you. A lighter gate
+  by itself; the targeted tests, that required CI will run the full gate on the head the pull
+  request publishes and on each later push, and the record in its body stay with you. A lighter gate
   (`[gates].round_docs` plus targeted tests for
   touched files plus `[gates].secret_scan`) covers that push only where the
   repository's agent instructions, or an attributable operator instruction for

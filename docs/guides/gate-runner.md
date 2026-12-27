@@ -439,12 +439,13 @@ limits is counted as well.
   broker needs no check of its own after the gate; when the runner ends with
   another status it repeats what `status` says.
 - When the budget is spent the broker never runs the full gate. After a green
-  last gate on a commit of the push with no merge after it, it runs the lighter
+  last gate on a commit of this change, where the push adds no merge, it runs the lighter
   gate (`[gates].round_docs`) and the secret scan by itself, and says so in its
   evidence line. In every other case it refuses, runs nothing and names the way
   out: most often one more full gate on that commit, with the operator's word.
 - That the targeted tests ran, that required CI will run the full gate on the
-  pushed head, and that the pull request says so stays with whoever pushes.
+  head the pull request publishes and on each later push, and that the pull
+  request says so stays with whoever pushes.
 - A merge base from before the gate runner has a broker that cannot count.
   `push-fix-round.sh` then refuses a run that has a budget or a ceiling, and
   says that the branch has to be brought up to date with the default branch
@@ -497,6 +498,8 @@ later broker push, of that very commit too, runs the lighter gate.
 - **The entry of a green full gate alone opens the lighter gate.** Whoever can
   write into the git directory can fake it. The secret scan does not depend on
   it, and required CI decides whether the pull request is ready.
+- **A full gate before the run's record exists is not counted.** In a session
+  without a slate that is the first one, so the first fix push runs another.
 
 ## Signals and nested gates
 

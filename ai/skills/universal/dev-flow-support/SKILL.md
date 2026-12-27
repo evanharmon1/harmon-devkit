@@ -185,10 +185,10 @@ The fix-round push is counted the same way, always: `review/assets/push-fix-roun
 gives its broker the run's record by itself. The broker starts the full gate
 through the runner and never over a spent budget. After a green last full gate
 it then runs `[gates].round_docs` and the secret scan by itself, for the verified
-commit and a later fix alike. In any other case, a merge since then included, it
-refuses and names the way out. That the targeted tests ran, that required CI will
-run the full gate on the pushed head, and that the pull request says so stays
-with whoever pushes: the broker cannot check it.
+commit and a later fix alike. In any other case, a new merge in the push included,
+it refuses and names the way out. That the targeted tests ran, that required CI will
+run the full gate on the head the pull request publishes and on each later push, and
+that the pull request says so stays with whoever pushes: the broker cannot check it.
 
 The rules of the runner itself (the attempt files, the deadline of a hold, the
 slots, and the way out when a file is damaged) are in harmon-devkit's

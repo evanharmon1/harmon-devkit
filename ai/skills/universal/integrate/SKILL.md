@@ -295,7 +295,7 @@ below — challenge, review, and integration are counted and capped separately a
 never combined; implement, verify, and ci have no cap and carry no round —
 and says whether a round is a local `task challenge`/`task review` run or a cloud
 PR-integration review cycle. `Next` names the next concrete gate or action,
-including the `task verify` a fix owes before the next round.
+including the round gate a fix owes before the next round.
 When a cap of 0 skips a stage outright, there is no round to number: omit
 `round n/cap` and write `skipped (cap 0)` in `Stage` instead of inventing
 `round 0/0`.
@@ -2499,11 +2499,19 @@ is optional in addition, never a substitute for per-thread replies.
 
 ## 5. Fix, gate, push, re-watch
 
-- Every remediation-round fix must **pass the definition-of-done gate**
-  (`task verify`) before each push — actually run it and confirm exit 0,
-  not just intend to; a fix that can't pass locally doesn't get pushed.
-  `task verify` does not include a secret scan the way the old mandatory
-  `task ci` (verify + security) did, so **the secret-scan target is part of
+- Every remediation-round fix must **pass its round gate** before each push —
+  actually run it and confirm exit 0, not just intend to; a fix that can't
+  pass locally doesn't get pushed. `<round gate>` below stands for:
+  - while full-gate budget is left, or none is set: the definition-of-done
+    gate, as `node <runner> run verify --record <record directory>` (outside
+    a run without `--record` and its value; `dev-flow-support/SKILL.md`
+    § "Starting a gate" has the runner and what each ending means);
+  - once the budget is spent and the last full gate was green:
+    `[gates].round_docs` and the targeted tests of the fix. After a red or
+    unknown full gate, or for a push that carries a local base merge, stop and
+    ask the operator instead (`AGENTS.md` § "Policy invariants").
+
+  Neither includes a secret scan, so **the secret-scan target is part of
   the same gate chain, not a separate prose reminder** — include it in
   every worked recipe below rather than assuming an installed `pre-push`
   hook already covers it. **Do not assume that**: a hook family can be
@@ -2520,12 +2528,8 @@ is optional in addition, never a substitute for per-thread replies.
   what it pushes is the **gated commit itself**, never the mutable
   `HEAD`. Capture the SHA before the gate and push that refspec — in the
   same foreground chain,
-  `sha="$(git rev-parse HEAD)"; node <runner> run verify --record <record directory> && [ "$(git rev-parse HEAD)" = "$sha" ] && task security:secrets && git push <remote> "$sha:<branch>" …`
-  (the full gate is a heavy gate and starts through the gate runner. Inside
-  a run it is counted: `--record <record directory>` names the run. Outside
-  a run, leave `--record` and its value out. `dev-flow-support/SKILL.md`
-  § "Starting a gate" says which runner `<runner>` is and what each ending
-  means. The comparison after the
+  `sha="$(git rev-parse HEAD)"; <round gate> && [ "$(git rev-parse HEAD)" = "$sha" ] && task security:secrets && git push <remote> "$sha:<branch>" …`
+  (the comparison after the
   gate belongs to the chain: a gate proves the commit it ran on, so when
   `HEAD` moved while it ran, `$sha` was not gated and is not pushed)
   — or, when the gate
@@ -2536,8 +2540,8 @@ is optional in addition, never a substitute for per-thread replies.
   *and* to the commit it gated: fresh per-run output file, token minted
   before the gate starts and carrying the SHA under test —
   `sha="$(git rev-parse HEAD)"; t="VERIFY-GREEN-$sha-$$"; out="$(mktemp)"`,
-  gate as `node <runner> run verify --record <record directory> >"$out" 2>&1 && [ "$(git rev-parse HEAD)" = "$sha" ] && task security:secrets >>"$out" 2>&1 && printf '\n%s\n' "$t" >>"$out"`
-  (with `--record` inside a run and without it outside one, as above) — the
+  run the chain above with every output in `"$out"` and
+  `printf '\n%s\n' "$t" >>"$out"` in place of the push — the
   leading newline is load-bearing: without it, gate output that ends
   without a newline glues itself to the token and a green gate is
   refused forever — push as
@@ -2547,7 +2551,7 @@ is optional in addition, never a substitute for per-thread replies.
   no token at all, and the ungated commit cannot travel because `$sha`
   is what travels. (Substitute the repo's own secret-scan target for
   `task security:secrets` where it is named differently, and drop that
-  step from both chains only once you have confirmed the installed hook
+  step from the chain only once you have confirmed the installed hook
   already runs it.) Comparing HEAD to `$sha` and then pushing `HEAD` is
   **not** an alternative: `git push` re-reads the ref at push time, so a
   commit landing between the comparison and the push ships ungated —
@@ -2558,13 +2562,11 @@ is optional in addition, never a substitute for per-thread replies.
   off a reader's exit — `tail`, `head`, `cat`, and `grep` succeed by
   *printing* whatever they found, so `tail -1 verify.out && git push`
   pushes on a marker that says FAILED (observed: the marker was written
-  correctly, displayed, and never parsed). `task verify` is the right
-  per-round gate because it is the repo's own definition-of-done check, so
-  a round is never burned on a failure that a few local minutes would have
-  caught; it is not a mandatory pre-push step to also re-run the full local
+  correctly, displayed, and never parsed). It is not a mandatory
+  pre-push step to also re-run the full local
   CI mirror (`task ci`, where the repo has one) — that stays available on
-  demand to reproduce a red CI run. In the rare repo without a `task
-  verify`, run the repo's own full definition-of-done gate under whatever
+  demand to reproduce a red CI run. Where the full gate is owed in the rare repo
+  without a `task verify`, run the repo's own full definition-of-done gate under whatever
   name it uses (`make test`, `npm test`, …) — the complete equivalent, not
   a lesser fast lint/build substitute — and say so; that is the floor,
   never skipped. Gate the exact commit that

@@ -116,11 +116,12 @@ push refuses when DIR names another full gate than the merge base's policy,
 or another branch than the one that is pushed.
 
 When the budget is spent, push never runs the full gate. After a green last
-full gate on a commit of this push with no merge after it, it runs round_docs
-(where that is another target) and the secret scan, and prints `ROUND-LIGHT-<sha>:
-...` as evidence. In every other case it refuses and names the way out. That the
-targeted tests ran, that required CI will run the full gate on that commit, and
-that the pull request says so stays the caller's.
+full gate on a commit of this change, where the push adds no merge after it, it
+runs round_docs (where that is another target) and the secret scan, and prints
+`ROUND-LIGHT-<sha>: ...` as evidence. In every other case it refuses and names the
+way out. That the targeted tests ran, that required CI will run the full gate on the
+head the pull request publishes and on each later push, and that the pull request
+says so stays the caller's.
 
 preflight is read-only, identical to the older gauntlet helper: it requires
 the forge to report push permission and prints the remote branch's current
@@ -168,6 +169,7 @@ implementation": "Merge-base resolution SHALL determine gate policy").
 plan re-derives the diff class between the merge base of --against and
 --sha (default HEAD) and resolves the required gate target for it, so a
 caller knows which `task <target>` to run before minting a gate token. It
+names the gate of the diff class and does not look at the full-gate budget. It
 touches no marker, scanner, or remote and never pushes.
 
 --registry and one of --task-targets/--taskfile-dir are not bash-enforced
@@ -1307,7 +1309,12 @@ if [ "$required_target" = "$full_target" ]; then
             refuse "${issue}: ${attempts_reason}, and the policy names the full gate as its lighter gate too; the way out is a policy whose [gates].round_docs names another target"
         git merge-base --is-ancestor "$last_green" "$resolved" 2>/dev/null ||
             refuse "${issue}: ${attempts_reason}, but that commit is not part of what is pushed; ${one_more}"
-        merges="$(git rev-list --min-parents=2 "${last_green}..${resolved}")" ||
+        ! git merge-base --is-ancestor "$last_green" "$closure_base" 2>/dev/null ||
+            refuse "${issue}: ${attempts_reason}, but that commit is the base or older, so no full gate saw this change; ${one_more}"
+        # Only what this push adds: a merge the remote branch has is not in it.
+        since=("^${last_green}")
+        [ "$expect" = absent ] || since+=("^${expect}")
+        merges="$(git rev-list --min-parents=2 "$resolved" "${since[@]}")" ||
             refuse "the commits since the last full gate could not be listed"
         [ -z "$merges" ] ||
             refuse "${issue}: ${attempts_reason}, and a merge came after it; a merge keeps the full gate, so ${one_more}"
@@ -1339,14 +1346,6 @@ if [ "$gate_rc" -ne 0 ]; then
         gate_reason="; $(node "$gate_runner_script" status --record "$run_record" 2>/dev/null || echo "the attempts of ${issue} can no longer be read")"
     fi
     refuse "required target '${gate_target}' did not pass (exit ${gate_rc})${gate_reason}"
-fi
-# The lighter gate was allowed for the attempts as they were read above. They
-# are read again before anything is pushed: another attempt since then ends it.
-if [ -n "$light_evidence" ]; then
-    attempts_now="$(node "$gate_runner_script" status --record "$run_record" --json)" ||
-        refuse "the full gate attempts of this run could not be read again after the lighter gate"
-    [ "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts_now")" = "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts")" ] ||
-        refuse "${issue}: the attempts changed while the lighter gate ran ($(jq -r '.reason' <<<"$attempts_now")); push again for the attempts as they are now"
 fi
 
 # The scanner's own closure members are verified AGAIN here, immediately
@@ -1455,6 +1454,15 @@ resolve_push_url
     refuse "the push destination changed since it was validated (was ${gated_push_url}, now ${push_url}); reconcile before pushing"
 [ "$(transport_fingerprint "$push_url")" = "$transport_before" ] ||
     refuse "a transport override (SSH command or HTTP proxy/TLS/resolve setting, bare or URL-scoped) changed since it was validated; reconcile before pushing"
+
+# The lighter gate was allowed for the attempts as they were read above. They
+# are read again as the last step before the push: another attempt ends it.
+if [ -n "$light_evidence" ]; then
+    attempts_now="$(node "$gate_runner_script" status --record "$run_record" --json)" ||
+        refuse "the full gate attempts of this run could not be read again after the lighter gate"
+    [ "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts_now")" = "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts")" ] ||
+        refuse "${issue}: the attempts changed since the lighter gate was allowed ($(jq -r '.reason' <<<"$attempts_now")); push again for the attempts as they are now"
+fi
 
 # git_with_args still carries the caller's -c transport overrides.
 # refs/remotes/<remote>/<branch> is updated by hand afterward, since a

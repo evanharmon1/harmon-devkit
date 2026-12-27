@@ -167,7 +167,7 @@ already pushed SHALL NOT be rewritten.
 
 - **WHEN** the broker re-derives that a round changed code
 - **THEN** it refuses the push until the configured code gate, or the docs gate where a spent full-gate budget allows it, and the secret scan pass
-- **AND** that the targeted tests ran, that required CI will run the full gate, and that the pull request says so stays with whoever pushes
+- **AND** that the targeted tests ran, that required CI will run the full gate on the head the pull request publishes and on each later push, and that the pull request says so stays with whoever pushes
 
 ### Requirement: Integration returns evidence without taking judgment
 

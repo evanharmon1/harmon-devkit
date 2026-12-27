@@ -1666,6 +1666,12 @@ lane_gate() {
 attempts_of() {
     printf '%s/work/.git/dev-flow-v2/gate-attempts/owner/repo/%s\n' "$root" "$1"
 }
+# green_attempt ISSUE COMMIT: attempt 1 of ISSUE as a green full gate on COMMIT leaves it.
+green_attempt() {
+    mkdir -p "$(attempts_of "$1")"
+    printf '{"format":1,"issue":"owner/repo#%s","attempt":1,"gate":"fixture-verify","id":"a","commit":"%s","clean":true}\n' "$1" "$2" >"$(attempts_of "$1")/1.start.json"
+    printf '{"format":1,"issue":"owner/repo#%s","attempt":1,"start":"a","exit":0,"signal":null,"stopped":null,"commit":"%s","clean":true}\n' "$1" "$2" >"$(attempts_of "$1")/1.result.json"
+}
 remote_main() {
     git --git-dir="${root}/origin.git" rev-parse --verify --quiet refs/heads/main || echo absent
 }
@@ -1832,6 +1838,32 @@ if command -v flock >/dev/null 2>&1; then
     printf '%s' "$err" | grep -F "secret scan found findings" >/dev/null || fail "the push was not refused by the secret scan: $err"
     [ "$(remote_main)" = "$second_sha" ] || fail "the lighter gate let a secret through"
 
+    echo "  -> the lighter path scans the whole history of the change, and a red lighter gate or a tree it changed refuses the push"
+    budget_fixture light-guards
+    record="$(run_record run-a 1)"
+    fake_github_token >"${root}/work/secret.txt"
+    git_q "${root}/work" add secret.txt
+    git_q "${root}/work" commit -m "test: a secret before the full gate"
+    git_q "${root}/work" rm secret.txt
+    printf 'one\n' >"${root}/work/code.sh"
+    git_q "${root}/work" add code.sh
+    git_q "${root}/work" commit -m "test: code, and the secret is gone from the tree"
+    lane_gate "$record"
+    push_counted "$(git rev-parse HEAD)" absent --run-record "$record"
+    assert_rc 3
+    printf '%s' "$err" | grep -F "secret scan found findings" >/dev/null || fail "a secret from before the last full gate was not found: $err"
+    budget_fixture light-red
+    record="$(run_record run-a 1)"
+    first_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
+    lane_gate "$record"
+    DURING_CHECK="exit 1" push_counted "$first_sha" absent --run-record "$record"
+    assert_rc 3
+    printf '%s' "$err" | grep -F "required target 'fixture-check' did not pass" >/dev/null || fail "a red lighter gate did not refuse the push: $err"
+    DURING_CHECK="touch left-behind" push_counted "$first_sha" absent --run-record "$record"
+    assert_rc 3
+    printf '%s' "$err" | grep -F "the worktree changed during the gate" >/dev/null || fail "a tree that the lighter gate changed did not refuse the push: $err"
+    [ "$(remote_main)" = absent ] || fail "a push landed after a red lighter gate or with a changed tree"
+
     echo "  -> while budget is left, and without a budget, every code push starts the full gate"
     for limit in 3 ""; do
         budget_fixture "left-${limit:-none}"
@@ -1855,14 +1887,27 @@ if command -v flock >/dev/null 2>&1; then
     push_counted "$first_sha" absent --run-record "$record"
     assert_rc 0
     second_sha="$(commit_on "${root}/work" "fix: code" code.sh "two")"
-    # While the lighter gate runs, another runner starts attempt 2 of the issue.
+    # Another runner starts attempt 2 of the issue, first while the lighter
+    # gate runs, then as late as the secret scan: gitleaks is a stand-in that
+    # does it and then scans.
+    mkdir -p "${test_tmp}/at-scan"
+    printf '#!/usr/bin/env bash\n[ -z "${DURING_SCAN:-}" ] || sh -c "$DURING_SCAN"\nexec %q "$@"\n' "$(command -v gitleaks)" >"${test_tmp}/at-scan/gitleaks"
+    chmod +x "${test_tmp}/at-scan/gitleaks"
+    other_runner="printf '%s\\n' '{\"format\":1,\"issue\":\"owner/repo#7\",\"attempt\":2,\"gate\":\"fixture-verify\",\"id\":\"b\",\"commit\":\"x\",\"clean\":true}' >'$(attempts_of 7)/2.start.json'"
+    DURING_SCAN="$other_runner" PATH="${test_tmp}/at-scan:$PATH" push_counted "$second_sha" "$first_sha" --run-record "$record"
+    assert_rc 3
+    [ -e "$(attempts_of 7)/2.start.json" ] || fail "the stand-in for another runner did not start attempt 2 during the scan"
+    printf '%s' "$err" | grep -F "owner/repo#7: the attempts changed since the lighter gate was allowed" >/dev/null ||
+        fail "a push was not refused though an attempt started during its secret scan: $err"
+    [ "$(remote_main)" = "$first_sha" ] || fail "a push landed though an attempt started during its secret scan"
+    rm "$(attempts_of 7)/2.start.json"
     DURING_CHECK="printf '%s\\n' '{\"format\":1,\"issue\":\"owner/repo#7\",\"attempt\":2,\"gate\":\"fixture-verify\",\"id\":\"b\",\"commit\":\"x\",\"clean\":true}' >'$(attempts_of 7)/2.start.json'" \
         push_counted "$second_sha" "$first_sha" --run-record "$record"
     assert_rc 3
     [ -e "$(attempts_of 7)/2.start.json" ] || fail "the stand-in for another runner did not start attempt 2 during the lighter gate"
-    printf '%s' "$err" | grep -F "owner/repo#7: the attempts changed while the lighter gate ran" >/dev/null ||
+    printf '%s' "$err" | grep -F "owner/repo#7: the attempts changed since the lighter gate was allowed" >/dev/null ||
         fail "a push was not refused though the attempts changed while its lighter gate ran: $err"
-    [ "$(gates_run)" = "verify check " ] || fail "the case of the changed attempts ran '$(gates_run)'"
+    [ "$(gates_run)" = "verify check check " ] || fail "the case of the changed attempts ran '$(gates_run)'"
     [ "$(remote_main)" = "$first_sha" ] || fail "a push landed though the attempts changed while its lighter gate ran"
 
     echo "  -> a gate that ended 0 without a green attempt does not pass, and the broker repeats the runner's reason"
@@ -1900,6 +1945,32 @@ if command -v flock >/dev/null 2>&1; then
     assert_rc 0
     [ "$(gates_run)" = "verify verify check " ] || fail "the merge that passed one more full gate ran '$(gates_run)'"
     [ "$(remote_main)" = "$merged_sha" ] || fail "the merge that passed one more full gate did not land"
+
+    echo "  -> a merge that the remote branch already has is not part of the push; a new one is"
+    budget_fixture merge-on-remote
+    record="$(run_record run-a 1)"
+    first_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
+    lane_gate "$record"
+    for where in remote local; do
+        git_q "${root}/work" switch -c "side-$where" "$merge_base_sha"
+        commit_on "${root}/work" "test: side" "$where.sh" "side" >/dev/null
+        git_q "${root}/work" switch main
+        git_q "${root}/work" merge --no-ff -m "test: a catch-up" "side-$where"
+        # The first merge is on the remote before the fix, as after a catch-up that the forge made.
+        [ "$where" = local ] || git -C "${root}/origin.git" fetch -q "${root}/work" main:main
+        on_remote="$(remote_main)"
+        fix_sha="$(commit_on "${root}/work" "fix: code" code.sh "$where")"
+        push_counted "$fix_sha" "$on_remote" --run-record "$record"
+        if [ "$where" = remote ]; then
+            assert_rc 0
+            [ "$(remote_main)" = "$fix_sha" ] || fail "a fix on top of a merge that the remote has did not land"
+        else
+            assert_rc 3
+            printf '%s' "$err" | grep -F "a merge came after it" >/dev/null || fail "a push that adds a merge of its own was not refused: $err"
+            [ "$(remote_main)" = "$on_remote" ] || fail "a push that adds a merge of its own landed"
+        fi
+    done
+    [ "$(gates_run)" = "verify check " ] || fail "the pushes around the two merges ran '$(gates_run)'"
 
     echo "  -> a red, unknown or running last gate, another gate's green, a foreign commit, an expired hold and a policy without a lighter gate are refused, with the way out"
 
@@ -1957,12 +2028,17 @@ if command -v flock >/dev/null 2>&1; then
     git_q "${root}/work" switch -c elsewhere "$merge_base_sha"
     other_sha="$(commit_on "${root}/work" "test: another line of work" other.sh "other")"
     git_q "${root}/work" switch main
-    mkdir -p "$(attempts_of 10)"
-    printf '{"format":1,"issue":"owner/repo#10","attempt":1,"gate":"fixture-verify","id":"a","commit":"%s","clean":true}\n' "$other_sha" >"$(attempts_of 10)/1.start.json"
-    printf '{"format":1,"issue":"owner/repo#10","attempt":1,"start":"a","exit":0,"signal":null,"stopped":null,"commit":"%s","clean":true}\n' "$other_sha" >"$(attempts_of 10)/1.result.json"
+    green_attempt 10 "$other_sha"
     push_counted "$fixed_sha" absent --run-record "$(run_record run-10 1 "" "" 10)"
     assert_rc 3
     printf '%s' "$err" | grep -F "that commit is not part of what is pushed; ${way_out}" >/dev/null || fail "a green gate on a foreign commit was accepted: $err"
+    # A green full gate on the base, or before it, saw nothing of this change.
+    for older in "$merge_base_sha" "$(git rev-parse "${merge_base_sha}~1")"; do
+        green_attempt 14 "$older"
+        push_counted "$fixed_sha" absent --run-record "$(run_record run-14 1 "" "" 14)"
+        assert_rc 3
+        printf '%s' "$err" | grep -F "that commit is the base or older, so no full gate saw this change; ${way_out}" >/dev/null || fail "a green gate on ${older}, not after the base, opened the lighter gate: $err"
+    done
     # A damaged attempt file refuses the push.
     mkdir -p "$(attempts_of 11)"
     printf 'a note\n' >"$(attempts_of 11)/notes.txt"

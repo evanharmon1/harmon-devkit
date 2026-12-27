@@ -391,8 +391,8 @@ Three rules ride along with the numbers:
   repository push-gate requirement: the pre-push hook runs only the secret
   scan, and `review/assets/round-push.sh` starts `[gates].round_code` for a
   push that needs it while budget is left, and `[gates].round_docs` by itself once it is spent after a green one.
-  That the targeted tests ran, that required CI will run the full gate on the pushed head, and that the
-  pull request says so stays with whoever pushes. When a push
+  That the targeted tests ran, that required CI will run the full gate on the head the pull request publishes
+  and on each later push, and that the pull request says so stays with whoever pushes. When a push
   still requires the full gate and the budget is spent, stop and escalate — a
   lighter gate covers that push only where the repository's agent instructions
   or an attributable operator instruction for the run permit it, and a spent
