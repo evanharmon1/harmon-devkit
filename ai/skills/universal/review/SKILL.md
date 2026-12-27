@@ -333,41 +333,28 @@ writes `run.json`**. **Codex envelope mode currently fails closed**:
 publishes no pass, and Codex slots stay with the role agents until
 harmon-devkit#1365 delivers a schema-enforcing, approval-never path.
 
-**Check before dispatch.** An `agent` finder cannot judge changes to its own
-runner. Before starting any task or runner for it, use the trusted skill's
-instructions from the repository root. Compare the captured merge base and
-head, including the whole `dev-flow-support` package at every supported root,
-the legacy runners and their libraries. Set `default` to the verified default
-branch ref. Capture both commits once per round and verify them against the run.
+**Check before dispatch.** Set `default` to the verified default branch ref.
+Capture both commits once per round and verify them against the run.
 
 ```bash
 head="$(git rev-parse --verify HEAD)" && base="$(git --no-replace-objects merge-base "$default" "$head")" || exit 2
 ```
 
-```bash
-# Agent finder preflight
-test "$(git rev-parse --verify HEAD)" = "$head" &&
-  changes="$(git status --porcelain --untracked-files=all --ignore-submodules=none)" &&
-  test -z "$changes" &&
-  git --no-replace-objects diff --quiet --no-ext-diff --no-renames --ignore-submodules=none "$base" "$head" -- \
-    .devflow.toml agent-registry.json Taskfile.yml taskfiles scripts/lib scripts/{stage,finder}-review.sh \
-    ai/skills/universal/dev-flow-support .claude/skills/dev-flow-support .agents/skills/dev-flow-support &&
-  root="$(git rev-parse --show-toplevel)" && support_dir="$(cd "$support_dir" && pwd -P)" &&
-  case "$support_dir" in
-    "$root/ai/skills/universal/dev-flow-support/assets"|"$root/.claude/skills/dev-flow-support/assets"|"$root/.agents/skills/dev-flow-support/assets") true ;;
-    *) false ;;
-  esac
-```
-
-If the check fails or cannot complete, the finder counts as unavailable,
-and the fallback rules above decide. There is no retry for such a change.
-Never start changed code to check its own availability. Use an independent
-fallback or stop. The runner itself refuses a checkout with uncommitted or
-untracked files.
+Before starting any task or runner for an `agent` finder, look at the changed
+paths with `git diff --name-only <base>...<head>` using the captured commits.
+If the change touches `.devflow.toml`, `agent-registry.json`, `Taskfile.yml`, `taskfiles/`,
+the legacy paths `scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/`,
+or anything under `ai/skills/universal/dev-flow-support/`,
+`.claude/skills/dev-flow-support/` or `.agents/skills/dev-flow-support/`,
+the finder counts as unavailable, and the fallback rules above decide.
+There is no retry for such a change. The runner refuses it too, but by then
+the changed runner decides. This comparison covers commits. The runner itself
+refuses a checkout off the captured head or with uncommitted or untracked files.
 
 **An `agent` finder always runs through its runner.** After the check passes,
 invoke `dev-flow-support/assets/stage-review.sh` using the physical sibling
-path above. Bind `run_id` and `record_directory` from the run identity,
+path above. Carry `support_dir`, `head` and `default` into the dispatch shell.
+Bind `run_id` and `record_directory` from the run identity,
 `stage` and `round` from the active round, `finder` and `slot` to the selected
 and requested slugs respectively, and `tier` from policy.
 

@@ -590,8 +590,9 @@ on with the inline procedure.
    head="$(git rev-parse --verify HEAD)" && base="$(git --no-replace-objects merge-base "$default" "$head")" || exit 2
    ```
 
-   For an agent, run the preflight in `review/SKILL.md` before starting any task
-   or runner. On refusal follow its fallback rules. The vendored
+   For an agent, apply the changed-path rule in `review/SKILL.md` to `base` and
+   `head` before dispatch. Carry `support_dir`, `head` and `default` into the
+   dispatch shell. The vendored
    `dev-flow-support/assets/stage-review.sh` starts `dev-flow-support/assets/finder-review.sh`
    for local non-Codex finders. Set `stage` and `round` to the current pass,
    `finder` and `slot` to the selected and requested slugs, and `tier` as below.
@@ -602,8 +603,9 @@ on with the inline procedure.
      --slot "$slot" --tier "$tier" --record-dir "$record_directory" --base "$default"
    ```
 
-   For a CLI finder use its role tier and pass the resolved `--model <model>`
-   before `--envelope` when overriding the projection. For an agent use
+   For a CLI finder use its role tier and pass `--model <model>` before
+   `--envelope` when `policy.json` names no model for it or to override one.
+   For an agent use
    the tier that `policy.json` resolves for it in `finder_models`. It
    runs only with the envelope flags. Its harness and prompt file come from the
    registry at the merge base, its model from that policy file. The agent runner

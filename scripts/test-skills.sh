@@ -9955,35 +9955,44 @@ done
     git switch -q -c feature
     printf 'change\n' >change.txt
     git_commit_all . "test: unrelated change"
-    head="$(git rev-parse HEAD)"
-    {
-        printf "#!/usr/bin/env bash\ncat <<'ANSWER'\n"
-        jq -n --arg head "$head" '{stage: "challenge", round: 1, reviewed_head: $head, finder: "gemini-low",
-            slot: "gemini-low", findings: [], counts: {P0: 0, P1: 0, P2: 0, P3: 0},
-            attack_scenarios: [{id: "as-1", description: "stub attack", outcome: "held", finding_id: null}]} |
-            {status: "SUCCESS", response: tojson}'
-        printf 'ANSWER\n'
-    } >"$bin/agy"
-    chmod +x "$bin/agy" "$bin/copilot"
+    chmod +x "$bin/copilot"
     printf '{"run_id":"run-2607","initiated_by":"human"}\n' >"$record/run.json"
     node "$support/devflow-policy.mjs" resolve --policy .devflow.toml --registry agent-registry.json \
         --rigor deep --add-finder challenge:gemini-low --json >"$record/policy.json" || [ "$?" -eq 3 ]
     "$support/stage-review.sh" challenge --finder copilot-adversarial --base main >"$record/copilot.out"
     grep -qx synced-copilot "$record/copilot.out"
-    # Run each published command literally, including its physical sibling
-    # lookup and commit capture. Both skills use the review preflight.
+    # Run each published command literally. The second checkout also has a
+    # linked ai/ with a validator that must never be selected.
     for name in review implement; do
+        if [ "$name" = implement ]; then
+            other="other-ai/skills/universal/dev-flow-support/assets"
+            mkdir -p "$other/schemas"
+            touch "$other/schemas/result.challenger.schema.json"
+            printf 'throw new Error("used linked ai validator")\n' >"$other/validate-result-schemas.mjs"
+            ln -s other-ai ai
+            git_commit_all . "test: link a different ai tree"
+        fi
+        head="$(git rev-parse HEAD)"
+        {
+            printf "#!/usr/bin/env bash\ncat <<'ANSWER'\n"
+            jq -n --arg head "$head" '{stage: "challenge", round: 1, reviewed_head: $head, finder: "gemini-low",
+                slot: "gemini-low", findings: [], counts: {P0: 0, P1: 0, P2: 0, P3: 0},
+                attack_scenarios: [{id: "as-1", description: "stub attack", outcome: "held", finding_id: null}]} |
+                {status: "SUCCESS", response: tojson}'
+            printf 'ANSWER\n'
+        } >"$bin/agy"
+        chmod +x "$bin/agy"
         doc="$AC5_SKILLS/$name/SKILL.md"
         script="$TMPROOT/$name-dispatch"
         {
             sed -n '/^ *skill_dir="$(cd "${CLAUDE_SKILL_DIR}"/p; /^ *support_dir="\$skill_dir\/\.\.\/dev-flow-support\/assets"/p; /^ *head="$(git rev-parse --verify HEAD)/p' "$doc"
-            sed -n '/^# Agent finder preflight$/,/^```$/p' "$AC5_SKILLS/review/SKILL.md" | sed '$d'
             printf 'test "$base" = "$(git rev-parse main)"\n'
-            sed -n '/^ *"\$support_dir\/stage-review.sh" "\$stage"/,/^ *```$/p' "$doc" | sed '$d'
+            printf 'export support_dir head default\nexec bash -eu "$1"\n'
         } >"$script"
+        sed -n '/^ *"\$support_dir\/stage-review.sh" "\$stage"/,/^ *```$/p' "$doc" | sed '$d' >"$script.command"
         candidate="$(CLAUDE_SKILL_DIR="$AC5_SKILLS/$name" default=main stage=challenge round=1 \
             finder=gemini-low slot=gemini-low tier=standard run_id=run-2607 record_directory="$record" \
-            bash -eu "$script")"
+            bash -eu "$script" "$script.command")"
         [ "$(dirname "$candidate")" = "$record/candidates" ]
         jq -e --arg head "$head" '.payload.reviewed_head == $head and .payload.finder == "gemini-low"' "$candidate" >/dev/null
     done
