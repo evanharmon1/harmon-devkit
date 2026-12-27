@@ -132,8 +132,7 @@ Do not infer, repair, or fabricate a missing value.
 - Breadth: max_agent_runs {{max-agent-runs}}, max_parallel_agents
   {{max-parallel-agents}}, max_in_flight {{max-in-flight}} (orchestrator-held).
 - Full-gate budget: **{{full-gate-budget}}**; post-budget fix-round gate
-  (the gate a fix round uses where the repository or the operator permits it
-  once the budget is spent): **{{post-budget-fix-gate}}**.
+  (after a green full gate, once the budget is spent): **{{post-budget-fix-gate}}**.
 - Strategy: **{{strategy}}** (source: {{strategy-source}}).
 - Role tiers: {{role-tiers}}.
 - Operator pins: {{operator-pins}}
@@ -165,14 +164,9 @@ and what you do then with budget left and without, is the table in
 gate. The one thing ever added to the command is `--spent-budget-permission`,
 and only with the words that the orchestrator passes on from the operator.
 
-A spent budget is never a verdict: when a push still requires the full gate
-and the budget is spent, stop and escalate unless the repository's agent
-instructions or an attributable operator instruction for this run permit
-substituting {{post-budget-fix-gate}}; if the full gate last ran red or left
-no result when the budget is spent, stop and report BLOCKED — never report a
-red gate as passing. The fix-round push broker holds the same line: it refuses
-a code push over a spent budget unless it is given the operator's instruction
-in words.
+A spent budget is never a verdict: never report a red gate as passing. What a push
+after your full gate owes is the gate of a fix round (`dev-flow-support/SKILL.md`
+§ "Starting a gate"). Where that rule says to ask the operator, stop and report BLOCKED.
 
 Active `run.json.started_at` plus `wall_clock_min` is the only deadline source;
 do not restart the clock at dispatch or resume.

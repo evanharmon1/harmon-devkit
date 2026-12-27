@@ -374,9 +374,6 @@ node ai/skills/universal/dev-flow-support/assets/gate-runner.mjs run verify \
 - The count goes on. The attempt after that one needs the operator's word
   again.
 
-The round-push broker does not take this word for a full gate: over a spent
-budget it never runs one.
-
 ### The ceiling and the hold
 
 Every slot that a counted gate takes carries its slate: the name, and the
@@ -441,19 +438,21 @@ limits is counted as well.
   for a docs diff. Because a counted run ends 0 only on a green attempt, the
   broker needs no check of its own after the gate; when the runner ends with
   another status it repeats what `status` says.
-- When the budget is spent the broker never runs the full gate: it refuses the
-  push. Only with `--spent-budget-permission`, the operator's instruction in
-  words, it runs the lighter gate, and only after a green last gate on a
-  commit of the push with no merge after it. Its evidence line then repeats
-  the gate it ran, the commit of the last full gate and the words.
+- When the budget is spent the broker never runs the full gate. After a green
+  last gate on a commit of this change, where the push adds no merge, it runs the lighter
+  gate (`[gates].round_docs`) and the secret scan by itself, and says so in its
+  evidence line. In every other case it refuses, runs nothing and names the way
+  out: most often one more full gate on that commit, with the operator's word.
+- That the targeted tests ran, that required CI will run the full gate on the
+  head the pull request publishes and on each later push, and that the pull
+  request says so stays with whoever pushes.
 - A merge base from before the gate runner has a broker that cannot count.
   `push-fix-round.sh` then refuses a run that has a budget or a ceiling, and
   says that the branch has to be brought up to date with the default branch
   first. A run without a limit pushes as before, with a warning.
 
-With a budget of 1, the lane's own green gate spends the attempt, so the first
-broker push of that very commit is refused until the operator says how it is
-pushed.
+With a budget of 1, the lane's own green gate spends the attempt, and every
+later broker push, of that very commit too, runs the lighter gate.
 
 ### Limits of counting
 
@@ -496,6 +495,12 @@ pushed.
 - **The runner is cooperative here too.** A gate's own commands can write into
   the git directory, and nothing stops anyone from running `task verify`
   directly. The count binds the sessions that use the runner.
+- **The entry of a green full gate alone opens the lighter gate.** Whoever can
+  write into the git directory can fake it. The secret scan does not depend on
+  it, and required CI decides whether the pull request is ready.
+- **The broker does not see a full gate that ran without the run's record**, as in
+  a session without a slate or in a cloud lane. It counts against the session's
+  budget all the same, but the first fix push runs another one.
 
 ## Signals and nested gates
 

@@ -156,7 +156,7 @@ again at any time.** Read those, not the number alone:
 | 124, with a `gate-runner:` line | The hold ran out before the gate was admitted. The gate did not start, and no attempt is spent. | Reports BLOCKED with that line. |
 | 125, with a `gate-runner:` line that says the attempt is unknown | The gate ran and ended 0, but its attempt does not read as green: a file was written or a commit was made while the gate ran, a stop signal was sent on, or the result could not be written down. The attempt is spent. | Reports BLOCKED with that line. Whether a further gate may start is in the row of the refusals, "125, with any other `gate-runner:` line". |
 | 125, with a `gate-runner:` line that says an attempt is running | The gate did not start, and nothing was spent: one issue has one full gate at a time. | Does not report BLOCKED for this. A lane that was resumed while its own gate still runs polls `status` until that attempt has ended, and reads how it ended. |
-| 125, with any other `gate-runner:` line | The gate did not start: the budget is spent, another runner took the attempt, the checkout is not on the run's branch, the tree is not clean, the checkout changed while the gate waited, an attempt file is damaged, or the command is wrong. The line says which. A gate that is refused for its checkout spends nothing: commit, leave the tree alone, and start it again. It keeps the deadline of its hold, if it had one, so start it again soon. | Reports BLOCKED with that line, unless the line says that nothing was spent and the cause is the lane's own to put right. After a spent budget with a green last gate, the repository's rule for a spent budget applies instead (`AGENTS.md` § "Policy invariants"). After a spent budget with a red or unknown last gate, only the operator's word gives one more attempt. |
+| 125, with any other `gate-runner:` line | The gate did not start: the budget is spent, another runner took the attempt, the checkout is not on the run's branch, the tree is not clean, the checkout changed while the gate waited, an attempt file is damaged, or the command is wrong. The line says which. A gate that is refused for its checkout spends nothing: commit, leave the tree alone, and start it again. It keeps the deadline of its hold, if it had one, so start it again soon. | Reports BLOCKED with that line, unless the line says that nothing was spent and the cause is the lane's own to put right. After a spent budget with a green last gate, the gate of a fix round, below, applies instead. After a spent budget with a red or unknown last gate, only the operator's word gives one more attempt. |
 
 **The way out of a spent budget is the operator's word for one more attempt.**
 No record is edited and no command raises a budget. When the orchestrator
@@ -181,12 +181,26 @@ The orchestrator has two commands, and neither starts a gate:
   sets an expired hold aside, so that the next request starts a new one. The
   orchestrator runs it, after the operator's decision.
 
-The fix-round push is counted the same way, always: `review/assets/push-fix-round.sh`
-gives its broker the run's record by itself. The broker starts the full gate
-through the runner and never over a spent budget: it refuses the push, unless
-`--spent-budget-permission` gives it the operator's instruction in words, and
-then it runs the lighter gate after a green full gate. It does not take the
-word for one more full gate; that is the runner's, above.
+**The gate of a fix round** is stated here and nowhere else. It is what a code
+push owes when the full gate has run before, beside the secret scan that every
+push owes, and on a clean tree. (A change that is documentation as a whole owes
+`[gates].round_docs`, whatever the budget.)
+
+- While full-gate budget is left, or none is set: the full gate, as above.
+- Once the budget is spent and the last full gate was green on a commit of this
+  change: `[gates].round_docs` and the targeted tests of the fix. This holds only
+  where `round_docs` names another target than `round_code`, the push carries no
+  merge made after that full gate (one the remote branch has does not count),
+  required CI will run the full gate on the pull request's head (not on a fork
+  whose jobs are skipped), and the pull request body names the commit of the last
+  full gate and what changed since.
+- In any other case: stop and ask the operator.
+
+A push through `review/assets/push-fix-round.sh` follows this rule by itself. Its
+broker runs the full gate or `round_docs`, and the secret scan, so the worker who
+made the fix runs only the targeted tests. Those, required CI and the pull request
+body it cannot check: they stay with whoever pushes. Where it refuses, it names the
+way out.
 
 The rules of the runner itself (the attempt files, the deadline of a hold, the
 slots, and the way out when a file is damaged) are in harmon-devkit's
