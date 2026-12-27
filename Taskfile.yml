@@ -126,7 +126,6 @@ tasks:
       - task: test:meta-install
       - task: test:codex-review
       - task: test:integrate-codex
-      - task: test:integrate-handoff
       - task: test:integrate-marker
       - task: test:integrate-readiness
       - task: test:integrate-update-branch
@@ -504,6 +503,7 @@ tasks:
       - test:record-pass
       - test:advance-to-integration
       - test:render-dev-flow
+      - test:gate-guard
       - test:retro-run-report
       - test:lane-brief-template
       - test:lane-brief-p3
@@ -512,6 +512,12 @@ tasks:
       - test:lane-watch
       - test:settle-wait
       - test:lane-launch-and-waits
+      - test:integrate-handoff
+
+  test:gate-guard:
+    desc: Fixture corpus for the gate-weakening detector (offline)
+    cmds:
+      - ./ai/skills/universal/dev-flow-support/assets/test-gate-guard.sh
 
   test:agent-registry:
     desc: Schema-check the machine-readable agent registry and its cross-record invariants
