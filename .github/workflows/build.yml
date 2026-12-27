@@ -199,17 +199,20 @@ jobs:
     # The step's log ends with each group's elapsed time, slowest first.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &skills-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Native readiness tests require ancestry to the PR base.
           fetch-depth: 0
-      - uses: ./.github/actions/setup
+      - &skills-setup
+        uses: ./.github/actions/setup
         with:
           lint-tools: "true"
           # Test fixtures exercise the secret scan as well as lint tools.
           gitleaks: "true"
-      - name: Install devkit test tools
+      - &skills-tools
+        name: Install devkit test tools
         run: |
           # yq comes from the setup action above (lint-tools: "true") — do not
           # re-install it here.
@@ -218,7 +221,37 @@ jobs:
           python -m pip install "copier==${COPIER_VERSION}"
       # Group timings from Task's live started/finished lines; bash's pipefail
       # keeps the task's exit status as the step's.
-      - run: task test:project:skills --verbose 2>&1 | python3 -u scripts/ci-skill-timings.py
+      - run: task test:project:skills:tooling --verbose 2>&1 | python3 -u scripts/ci-skill-timings.py
+        shell: bash
+        env:
+          TASK_CONCURRENCY: "4"
+
+  test-skills-records:
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 60
+    steps:
+      - *skills-checkout
+      - *skills-setup
+      - *skills-tools
+      - run: task test:project:skills:records --verbose 2>&1 | python3 -u scripts/ci-skill-timings.py
+        shell: bash
+        env:
+          TASK_CONCURRENCY: "4"
+
+  test-skills-support:
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 60
+    steps:
+      - *skills-checkout
+      - *skills-setup
+      - *skills-tools
+      - run: task test:project:skills:support --verbose 2>&1 | python3 -u scripts/ci-skill-timings.py
         shell: bash
         env:
           TASK_CONCURRENCY: "4"
@@ -273,7 +306,7 @@ jobs:
     # batch result would satisfy the default branch's required `verify`.
     name: ${{ (github.event_name == 'pull_request' && startsWith(github.base_ref, 'batch/') || github.event_name == 'push' && startsWith(github.ref, 'refs/heads/batch/')) && 'verify-batch' || 'verify' }}
     if: always()
-    needs: [changes, check, repo-guards, devcontainer-permissions, test-contracts, test-helpers, test-skills, security]
+    needs: [changes, check, repo-guards, devcontainer-permissions, test-contracts, test-helpers, test-skills, test-skills-records, test-skills-support, security]
     # Runner switch: CI_RUNS_ON repo/org variable unset -> the rendered
     # default; set it to a JSON runner spec to override without a commit.
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
@@ -293,6 +326,8 @@ jobs:
           TEST_CONTRACTS_RESULT: ${{ needs.test-contracts.result }}
           TEST_HELPERS_RESULT: ${{ needs.test-helpers.result }}
           TEST_SKILLS_RESULT: ${{ needs.test-skills.result }}
+          TEST_SKILLS_RECORDS_RESULT: ${{ needs.test-skills-records.result }}
+          TEST_SKILLS_SUPPORT_RESULT: ${{ needs.test-skills-support.result }}
           SECURITY_RESULT: ${{ needs.security.result }}
         run: |
           fail=0
@@ -309,6 +344,8 @@ jobs:
           check_skipped test-contracts "$TEST_CONTRACTS_RESULT"
           check_skipped test-helpers "$TEST_HELPERS_RESULT"
           check_skipped test-skills "$TEST_SKILLS_RESULT"
+          check_skipped test-skills-records "$TEST_SKILLS_RECORDS_RESULT"
+          check_skipped test-skills-support "$TEST_SKILLS_SUPPORT_RESULT"
           check_skipped security "$SECURITY_RESULT"
           if [ "$fail" -ne 0 ]; then
             exit 1
@@ -327,8 +364,10 @@ jobs:
           TEST_CONTRACTS_RESULT: ${{ needs.test-contracts.result }}
           TEST_HELPERS_RESULT: ${{ needs.test-helpers.result }}
           TEST_SKILLS_RESULT: ${{ needs.test-skills.result }}
+          TEST_SKILLS_RECORDS_RESULT: ${{ needs.test-skills-records.result }}
+          TEST_SKILLS_SUPPORT_RESULT: ${{ needs.test-skills-support.result }}
           SECURITY_RESULT: ${{ needs.security.result }}
           DOCS_ONLY_JOBS: "devcontainer-permissions"
-        run: ./scripts/verify-ci-results.sh "changes=${CHANGES_RESULT}" "devcontainer-permissions=${DEVCONTAINER_PERMISSIONS_RESULT}" "check=${CHECK_RESULT}" "repo-guards=${REPO_GUARDS_RESULT}" "test-contracts=${TEST_CONTRACTS_RESULT}" "test-helpers=${TEST_HELPERS_RESULT}" "test-skills=${TEST_SKILLS_RESULT}" "security=${SECURITY_RESULT}"
+        run: ./scripts/verify-ci-results.sh "changes=${CHANGES_RESULT}" "devcontainer-permissions=${DEVCONTAINER_PERMISSIONS_RESULT}" "check=${CHECK_RESULT}" "repo-guards=${REPO_GUARDS_RESULT}" "test-contracts=${TEST_CONTRACTS_RESULT}" "test-helpers=${TEST_HELPERS_RESULT}" "test-skills=${TEST_SKILLS_RESULT}" "test-skills-records=${TEST_SKILLS_RECORDS_RESULT}" "test-skills-support=${TEST_SKILLS_SUPPORT_RESULT}" "security=${SECURITY_RESULT}"
 # Keep a literal final line after the inline Jinja conditionals above; with
 # trim_blocks enabled, ending on a block tag would strip the workflow's EOF newline.

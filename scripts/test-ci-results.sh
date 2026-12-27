@@ -140,6 +140,7 @@ inline="$(awk '
 [ -n "$inline" ] || fail 'inline fork aggregate was not found'
 fork_aggregate() {
     TEST_CONTRACTS_RESULT=skipped TEST_HELPERS_RESULT=skipped TEST_SKILLS_RESULT=skipped \
+        TEST_SKILLS_RECORDS_RESULT=skipped TEST_SKILLS_SUPPORT_RESULT=skipped \
         CHANGES_RESULT="$1" CHECK_RESULT=skipped REPO_GUARDS_RESULT=skipped \
         DEVCONTAINER_PERMISSIONS_RESULT=skipped TEMPLATE_TEST_RESULT=skipped \
         SESSION_CLEANUP_STRESS_RESULT="${2:-skipped}" \
@@ -148,6 +149,30 @@ fork_aggregate() {
         bash -c "$inline" >/dev/null 2>&1
 }
 fork_aggregate skipped || fail 'inline aggregate rejected deliberate fork skips'
+
+# Exercise both live commands, changing one skills result at a time.
+trusted="$(yq -r '.jobs.verify.steps[] | select(.name == "Verify required jobs succeeded") | .run' "$build_workflow")"
+skills_aggregate() {
+    local expected=$1 command=$2
+    shift 2
+    env CHANGES_RESULT="$expected" CHECK_RESULT="$expected" REPO_GUARDS_RESULT="$expected" \
+        DEVCONTAINER_PERMISSIONS_RESULT="$expected" SECURITY_RESULT="$expected" \
+        TEST_CONTRACTS_RESULT="$expected" TEST_HELPERS_RESULT="$expected" \
+        TEST_SKILLS_RESULT="$expected" TEST_SKILLS_RECORDS_RESULT="$expected" TEST_SKILLS_SUPPORT_RESULT="$expected" \
+        "$@" bash -eo pipefail -c "$command" >/dev/null 2>&1
+}
+skills_aggregate success "$trusted" || fail 'trusted aggregate rejected successful jobs'
+for variable in TEST_SKILLS_RESULT TEST_SKILLS_RECORDS_RESULT TEST_SKILLS_SUPPORT_RESULT; do
+    for result in failure cancelled skipped ''; do
+        if skills_aggregate success "$trusted" "$variable=$result"; then
+            fail "trusted aggregate accepted $variable=$result"
+        fi
+    done
+    if skills_aggregate skipped "$inline" "$variable=success"; then
+        fail "fork aggregate accepted $variable=success"
+    fi
+done
+
 if fork_aggregate failure; then
     fail 'inline aggregate accepted a classifier failure at the fork boundary'
 fi

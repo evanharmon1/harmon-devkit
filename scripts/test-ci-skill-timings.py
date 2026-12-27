@@ -2,8 +2,8 @@
 """Tests for scripts/ci-skill-timings.py and its Build workflow wiring (harmon-devkit#2358).
 
 Run by scripts/test-verify-ci-parity.sh (task test:verify-ci-parity). Covers:
-  - the live workflow: test-skills pipes the single `task test:project:skills`
-    invocation through the timing filter under `shell: bash` (pipefail), with
+  - the live workflow: each skills job pipes its partition
+    through the timing filter under `shell: bash` (pipefail), with
     TASK_CONCURRENCY 4 and a 60-minute timeout — removing the timing fails here;
   - a real tiny concurrent Taskfile run under bash pipefail: original output
     streams through, a failing task fails the pipeline, durations are per
@@ -13,15 +13,16 @@ Run by scripts/test-verify-ci-parity.sh (task test:verify-ci-parity). Covers:
     is timed from its first command, a second command never resets it,
     failed and unfinished groups, a task with no command, colored lines,
     replayed or nested output, non-identifier names, and the step summary.
-Standard library only.
+The workflow checks read YAML through the repository's yq.
 """
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import io
 import os
-import re
+import json
 import shutil
 import subprocess
 import sys
@@ -33,39 +34,85 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 FILTER = ROOT / "scripts" / "ci-skill-timings.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "build.yml"
-PIPE = "task test:project:skills --verbose 2>&1 | python3 -u scripts/ci-skill-timings.py"
+PARTS = {"test-skills": "tooling", "test-skills-records": "records", "test-skills-support": "support"}
 
 spec = importlib.util.spec_from_file_location("ci_skill_timings", FILTER)
 timings = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(timings)
 
 
-def job_block(text: str, job: str) -> list[str]:
-    lines, on = [], False
-    for line in text.splitlines():
-        if re.match(rf"^  {re.escape(job)}:\s*$", line):
-            on = True
-            continue
-        if on and re.match(r"^  [^ #]", line):
-            break
-        if on:
-            lines.append(line)
-    return lines
-
-
 class WorkflowWiring(unittest.TestCase):
-    def setUp(self) -> None:
-        self.block = job_block(WORKFLOW.read_text(encoding="utf-8"), "test-skills")
-        self.assertTrue(self.block, "build.yml has no test-skills job")
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.jobs = json.loads(subprocess.check_output(["yq", "-o=json", ".jobs", WORKFLOW]))
+        cls.tasks = json.loads(subprocess.check_output(["yq", "-o=json", ".tasks", ROOT / "Taskfile.yml"]))
 
-    def test_single_invocation_through_the_filter(self) -> None:
-        runs = [line.strip() for line in self.block if re.match(r"^\s+(- )?run: task ", line)]
-        self.assertEqual(runs, [f"- run: {PIPE}"], "test-skills must run the skills group once, through the timing filter")
+    def check_partition(self, tasks):
+        local = tasks["test:project:skills"]["deps"]
+        groups = []
+        for part in PARTS.values():
+            target = tasks["test:project:skills:" + part]
+            self.assertEqual(list(target), ["deps"])
+            self.assertTrue(target["deps"])
+            groups.extend(target["deps"])
+        self.assertCountEqual(groups, local)
+        self.assertCountEqual(local, set(local))
 
-    def test_pipefail_shell_concurrency_and_timeout(self) -> None:
-        self.assertIn("        shell: bash", self.block, "without shell: bash the pipe loses pipefail and hides failures")
-        self.assertIn('          TASK_CONCURRENCY: "4"', self.block)
-        self.assertIn("    timeout-minutes: 60", self.block)
+    def test_exact_partition(self):
+        self.check_partition(self.tasks)
+        group = self.tasks["test:project:skills:records"]["deps"][0]
+        for suffix, fault in [(":records", "omit"), (":support", "duplicate"), (":records", "unknown"), ("", "local-only")]:
+            tasks = copy.deepcopy(self.tasks)
+            deps = tasks["test:project:skills" + suffix]["deps"]
+            changed = group if fault in ("omit", "duplicate") else "test:new"
+            if fault == "omit":
+                deps.remove(changed)
+            else:
+                deps.append(changed)
+            with self.subTest(fault), self.assertRaisesRegex(AssertionError, changed):
+                self.check_partition(tasks)
+
+    def check_wiring(self, jobs):
+        verify = jobs["verify"]
+        self.assertEqual(verify["if"], "always()")
+        callers = [name for name, job in jobs.items() for step in job["steps"]
+                   if "task test:project:skills" in step.get("run", "")]
+        self.assertCountEqual(callers, PARTS)
+        fork, trusted = [step for step in verify["steps"] if "run" in step]
+        for name, part in PARTS.items():
+            job = jobs[name]
+            self.assertFalse({"needs", "strategy", "continue-on-error"}.intersection(job))
+            self.assertEqual(job["if"], jobs["check"]["if"])
+            self.assertEqual(job["timeout-minutes"], 60)
+            step = job["steps"][-1]
+            self.assertFalse({"if", "continue-on-error"}.intersection(step))
+            self.assertEqual(step["run"], f"task test:project:skills:{part} --verbose 2>&1 | python3 -u scripts/ci-skill-timings.py")
+            self.assertEqual(step["shell"], "bash")
+            self.assertEqual(step["env"]["TASK_CONCURRENCY"], "4")
+            self.assertIn(name, verify["needs"])
+            variable = name.upper().replace("-", "_") + "_RESULT"
+            for step in (fork, trusted):
+                self.assertEqual(step["env"][variable], "${{ needs." + name + ".result }}")
+            self.assertIn(f'check_skipped {name} "${variable}"', fork["run"])
+            self.assertIn(f'"{name}=${{{variable}}}"', trusted["run"])
+
+    def test_required_jobs(self):
+        self.check_wiring(self.jobs)
+        for fault in ("job", "needs", "binding", "argument"):
+            jobs = copy.deepcopy(self.jobs)
+            verify = jobs["verify"]
+            trusted = verify["steps"][-1]
+            if fault == "job":
+                del jobs["test-skills-records"]
+            elif fault == "needs":
+                verify["needs"].remove("test-skills-records")
+            elif fault == "binding":
+                env, a, b = trusted["env"], "TEST_SKILLS_RECORDS_RESULT", "TEST_SKILLS_SUPPORT_RESULT"
+                env[a], env[b] = env[b], env[a]
+            else:
+                trusted["run"] = trusted["run"].replace(' "test-skills-records=${TEST_SKILLS_RECORDS_RESULT}"', "")
+            with self.subTest(fault), self.assertRaises(AssertionError):
+                self.check_wiring(jobs)
 
 
 @unittest.skipUnless(shutil.which("task"), "the task binary is required for the live fixture")
@@ -105,6 +152,11 @@ class ConcurrentFixture(unittest.TestCase):
         self.assertRegex(report, r"\s+finished\s+slow\n")
         self.assertRegex(report, r"\s+failed\s+broken\n")
         self.assertNotRegex(report, r"\sall\n", "the invoked aggregate is not a group")
+
+    def test_single_group(self):
+        result = self.run_fixture('version: "3"\ntasks:\n  all:\n    deps: [one]\n  one:\n    cmds: ["echo ONE"]\n', self.TIMED, "all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r"== test-skills groups: .*slowest: one .* ==\n\s+\S+\s+finished\s+one\n")
 
     def test_success_and_step_summary(self) -> None:
         summary_file = Path(tempfile.mkdtemp()) / "summary.md"
