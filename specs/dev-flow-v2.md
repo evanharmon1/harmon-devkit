@@ -735,28 +735,29 @@ The v2 shape is:
   either above the bottom, is refused.
 
   Resolution precedence for the implementer Tier is normative (harmon-init
-  ADR 2026-09-30 D5): an explicit operator tier instruction from an
-  attributable channel (never repository content) > the pinned Tier > a
-  `tier:implementer:*` label, else the profile of a rigor the operator or a
-  `rigor:*` label chose > the derived Tier > the `default_rigor` profile. An
-  operator rigor instruction selects the profile and does not displace a pin;
-  an operator who means to displace one gives a tier instruction. The other
+  ADR 2026-09-30 D5, as amended by its ADR 2026-12-26): an explicit operator
+  tier instruction from an attributable channel (never repository content) >
+  the pinned Tier > a `tier:implementer:*` label > the derived Tier > the
+  resolved rigor profile's tier. Choosing a rigor, by an operator instruction,
+  a `rigor:*` label or a run profile, selects the profile and is no rung of its
+  own; an operator who means to set the implementer tier gives a tier
+  instruction. It matters here only when a classification yields no Tier: a
+  chosen rigor's profile then decides, while without one the result is
+  indeterminate (an unclassified issue takes the profile either way). The other
   four roles resolve operator tier > `tier:<role>:*` label > profile. An
   unqualified `tier:<value>` label is the issue's stored Tier: with
   `tier:pinned`, and the provenance of both the marker and the value
   verified, it is the pinned Tier, which sets the implementer only and ranks
-  above a chosen rigor; otherwise it is a cache of the derived Tier, which
-  sets the implementer only and ranks below a chosen rigor and above
-  `default_rigor`. A `tier:<role>:<value>` label is the only label-form role
-  override.
+  above the derived Tier; otherwise it is a cache of the derived Tier, which
+  sets the implementer only and ranks above the profile. A
+  `tier:<role>:<value>` label is the only label-form role override.
   Conflicting scoped `tier:<role>:*` labels resolve strongest-wins by
   `tier_order`; more than one unqualified `tier:<value>` label (with or without
   `tier:pinned`) is ambiguous and passes no Tier. Strategy conflicts are
   ambiguous: an interactive
   resolver asks, while unattended automation falls back to `default_strategy`
   with a warning. Labels remain advisory, and none outranks an explicit
-  instruction of the same kind (a trusted pin does outrank an operator rigor
-  instruction, as above): an interactive session requires operator
+  instruction of the same kind: an interactive session requires operator
   confirmation before using any off-default label resolution, while
   unattended automation acts on
   one only after verifying the label's provenance end to end against

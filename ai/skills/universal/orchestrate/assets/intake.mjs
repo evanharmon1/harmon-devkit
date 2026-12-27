@@ -278,7 +278,9 @@ function card({ marker, rows }, footer = []) {
   let group
   for (const { question, value, fallback, changed, note } of rows) {
     if (question.group !== group) lines.push('', (group = question.group))
-    lines.push(`${changed ? '*' : ' '} ${question.id}: ${describe(value)}${changed ? ` (default ${describe(fallback)})` : ''}${note ? `; ${note}` : ''}`)
+    // The policy's implementer tier applies only to an issue that has no Tier of its own.
+    const shown = question.id === 'implementer' && !changed ? describe(value).replace(/^tier [^;]+/, '$& for an issue without a Tier') : describe(value)
+    lines.push(`${changed ? '*' : ' '} ${question.id}: ${shown}${changed ? ` (default ${describe(fallback)})` : ''}${note ? `; ${note}` : ''}`)
   }
   return [...lines, ...footer].join('\n')
 }

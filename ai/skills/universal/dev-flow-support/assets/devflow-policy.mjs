@@ -3571,7 +3571,8 @@ export function decodeHistoricalPolicy(doc, detection, {
 // the shared conformance corpus (assets/.devflow-conformance-v2.json) is what
 // holds the two readers to the same answers.
 //
-// ADR 2026-09-30 D5 adds two implementer-only rungs to resolution. Every
+// ADR 2026-09-30 D5, its order amended by harmon-init's ADR 2026-12-26, adds
+// two implementer-only rungs to resolution. Every
 // input here arrives ALREADY authorized by the consumer — this reader still
 // reads no labels, issue fields, or GitHub actors. Label parsing and label
 // conflict reconciliation are the consumer's (assets/tier-inputs.mjs for the
@@ -3582,13 +3583,14 @@ export function decodeHistoricalPolicy(doc, detection, {
 //   1. operator tier instruction            (tierOverrides.implementer)
 //   2. pinned Tier, both halves trusted     (pinnedTier)
 //   3. tier:implementer:* label             (tierLabels.implementer)
-//      or the profile of a rigor the operator or a rigor:* label chose
 //   4. derived Tier                         (issueTier risk × [tier.matrix])
-//   5. default_rigor's profile tier
-// A tier input refines whatever profile resolved (ADR 2026-08-24 D5), so an
-// operator RIGOR instruction selects the profile and a pin still refines its
-// implementer tier; an operator who means to displace a pin gives a tier
-// instruction. Every other role: operator tier > label tier > profile.
+//   5. the resolved rigor profile's tier
+// A chosen rigor (operator, rigor:* label or run profile) selects the profile
+// and is no rung of its own: an operator who means to set the implementer tier
+// gives a tier instruction. It matters here only when a classification yields
+// no Tier: a chosen rigor's profile then decides, while without one the result
+// is indeterminate (an unclassified issue takes the profile either way). Every
+// other role: operator tier > label tier > profile.
 //
 // Nothing here corrects a result. A role tier that differs from its profile,
 // or a companion left below the implementer, is DISCLOSED (`disclosures`) for
@@ -3820,12 +3822,12 @@ function applyTierInputs(resolved, opts = {}) {
     } else if (Object.hasOwn(labels, role)) {
       tier = labels[role];
       source = "label";
-    } else if (role === "implementer" && !rigorChosen) {
+    } else if (role === "implementer") {
       if (issue.status === "derived") {
         tier = issue.tier;
         source = "derived";
-      } else if (issue.status === "indeterminate") {
-        // Only indeterminate when the derived rung is the one that decides.
+      } else if (issue.status === "indeterminate" && !rigorChosen) {
+        // Only when no stronger rung and no chosen rigor decides instead.
         indeterminate.push(`indeterminate: the implementer's derived Tier cannot be computed — ${issue.reason}`);
       }
     }
@@ -3943,8 +3945,8 @@ export function tierAchievabilityWarnings(resolved, registryDoc) {
  *     the corresponding scalar. A selected run profile is one operator
  *     choice for rigor, breadth, and strategy, even when an axis equals its
  *     default; label scalars it replaces are disclosed by the reader.
- *     Without a run, a chosen rigor outranks the derived Tier, while the
- *     default does not.
+ *     A chosen rigor's profile decides the implementer tier only when an
+ *     issue's classification yields no Tier; it never outranks a derived one.
  *   - tierOverrides / tierLabels: { role: tier } from an operator tier
  *     instruction (an unqualified one targets the implementer) / from
  *     authorized role-scoped tier:<role>:* labels — the only label overrides.
