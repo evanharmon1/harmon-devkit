@@ -109,7 +109,7 @@ async function slot() {
       })
       if (child.pid) active.add(child.pid)
       const closed = new Promise(resolve => {
-        child.on('error', err => output.push(err.message))
+        child.on('error', err => resolve('with error: ' + err.message))
         child.on('close', () => active.delete(child.pid))
         child.on('close', (code, signal) => resolve(signal ?? code))
       })
