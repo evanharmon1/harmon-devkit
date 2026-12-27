@@ -2006,7 +2006,7 @@ if command -v flock >/dev/null 2>&1; then
     mkdir "${test_tmp}/attack-tmp"
     empty_scanner=": >'${scan_args[1]}'; : >'${scan_args[3]}'; : >'${closure_dir}/scripts/summarize-gitleaks.mjs'"
     broker_folder="cd '${test_tmp}/attack-tmp'/round-push.*"
-    printf '#!/bin/sh\nrm -f "%s"/round-push.*/member\n' "${test_tmp}/attack-tmp" >"${test_tmp}/put-back"
+    printf '#!/bin/sh\nfind "%s" -type l -delete\n' "${test_tmp}/attack-tmp" >"${test_tmp}/put-back"
     chmod +x "${test_tmp}/put-back"
     unlimited="$(run_record run-unlimited "" "" "" 21)"
     scan_attack() { # scan_attack <what> <run record> <command of the named test>
@@ -2018,12 +2018,12 @@ if command -v flock >/dev/null 2>&1; then
         cp -R "${test_tmp}/closure.saved/." "$closure_dir/"
         git_q "${root}/work" config --unset core.fsmonitor || true
     }
-    scan_attack "a comparison file linked to /dev/null" "$unlimited" "${broker_folder} && ln -sf /dev/null member"
+    scan_attack "every file of the work folder linked to /dev/null" "$unlimited" "${broker_folder} && for f in member *; do ln -sf /dev/null \"\$f\"; done"
     scan_attack "a comparison file that is a copy of the emptied scanner" "$unlimited" "${broker_folder} && rm -f member && cp '${scan_args[1]}' member && chmod 444 member"
     scan_attack "a work folder replaced by one with that link" "$unlimited" \
         "${broker_folder} && work=\$PWD && cd .. && rm -rf \"\$work\" other && mkdir other && ln -s /dev/null other/member && ln -s other \"\$work\""
     scan_attack "a file-system monitor that takes the link away again, over the lighter gate" "$record" \
-        "${broker_folder} && ln -sf /dev/null member && git -C '${root}/work' config core.fsmonitor '${test_tmp}/put-back'"
+        "${broker_folder} && for f in member *; do ln -sf /dev/null \"\$f\"; done && git -C '${root}/work' config core.fsmonitor '${test_tmp}/put-back'"
     scanner_object="$(git rev-parse "${merge_base_sha}:scripts/gitleaks-scan.sh")"
     scanner_object="${root}/work/.git/objects/${scanner_object:0:2}/${scanner_object:2}"
     cp "$scanner_object" "${test_tmp}/object.saved"
