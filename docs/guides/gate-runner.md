@@ -108,7 +108,7 @@ A gate is admitted when all of these hold.
 
 1. **The slots.** The cores and memory of the gates that hold a slot, plus this
    gate, fit inside this machine's cores and the memory left after the kept
-   share. A slot states what its gate's class needs, and every runner counts
+   share. A slot states the gate's reservation at admission, and every runner counts
    that against the machine it sees itself.
 2. **Memory.** Available memory, less what is taken off, less what the gate
    asks for, still leaves the kept share.
@@ -120,14 +120,14 @@ A gate is admitted when all of these hold.
 Memory and load are what see work that took no slot. Two rules say what a gate
 asks for and what is taken off:
 
-- **A gate asks for what its class needs, but never for more than half of the
+- **A gate asks for its reservation, but never for more than half of the
   machine.** For memory the machine is what is left after the kept share; for
   the load it is the machine's processors. No machine is ever found all free,
   so a class that fills a small machine can still start on it. The slots are
   not changed by this: they count the full need, so such a class still runs
   alone. The price: on a machine below about 22 GB a heavy gate may use up
   part of the kept share, and below about 13 GB it can start with less
-  memory available than its class says.
+  memory available than it reserved.
 - **Every gate takes off what all held slots reserve.** Gates that start
   together have not used what they reserved yet, so it is not free, whatever
   the classes are: a `security` started right after a `verify` waits for what
@@ -138,7 +138,7 @@ asks for and what is taken off:
   gate, such as `check` or the secret scan, can be started with `task`
   directly, and nothing requires it to go through the runner.
 
-What that means with nothing held and the default share: the least available
+With initial estimates, nothing held and the default share, here is the least available
 memory a gate starts with, and the load it starts below.
 
 | Machine | light | medium | heavy |
@@ -193,14 +193,34 @@ directory the runner is started in, never from an option:
   policy file or where the file has another schema version than 2 or 3. The
   runner marks that class as assumed.
 
-The runner prints the class and where it came from on every run.
+The runner prints the class, its source and how it chose the memory reservation.
+It checks the history again while waiting. A held slot keeps its original amounts.
+`status` shows the initial classes and the actual reservations in held slots.
 
-These are first estimates and some are too low. The shell lint inside `check`
-alone took about 7 GB in this repository on 2026-12-23, while `check` counts as
-light. The runner does not correct for that. Measured cost is
-[harmon-devkit#2315](https://github.com/evanharmon1/harmon-devkit/issues/2315).
+Start with the larger of the estimate and 1.5 times the highest recorded peak.
+After five green runs in the retained history, use 1.5 times the highest peak
+of the newest eight valid runs, green or red, rounded up to MiB. Keep at least
+half the class estimate and at least 1 GiB. SIGKILL or exit 137 clears that
+gate's history because the machine may have run out of memory.
 
-A gate whose class is as large as the whole machine, or larger, is not
+On Linux, each sample sums RssAnon and RssShmem across the gate's session
+and its descendants in `/proc`. The runner waits at least 250 ms between
+sweeps, longer when needed to budget 2% of one processor. Shared mappings
+can count twice. Peaks between samples, detached orphans and unmapped
+tmpfs files in `/tmp` can escape the count. File cache is excluded.
+The runner prints and records CPU time from waited child ticks. Average
+CPU use over a run cannot tell how many cores a burst needs, so cores
+still follow the class.
+
+Only outer gates without extra arguments that finish on their own with
+at least two readable samples contribute. A stopped or unknown run contributes
+nothing. Each run gets a private JSON file under
+`~/.local/state/dev-flow/gates/costs/<digest>/`. The physical Git common
+directory and target identify the newest 32 runs. Linked worktrees share
+them across commits. Separate clones start fresh. Damaged files are ignored.
+Without readable process data or usable history the class estimates apply.
+
+A gate whose reservation is as large as the whole machine, or larger, is not
 refused. It takes the whole machine in the slots, so it runs alone, and the
 runner says so. Its memory and load checks ask for half of the machine, as
 described under "What admission checks".
@@ -259,7 +279,7 @@ slate's. A directory that is not the record of a run, a `policy.json` without
 its `rounds` and `gates` tables or with another shape, and a plan that does
 not name the run with its issue and repository are refused with 125: the
 runner guesses nothing. Without `--record` nothing here applies: the runner
-behaves as described above and writes no file.
+behaves as described above and writes no attempt file.
 
 ### The attempts of an issue
 
@@ -572,7 +592,7 @@ the outer one, and it leaves no slot record of its own.
   one container runs a heavy gate, a container with a quota of four cores
   starts nothing, because the four cores of that slot already fill its own
   four. A container limited to 8 GB of memory starts nothing either, because
-  the 8 GiB of that slot already fill what it may count. Containers without a
+  an initial 8 GiB reservation already fills what it may count. Containers without a
   quota or a limit of their own are not affected. A slot that says which
   container it belongs to would settle this; it is an addition to the slot
   record that later work can make.
@@ -592,6 +612,7 @@ the outer one, and it leaves no slot record of its own.
 |---|---|
 | `DEVFLOW_GATE_DIR` | The shared directory the operator names. Gives reserved mode when it works. |
 | `DEVFLOW_GATE_KEEP_FREE` | Share of memory kept free. Default `0.25`. |
+| `DEVFLOW_GATE_COST_RUNS` | Green runs needed to reduce the memory estimate. Integer from 1 to 32, default 5. |
 | `DEVFLOW_GATE_SLOT` | Set by the runner for its gate. Do not set it by hand. |
 | `--wait-max SECONDS` | The wait deadline. Default 14400. For a counted gate, the first request's value is the deadline of the hold. |
 | `--record DIR` | A counted gate: see "Counted gates". |

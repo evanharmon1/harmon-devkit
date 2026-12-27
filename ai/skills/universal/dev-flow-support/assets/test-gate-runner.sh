@@ -15,7 +15,7 @@ set -euo pipefail
 
 # The runner's own variables. A verify that itself runs under a runner would
 # otherwise make every case here a nested gate in somebody else's directory.
-unset DEVFLOW_GATE_DIR DEVFLOW_GATE_KEEP_FREE DEVFLOW_GATE_SLOT DEVFLOW_GATE_PROBE_ROOT
+unset DEVFLOW_GATE_DIR DEVFLOW_GATE_KEEP_FREE DEVFLOW_GATE_SLOT DEVFLOW_GATE_PROBE_ROOT DEVFLOW_GATE_COST_RUNS
 # The stub's directory starts from an empty value of this script's own: no
 # directory named in the environment is ever deleted here.
 STUB_DIR=
@@ -93,6 +93,7 @@ cat >"$tmp/bin/task" <<'STUB'
 set -u
 echo "ran $*" >>"$STUB_DIR/ran"
 case "${STUB_MODE:-ok}" in
+measure) exec python3 "$STUB_DIR/work.py" ;;
 ok) echo "gate output $*" ;;
 exit:*) exit "${STUB_MODE#exit:}" ;;
 die:*)
@@ -463,6 +464,12 @@ done
 DEVFLOW_GATE_KEEP_FREE=0 expect 0 run check
 DEVFLOW_GATE_KEEP_FREE=.5 expect 0 run check
 pass "a share that is no number from 0 up to 1 is refused, never replaced by the default"
+for runs in 0 33 2.5 +1 "" five; do
+    DEVFLOW_GATE_COST_RUNS="$runs" expect 125 run verify
+    said err DEVFLOW_GATE_COST_RUNS || fail "invalid cost threshold not named"
+    DEVFLOW_GATE_COST_RUNS="$runs" expect 125 status
+done
+DEVFLOW_GATE_COST_RUNS=32 expect 0 status
 
 # ── Exit status, arguments and signals ──────────────────────────────────────
 fresh
@@ -1654,7 +1661,254 @@ release_gates() {
     rm -f "$STUB_DIR/release"
 }
 
-# Without --record nothing is counted and nothing is written.
+# Measured costs (#2315). Only these cases expose real process readings.
+# Machine capacity is still synthetic, and HOME still belongs to this test.
+count_repo
+ln -s /proc/self "$machine_root/proc/self"
+cost_root="$own_gates/costs"
+cost_history() {
+    local digest
+    digest="$(printf '%s\0%s' "$(git -C "$work" rev-parse --path-format=absolute --git-common-dir)" "$1" | sha256sum)"
+    printf '%s/%s\n' "$cost_root" "${digest%% *}"
+}
+history="$(cost_history verify)"
+cost_number=0
+seed_cost() {
+    cost_number=$((cost_number + 1))
+    printf '{"peak_kb":%d,"cpu_ms":99999999,"samples":2,"green":%s}\n' "$(($1 * 1024))" "${2:-true}" \
+        >"$history/$(printf '%013d' "$cost_number")-00000000-0000-0000-0000-000000000000.json" || fail "cannot seed cost history"
+    return 0
+}
+# Check both sides of the memory boundary, and the amount another runner sees.
+cost_boundary() {
+    local need=$1 target=${2:-verify} before
+    before="$(ran_count)"
+    machine "$((8192 + need - 1))" 0 32768 16
+    DEVFLOW_GATE_DIR="$gates" expect 124 run "$target" --wait-max 0
+    said err "gate asks for $need MB" || fail "wrong refusal: $(<"$tmp/err")"
+    [ "$(ran_count)" = "$before" ] || fail "the refused gate started"
+    machine "$((8192 + need))" 0 32768 16
+    STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch measured run "$target" --wait-max 0
+    wait_for "an admitted cost slot" has_record
+    jq -e --argjson mb "$need" '.memory_mb == $mb' "$(slot_files)" >/dev/null || fail "slot has the wrong cost"
+    said measured.err "$need MB (" || fail "missing reservation source"
+    release_gates "$launched"
+    [ "$ended_status" -eq 0 ] || fail "measured gate failed"
+}
+
+cost_boundary 8192
+said measured.err "class estimate: 0 of 5 green runs" || fail "missing cold start"
+for i in 1 2 3 4; do seed_cost 3001; done
+seed_cost 20 false
+cost_boundary 8192
+said measured.err "class estimate: 4 of 5 green runs" || fail "a red run counted as green"
+DEVFLOW_GATE_COST_RUNS=4 cost_boundary 4502
+seed_cost 100
+echo broken >"$history/0000000000003-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json"
+echo '{"peak_kb":99999999,"green":true}' >"$history/0000000000004-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json"
+cost_boundary 4502
+said measured.err "measured: 3001 MB highest of 6 runs" || fail "missing measured peak or counted damage"
+seed_cost 7000 false
+DEVFLOW_GATE_COST_RUNS=32 cost_boundary 10500
+cost_boundary 10500
+for i in 1 2 3 4 5 6 7; do seed_cost 10; done
+cost_boundary 10500
+seed_cost 10
+cost_boundary 4096
+DEVFLOW_GATE_COST_RUNS=32 cost_boundary 10500
+cost_boundary 1024 check
+verify_history="$history"
+history="$(cost_history check)"
+seed_cost 1
+DEVFLOW_GATE_COST_RUNS=1 cost_boundary 1024 check
+history="$verify_history"
+pass "green threshold, red spikes, rounding, eight-run window and both floors reach refusal and slot"
+
+# A blocked gate reads the new low window, then holds that amount even if
+# a higher file lands. Another gate cannot change the existing slot.
+seed_cost 7000
+machine 13000 0 32768 16
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch cost-wait run verify --poll 0.1
+wait_for "the measured refusal" said cost-wait.err "gate asks for 10500 MB"
+for i in 1 2 3 4 5 6 7 8; do seed_cost 12; done
+wait_for "new reservation" has_record
+seed_cost 6000
+jq -e '.memory_mb == 4096' "$(slot_files)" >/dev/null || fail "waiter failed to learn"
+said cost-wait.err "4096 MB (measured:" || fail "changed cost not announced"
+release_gates "$launched"
+cost_boundary 9000
+original="$work"
+git -C "$work" worktree add -q --detach "$tmp/linked" HEAD
+git clone -q "$work" "$tmp/cloned"
+work="$tmp/linked"
+cost_boundary 9000
+work="$tmp/cloned"
+cost_boundary 8192
+work="$original"
+chmod 500 "$history"
+cost_boundary 8192
+said measured.err "cost history unavailable" || fail "no read-only warning"
+chmod 700 "$history"
+mv "$history" "$tmp/away"
+ln -s "$tmp/away" "$history"
+cost_boundary 8192
+said measured.err "cost history unavailable" || fail "linked store used"
+unlink "$history"
+mv "$tmp/away" "$history"
+machine 30000 0 32768 16
+STUB_MODE=exit:137 expect 137 run verify --wait-max 0
+[ -z "$(ls -A "$history")" ] || fail "exit 137 retained history"
+cost_boundary 8192
+seed_cost 7000
+machine 30000 0 32768 16
+[ "$(STUB_MODE=die:KILL ending run verify --wait-max 0)" = SIGKILL ] || fail "lost SIGKILL"
+[ -z "$(ls -A "$history")" ] || fail "SIGKILL retained history"
+pass "waiter refreshes, linked trees share, clones start cold, unsafe stores fall back, kills reset"
+
+# Observe real status reads to synchronize each child with two sweeps.
+# None of the workload's sleeps is a guess at the sampling interval.
+cat >"$tmp/observe.mjs" <<'OBSERVE'
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const read = fs.readFileSync;
+const list = fs.readdirSync;
+let polls = 0;
+fs.readdirSync = (path, ...args) => {
+  if (path === "/proc" && process.env.ONE_SAMPLE && polls++ > 0) return [];
+  return list(path, ...args);
+};
+fs.readFileSync = (path, ...args) => {
+  const result = read(path, ...args);
+  const pid = /^\/proc\/(\d+)\/status$/.exec(path)?.[1];
+  if (pid) {
+    const seen = process.env.STUB_DIR + "/" + pid + ".seen";
+    fs.appendFileSync(seen, ".");
+    if (process.env.BAD_SAMPLE && fs.statSync(seen).size >= 3) return "unreadable";
+  }
+  return result;
+};
+syncBuiltinESMExports();
+OBSERVE
+cat >"$STUB_DIR/work.py" <<'WORK'
+from pathlib import Path
+import mmap, os, subprocess, sys, time
+root = Path(os.environ['STUB_DIR'])
+def sampled():
+    seen = root / (str(os.getpid()) + '.seen')
+    end = time.monotonic() + 45
+    while not seen.exists() or seen.stat().st_size < int(os.getenv('READS', '2')):
+        assert time.monotonic() < end
+        time.sleep(.02)
+if os.getenv('NO_OBSERVATION'):
+    time.sleep(1.5)
+elif len(sys.argv) > 1:
+    size = 16 * 1024**2
+    data = mmap.mmap(-1, size) if sys.argv[1] == 'shared' else bytearray(size)
+    for i in range(0, size, 4096):
+        data[i] = 1
+    # CPU used by this waited-for grandchild must reach the runner.
+    start = time.process_time()
+    while time.process_time() - start < .06:
+        pass
+    sampled()
+    if os.getenv('PAIR'):
+        (root / sys.argv[1]).touch()
+        while not all((root / f).exists() for f in ('shared', 'private')):
+            assert root.exists()
+            time.sleep(.02)
+else:
+    def worker(kind):
+        return subprocess.Popen([sys.executable, __file__, kind], start_new_session=kind == 'shared')
+    if os.getenv('PAIR'):
+        children = [worker('shared'), worker('private')]
+        assert [p.wait() for p in children] == [0, 0]
+    elif os.getenv('SERIAL'):
+        for kind in ('shared', 'private'):
+            assert worker(kind).wait() == 0
+    else:
+        sampled()
+    sys.exit(int(os.getenv('RESULT', '0')))
+WORK
+measure_gate() {
+    NODE_OPTIONS="--import $tmp/observe.mjs" STUB_MODE=measure expect "$@"
+}
+machine 40000 0 65536 16
+# An unrelated 48 MiB sibling remains alive for both measurements.
+python3 -c 'import sys,time,pathlib
+data = bytearray(48 * 1024**2)
+path = pathlib.Path(sys.argv[1])
+path.touch()
+while path.exists(): time.sleep(.05)' "$STUB_DIR/outsider" &
+outsider=$!
+started+=("$outsider")
+wait_for "the unrelated allocation" test -f "$STUB_DIR/outsider"
+PAIR=yes measure_gate 0 run verify
+said err "KiB, CPU " || fail "measured cost missing: $(<"$tmp/err")"
+pair="$(jq -e 'select(.green and .cpu_ms >= 100 and .samples >= 2) | .peak_kb' "$history"/*.json)"
+[ "$pair" -gt 32768 ] && [ "$pair" -lt 81920 ] || fail "wrong pair or unrelated process included: $pair"
+[ "$(stat -c %a "$history")" = 700 ] && [ "$(stat -c %a "$history"/*.json)" = 600 ] || fail "cost modes"
+SERIAL=yes RESULT=9 measure_gate 9 run verify
+serial="$(jq -se '.[] | select(.green == false) | .peak_kb' "$history"/*.json)"
+[ "$serial" -gt 16384 ] && [ "$((pair - serial))" -gt 15000 ] || fail "serial $serial vs concurrent $pair"
+unlink "$STUB_DIR/outsider"
+ended "$outsider"
+pass "concurrent anonymous and shared memory, separate session, disjoint peaks, sibling exclusion and CPU"
+
+cost_count() {
+    [ "$(find "$history" -name '*.json' | wc -l)" -eq "$1" ]
+}
+BAD_SAMPLE=1 READS=3 measure_gate 0 run verify
+cost_count 2 || fail "recorded a run after a broken sample"
+ONE_SAMPLE=1 READS=1 measure_gate 0 run verify
+cost_count 2 || fail "recorded only one sample"
+NO_OBSERVATION=1 measure_gate 0 run verify -- part
+cost_count 2 || fail "recorded an argument-limited gate"
+hold_record "$(slot 7)" '{"format":1,"cores":1,"memory_mb":1024}'
+DEVFLOW_GATE_SLOT="$(slot 7)" NO_OBSERVATION=1 measure_gate 0 run verify
+let_go
+cost_count 2 || fail "recorded a nested gate"
+rm -f "$STUB_DIR"/entered.*
+NODE_OPTIONS="--import $tmp/observe.mjs" PATH="$tmp/stops:$PATH" STUB_MODE=stop-zero launch cost-stop run verify
+wait_for "stoppable gate" entered 1
+cost_sampled_twice() {
+    local marker seen
+    for marker in "$STUB_DIR"/entered.*; do
+        seen="$STUB_DIR/${marker##*.}.seen"
+        [ -f "$seen" ] && [ "$(wc -c <"$seen")" -ge 2 ] && return 0
+    done
+    return 1
+}
+wait_for "two samples before stop" cost_sampled_twice
+kill -TERM "$launched"
+ended "$launched"
+[ "$ended_status" = 0 ] && cost_count 2 || fail "stop-to-zero changed status or recorded a run"
+pass "incomplete, argument-limited, nested and stopped gates do not train admission"
+
+NODE_OPTIONS="--import $tmp/observe.mjs" STUB_MODE=measure launch cost-a run verify
+first_writer="$launched"
+NODE_OPTIONS="--import $tmp/observe.mjs" STUB_MODE=measure launch cost-b run verify
+second_writer="$launched"
+ended "$first_writer"
+[ "$ended_status" = 0 ] || fail "first writer failed"
+ended "$second_writer"
+[ "$ended_status" = 0 ] && cost_count 4 || fail "lost a concurrent writer"
+for i in {1..30}; do seed_cost 10; done
+measure_gate 0 run verify
+cost_count 32 || fail "history was not trimmed to 32 files"
+[ -z "$(git -C "$work" status --porcelain)" ] && [ ! -e "$work/.git/dev-flow-v2" ] || fail "costs changed the checkout"
+chmod 500 "$history"
+RESULT=17 measure_gate 17 run verify
+[ "$(grep -c 'cost history unavailable' "$tmp/err")" = 1 ] || fail "expected one cost warning"
+cost_record="$(record run-cost budget=1)"
+measure_gate 0 run verify --record "$cost_record"
+tail -1 "$tmp/err" >"$tmp/cost-verdict"
+said cost-verdict "attempt 1 of verify is green" || fail "cost failure changed the counted verdict"
+chmod 700 "$history"
+cost_count 32 || fail "wrote into read-only history"
+unlink "$machine_root/proc/self"
+pass "independent cost files survive concurrent writers, expire and never change exit or Git state"
+
+# Without --record no attempt is counted or written.
 count_repo
 DEVFLOW_GATE_DIR="$gates" expect 0 run verify
 [ ! -e "$work/.git/dev-flow-v2" ] || fail "a gate without --record wrote into the git directory"
