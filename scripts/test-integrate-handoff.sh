@@ -78,16 +78,20 @@ const first = ['f', 'status', 'resume', 'exits']
 const queue = jobs === '1' ? names : [...first, ...names.filter(name => !first.includes(name))]
 const active = new Set()
 const completed = []
+// An interruption stops scheduling, fails the run and stops worker groups within
+// seconds. We remove their folders once writers stop. Detached probes run to
+// their own limits and can still write after the group is gone.
 let stopping
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
   process.exitCode = 1
   stopping ??= Promise.all([...active].map(async pid => {
     try {
-      for (let i = 0; i < 15; i++) { // A driver can outlive its worker by up to cleanupLimitMs.
+      for (let i = 0; i < 5; i++) {
         process.kill(-pid, signal)
         await delay(1000)
         process.kill(-pid, 0)
       }
+      process.kill(-pid, 'SIGKILL')
     } catch (err) { if (err.code !== 'ESRCH') console.error(err) }
   }))
 })
@@ -106,7 +110,7 @@ async function slot() {
       if (child.pid) active.add(child.pid)
       const closed = new Promise(resolve => {
         child.on('error', err => output.push(err.message))
-        child.on('exit', () => active.delete(child.pid))
+        child.on('close', () => active.delete(child.pid))
         child.on('close', (code, signal) => resolve(signal ?? code))
       })
       for await (const line of createInterface({ input: child.stdout })) {
