@@ -1739,6 +1739,10 @@ for i in {1..3}; do seed_cost 10; done
 cost_boundary 7200 early
 seed_cost 10
 cost_boundary 4096 early
+# The ninth green is still in scope at a threshold of nine, despite eight reds.
+DEVFLOW_GATE_COST_RUNS=9 cost_boundary 7200 early
+seed_cost 10
+DEVFLOW_GATE_COST_RUNS=9 cost_boundary 4096 early
 
 history="$(cost_history spike)"
 mkdir -m 700 "$history"
@@ -1749,6 +1753,7 @@ seed_cost 10 false
 cost_boundary 8400 spike
 seed_cost 10
 cost_boundary 4096 spike
+DEVFLOW_GATE_COST_RUNS=9 cost_boundary 8400 spike
 history="$verify_history"
 pass "only green runs advance the window for green and red peaks"
 
@@ -1766,6 +1771,8 @@ if said cost-wait.err "null MB"; then fail "whole-machine notice used a missing 
 machine 13000 0 32768 16
 wait_for "new reservation" has_record
 seed_cost 6000
+DEVFLOW_GATE_DIR="$gates" expect 124 run verify --wait-max 0
+said err "held slots reserve 4096 MB, the gate asks for 7200 MB" || fail "second runner miscounted reservations: $(<"$tmp/err")"
 jq -e '.memory_mb == 4096' "$(slot_files)" >/dev/null || fail "waiter failed to learn"
 said cost-wait.err "4096 MB (measured:" || fail "changed cost not announced"
 release_gates "$launched"
@@ -1931,8 +1938,8 @@ pass "partial write between two good readings leaves only good files"
 
 mkdir "$tmp/no-getconf"
 for tool in node git flock bash python3 task; do ln -s "$(command -v "$tool")" "$tmp/no-getconf/$tool"; done
-PATH="$tmp/no-getconf" measure_gate 0 run ticks
-jq -e '.samples >= 2 and .cpu_ms >= 0' "$(cost_history ticks)"/*.json >/dev/null || fail "no reading without getconf"
+PATH="$tmp/no-getconf" SERIAL=1 measure_gate 0 run ticks
+jq -e '.samples >= 2 and .cpu_ms > 0' "$(cost_history ticks)"/*.json >/dev/null || fail "missing child CPU time without getconf"
 pass "costs work without getconf"
 
 history="$(cost_history clock)"

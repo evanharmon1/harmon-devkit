@@ -233,7 +233,8 @@ function gateCosts(gate, estimate, threshold) {
       }
       const greens = runs.filter(run => run.green);
       const ready = greens.length >= threshold;
-      const window = ready && greens.length >= 8 ? runs.slice(0, runs.indexOf(greens[7]) + 1) : runs;
+      const oldest = greens[Math.max(8, threshold) - 1];
+      const window = oldest ? runs.slice(0, runs.indexOf(oldest) + 1) : runs;
       const peak = Math.max(0, ...window.map(run => run.peak_kb));
       const memory_mb = Math.max(1024, ready ? estimate / 2 : estimate, Math.ceil(1.2 * peak / 1024));
       const source = ready || memory_mb > estimate ? `measured: ${Math.ceil(peak / 1024)} MB highest of ${window.length} runs` : `class estimate: ${greens.length} of ${threshold} green runs`;

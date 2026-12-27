@@ -203,9 +203,9 @@ It checks the history again while waiting. A held slot keeps its original amount
 
 Start with the larger of the estimate and 1.2 times the highest recorded peak.
 The margin is only 20% because the kept share already covers what sampling misses.
-After five green runs, use 1.2 times the highest peak through the eighth
-newest green run, including all newer reds. With fewer than eight greens,
-use all retained runs. Round up to MiB and keep at least half the class
+After N green runs (`DEVFLOW_GATE_COST_RUNS`, default 5), use 1.2 times the
+highest peak among the newest max(8, N) greens and all newer reds, or all
+retained runs if fewer. Round up to MiB and keep at least half the class
 estimate and 1 GiB. SIGKILL and exit 137 count as red when sampled.
 
 On Linux, each sample sums RssAnon and RssShmem across the gate's session
@@ -223,7 +223,8 @@ Only outer gates without extra arguments that finish on their own with
 at least two readable samples contribute. A stopped or unknown run contributes
 nothing. Each run gets a private JSON file under
 `~/.local/state/dev-flow/gates/costs/<digest>/`. The physical path of the Git
-common directory and the target identify the newest 32 runs. Linked worktrees
+common directory and the target identify the newest 32 runs. At that limit,
+even a red run can displace an older peak. Linked worktrees
 and a new clone at the same path inherit that history. Damaged files are ignored.
 Without readable process data or usable history the class estimates apply.
 
