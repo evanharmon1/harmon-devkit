@@ -48,6 +48,7 @@ class WorkflowWiring(unittest.TestCase):
         cls.tasks = json.loads(subprocess.check_output(["yq", "-o=json", ".tasks", ROOT / "Taskfile.yml"]))
 
     def check_partition(self, tasks):
+        self.assertEqual(list(tasks["test:project:skills"]), ["deps"])
         local = tasks["test:project:skills"]["deps"]
         groups = []
         for part in PARTS.values():
@@ -60,6 +61,8 @@ class WorkflowWiring(unittest.TestCase):
 
     def test_exact_partition(self):
         self.check_partition(self.tasks)
+        with mock.patch.dict(self.tasks["test:project:skills"], cmds=["true"]), self.assertRaises(AssertionError):
+            self.check_partition(self.tasks)
         group = self.tasks["test:project:skills:records"]["deps"][0]
         for suffix, fault in [(":records", "omit"), (":support", "duplicate"), (":records", "unknown"), ("", "local-only")]:
             tasks = copy.deepcopy(self.tasks)
@@ -79,8 +82,13 @@ class WorkflowWiring(unittest.TestCase):
                    if "task test:project:skills" in step.get("run", "")]
         self.assertCountEqual(callers, PARTS)
         fork, trusted = [step for step in verify["steps"] if "run" in step]
+        for scope in (verify, fork, trusted):
+            self.assertNotIn("continue-on-error", scope)
+        self.assertEqual(trusted["env"]["EXPECTED_RESULT"], "success")
         for name, part in PARTS.items():
             job = jobs[name]
+            self.assertNotIn(name, trusted["env"]["DOCS_ONLY_JOBS"].split())
+            self.assertEqual(job["steps"][:-1], jobs["test-skills"]["steps"][:-1])
             self.assertFalse({"needs", "strategy", "continue-on-error"}.intersection(job))
             self.assertEqual(job["if"], jobs["check"]["if"])
             self.assertEqual(job["timeout-minutes"], 60)
@@ -98,6 +106,11 @@ class WorkflowWiring(unittest.TestCase):
 
     def test_required_jobs(self):
         self.check_wiring(self.jobs)
+        verify = self.jobs["verify"]
+        fork, trusted = [step for step in verify["steps"] if "run" in step]
+        for scope in (verify, fork, trusted):
+            with mock.patch.dict(scope, {"continue-on-error": True}), self.assertRaises(AssertionError):
+                self.check_wiring(self.jobs)
         for fault in ("job", "needs", "binding", "argument"):
             jobs = copy.deepcopy(self.jobs)
             verify = jobs["verify"]

@@ -193,10 +193,8 @@ jobs:
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
-    # 60 minutes, as for check (#2358): on main this job's runs varied from
-    # 17m27s to 28m50s, with cancellations at the old 30m limit; on #2554 run
-    # 50793120491 passed in 23m42s while both attempts of 50802508462 hit 30m.
-    # The step's log ends with each group's elapsed time, slowest first.
+    # Run tooling alone, the four record groups together and the other 44 in support.
+    # All three keep 60 minutes because the old 30-minute limit cut runs short (#2358).
     timeout-minutes: 60
     steps:
       - &skills-checkout
