@@ -197,9 +197,8 @@ directory the runner is started in, never from an option:
   policy file or where the file has another schema version than 2 or 3. The
   runner marks that class as assumed.
 
-The runner prints the class, its source and how it chose the memory reservation.
-It checks the history again while waiting. A held slot keeps its original amounts.
-`status` shows the initial classes and the actual reservations in held slots.
+The runner prints the class, its source and the reservation, rereading history while waiting.
+`status` shows initial classes and the unchanged reservations of held slots.
 
 Start with the larger of the estimate and 1.2 times the highest recorded peak.
 The margin is only 20% because the kept share already covers what sampling misses.
@@ -208,25 +207,28 @@ highest peak among the newest max(8, N) greens and all newer reds, or all
 retained runs if fewer. Round up to MiB and keep at least half the class
 estimate and 1 GiB. SIGKILL and exit 137 count as red when sampled.
 
-On Linux, each sample sums RssAnon and RssShmem across the gate's session
-and its descendants in `/proc`. The runner waits at least 250 ms between
-sweeps, longer when needed to budget 2% of one processor. A process that
-has exited or whose memory fields cannot be read contributes zero. The
-runner skips a failed sweep and keeps sampling. Shared mappings can count
-twice. Peaks between samples, detached orphans and unmapped
-tmpfs files in `/tmp` can escape the count. File cache is excluded.
-The runner prints and records CPU time from waited child ticks. Average
-CPU use over a run cannot tell how many cores a burst needs, so cores
-still follow the class.
+On Linux, each sweep sums RssAnon and RssShmem in `/proc` across the gate's session and
+descendants. Sweeps wait at least 250 ms, longer to stay within 2% of one processor.
+Unreadable processes contribute zero. Failed sweeps are skipped. Shared mappings can
+count twice. Peaks between sweeps, detached orphans and unmapped tmpfs files in `/tmp`
+can escape the count. File cache is excluded. The runner prints and records CPU time
+from waited child ticks. Cores follow the class because averages hide bursts.
 
-Only outer gates without extra arguments that finish on their own with
-at least two readable samples contribute. A stopped or unknown run contributes
-nothing. Each run gets a private JSON file under
-`~/.local/state/dev-flow/gates/costs/<digest>/`. The physical path of the Git
-common directory and the target identify the newest 32 runs. At that limit,
-even a red run can displace an older peak. Linked worktrees
-and a new clone at the same path inherit that history. Damaged files are ignored.
-Without readable process data or usable history the class estimates apply.
+Only outer gates without extra arguments that finish on their own with two or more
+samples contribute. Stopped or unknown runs do not. Each run gets a private JSON file.
+Only the newest 32 remain, so even a red run can displace a peak. Damaged files are
+ignored. Without readable process data or usable history the class estimates apply.
+
+Linked worktrees and clones reusing the same physical Git common directory path share history.
+Set the target below to print its folder. Removing that folder or all of `costs`
+restores class estimates without touching slots, attempts or repository files.
+
+```sh
+target=check
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+digest=$(printf '%s\0%s' "$(realpath "$common")" "$target" | sha256sum)
+printf '%s\n' "$HOME/.local/state/dev-flow/gates/costs/${digest%% *}"
+```
 
 A gate whose reservation is as large as the whole machine, or larger, is not
 refused. It takes the whole machine in the slots, so it runs alone, and the

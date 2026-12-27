@@ -1822,6 +1822,7 @@ fs.writeFileSync = (file, data, ...args) => {
 };
 fs.readdirSync = (path, ...args) => {
   if (path === "/proc") {
+    if (process.env.NO_OBSERVATION) fs.appendFileSync(process.env.NO_OBSERVATION, "sweep");
     polls++;
     if (process.env.ONE_SAMPLE && polls > 1) return [];
     if (process.env.BAD_SAMPLE && polls === 2) throw new Error("interrupted sweep");
@@ -1831,6 +1832,8 @@ fs.readdirSync = (path, ...args) => {
 };
 fs.readFileSync = (path, ...args) => {
   const result = read(path, ...args);
+  // Count the synchronous CPU baseline too, even if the gate ends before the first sweep.
+  if (path === "/proc/self/stat" && process.env.NO_OBSERVATION) fs.appendFileSync(process.env.NO_OBSERVATION, ".");
   const pid = /^\/proc\/(\d+)\/status$/.exec(path)?.[1];
   if (pid) {
     const seen = process.env.STUB_DIR + "/" + pid + ".seen";
@@ -1869,8 +1872,6 @@ elif os.getenv('CHURN'):
                 time.sleep(.01)
         finally:
             child.terminate()
-elif os.getenv('NO_OBSERVATION'):
-    time.sleep(1.5)
 elif len(sys.argv) > 1:
     size = 16 * 1024**2
     data = mmap.mmap(-1, size) if sys.argv[1] == 'shared' else bytearray(size)
@@ -1897,6 +1898,8 @@ else:
             assert worker(kind).wait() == 0
     else:
         sampled()
+        if os.getenv('DIRTY_AFTER_SAMPLES'):
+            Path('left-behind').touch()
     sys.exit(int(os.getenv('RESULT', '0')))
 WORK
 measure_gate() {
@@ -1920,9 +1923,10 @@ history="$(cost_history unsampled)"
 mkdir -m 700 "$history"
 seed_cost 7000
 before="$(ls "$history")"
-[ "$(STUB_MODE=die:KILL ending run unsampled)" = SIGKILL ] || fail "lost immediate SIGKILL"
+[ "$(NODE_OPTIONS="--import $tmp/observe.mjs" ONE_SAMPLE=1 READS=1 STUB_MODE=measure KILLED=1 ending run unsampled)" = SIGKILL ] ||
+    fail "lost SIGKILL after one sample"
 [ "$(ls "$history")" = "$before" ] || fail "unsampled kill changed history"
-STUB_MODE=exit:137 expect 137 run unsampled
+ONE_SAMPLE=1 READS=1 RESULT=137 measure_gate 137 run unsampled
 [ "$(ls "$history")" = "$before" ] || fail "unsampled 137 changed history"
 cost_boundary 8400 unsampled
 pass "kills without readings preserve the reservation"
@@ -1987,11 +1991,14 @@ jq -e '.samples == 2' "$(cost_history retry)"/*.json >/dev/null ||
 pass "short child exits count as zero and failed sweeps do not stop sampling"
 ONE_SAMPLE=1 READS=1 measure_gate 0 run verify
 cost_count 2 || fail "recorded only one sample"
-NO_OBSERVATION=1 measure_gate 0 run verify -- part
+NO_OBSERVATION="$tmp/argument.reads" NODE_OPTIONS="--import $tmp/observe.mjs" expect 0 run verify -- part
+# An outer gate checks /proc availability once to choose its reservation.
+[ "$(<"$tmp/argument.reads")" = . ] || fail "sampled an argument-limited gate"
 cost_count 2 || fail "recorded an argument-limited gate"
 hold_record "$(slot 7)" '{"format":1,"cores":1,"memory_mb":1024}'
-DEVFLOW_GATE_SLOT="$(slot 7)" NO_OBSERVATION=1 measure_gate 0 run verify
+DEVFLOW_GATE_SLOT="$(slot 7)" NO_OBSERVATION="$tmp/nested.reads" NODE_OPTIONS="--import $tmp/observe.mjs" expect 0 run verify
 let_go
+[ ! -e "$tmp/nested.reads" ] || fail "sampled a nested gate"
 cost_count 2 || fail "recorded a nested gate"
 rm -f "$STUB_DIR"/entered.*
 NODE_OPTIONS="--import $tmp/observe.mjs" PATH="$tmp/stops:$PATH" STUB_MODE=stop-zero launch cost-stop run verify
@@ -2036,8 +2043,15 @@ tail -1 "$tmp/err" >"$tmp/cost-verdict"
 said cost-verdict "attempt 1 of verify is green" || fail "cost failure changed the counted verdict"
 chmod 700 "$history"
 cost_count 32 || fail "wrote into read-only history"
-unlink "$machine_root/proc/self"
 pass "independent cost files survive concurrent writers, expire and never change exit or Git state"
+
+history="$(cost_history dirty)"
+cost_record="$(record run-cost-unknown issue=8 gate=dirty budget=1)"
+DIRTY_AFTER_SAMPLES=1 measure_gate 125 run dirty --record "$cost_record"
+said err "attempt 1 of dirty is unknown" || fail "dirty gate did not end unknown: $(<"$tmp/err")"
+cost_count 0 || fail "a sampled gate with unknown verdict trained admission"
+unlink "$machine_root/proc/self"
+pass "a counted gate that dirties its checkout after two samples leaves no measurement"
 
 # Without --record no attempt is counted or written.
 count_repo
