@@ -70,7 +70,7 @@
       "id": "rigor",
       "group": "rigor",
       "question": "Which rigor does the slate run at?",
-      "explanation": "Sets the review rounds, the role tiers and the lane limits. The later questions show their defaults at the rigor chosen here.",
+      "explanation": "Sets the review rounds, the role tiers and the lane limits; a tier you name, a pinned Tier, a tier:implementer:* label or the issue's Tier comes before the rigor's implementer tier. The later questions show their defaults at the rigor chosen here.",
       "options_from": "rigor.order",
       "default": { "policy": "rigor.level" }
     },
@@ -135,7 +135,7 @@
       "id": "implementer",
       "group": "models",
       "question": "Who implements the lanes?",
-      "explanation": "The policy picks a model by tier from its family order. A named harness and model replaces that for every lane.",
+      "explanation": "The implementer's tier is a tier you name, then a pinned Tier, then a tier:implementer:* label, then the issue's own Tier; the tier shown is for an issue with none. The policy picks a model by tier from its family order, and a named harness and model replaces that for every lane.",
       "options": [{ "value": "default", "label": "The policy's choice by tier" }],
       "free_text": "a harness and model, or the last slate's answer",
       "default": { "policy": ["roles.implementer.tier", "roles.implementer.families", "roles.implementer.harnesses"] }
