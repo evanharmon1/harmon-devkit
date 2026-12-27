@@ -152,6 +152,7 @@ fork_aggregate skipped || fail 'inline aggregate rejected deliberate fork skips'
 
 # Exercise both live commands, changing one skills result at a time.
 trusted="$(yq -r '.jobs.verify.steps[] | select(.name == "Verify required jobs succeeded") | .run' "$build_workflow")"
+[ -n "$trusted" ] || fail 'verify step "Verify required jobs succeeded" was not found or has no command'
 skills_aggregate() (
     local expected=$1 command=$2
     shift 2

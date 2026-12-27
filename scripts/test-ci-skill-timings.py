@@ -75,20 +75,24 @@ class WorkflowWiring(unittest.TestCase):
             with self.subTest(fault), self.assertRaisesRegex(AssertionError, changed):
                 self.check_partition(tasks)
 
+    def aggregate_steps(self, verify):
+        steps = {step.get("name"): step for step in verify["steps"]}
+        return steps["Verify deliberate skips at the untrusted-fork boundary"], steps["Verify required jobs succeeded"]
+
     def check_wiring(self, jobs):
         verify = jobs["verify"]
         self.assertEqual(verify["if"], "always()")
-        callers = [name for name, job in jobs.items() for step in job["steps"]
+        callers = [name for name, job in jobs.items() for step in job.get("steps", [])
                    if "task test:project:skills" in step.get("run", "")]
         self.assertCountEqual(callers, PARTS)
-        fork, trusted = [step for step in verify["steps"] if "run" in step]
+        fork, trusted = self.aggregate_steps(verify)
         for scope in (verify, fork, trusted):
             self.assertNotIn("continue-on-error", scope)
         self.assertEqual(trusted["env"]["EXPECTED_RESULT"], "success")
         for name, part in PARTS.items():
             job = jobs[name]
             self.assertNotIn(name, trusted["env"]["DOCS_ONLY_JOBS"].split())
-            self.assertEqual(job, {**jobs["test-skills"], "steps": job["steps"]})
+            self.assertTrue(job == {**jobs["test-skills"], "steps": job["steps"]}, f"{name}: skills jobs must share all settings except steps")
             self.assertEqual(job["steps"][:-1], jobs["test-skills"]["steps"][:-1])
             self.assertFalse({"needs", "strategy", "continue-on-error"}.intersection(job))
             self.assertEqual(job["if"], jobs["check"]["if"])
@@ -108,14 +112,14 @@ class WorkflowWiring(unittest.TestCase):
     def test_required_jobs(self):
         self.check_wiring(self.jobs)
         verify = self.jobs["verify"]
-        fork, trusted = [step for step in verify["steps"] if "run" in step]
+        fork, trusted = self.aggregate_steps(verify)
         for scope in (verify, fork, trusted):
             with mock.patch.dict(scope, {"continue-on-error": True}), self.assertRaises(AssertionError):
                 self.check_wiring(self.jobs)
         for fault in ("job", "needs", "binding", "argument"):
             jobs = copy.deepcopy(self.jobs)
             verify = jobs["verify"]
-            trusted = verify["steps"][-1]
+            _, trusted = self.aggregate_steps(verify)
             if fault == "job":
                 del jobs["test-skills-records"]
             elif fault == "needs":
