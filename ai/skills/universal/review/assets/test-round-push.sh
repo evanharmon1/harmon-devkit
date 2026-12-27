@@ -500,7 +500,7 @@ echo "  -> the gate's own output is never captured to a file that could leak or 
 grep -F -- 'gate_log' "$helper" >/dev/null &&
     fail "a captured gate log is exactly what let a failing gate's output — which can legitimately contain credentials — get replayed into a refusal message, and it was never registered for cleanup either (Codex cloud review, confirmed both); the gate must inherit this script's own stdout/stderr instead"
 grep -F -- '    env -u GIT_NO_REPLACE_OBJECTS node "$gate_runner_script" run "$gate_target" --record "$run_record" || gate_rc=$?' "$helper" >/dev/null &&
-    grep -F -- '    env -u GIT_NO_REPLACE_OBJECTS task "$@"' "$helper" >/dev/null ||
+    grep -F -- '    env -u GIT_NO_REPLACE_OBJECTS task "$1"' "$helper" >/dev/null ||
     fail "the required target must run with its output inherited and GIT_NO_REPLACE_OBJECTS unset, through the gate runner or directly"
 
 echo "  -> the write is bound to the validated push URL, not a fresh remote-name resolution"
@@ -1660,10 +1660,9 @@ tasks:
   fixture-test:
     aliases: [short-name]
     cmds: ['echo test >>"$GATE_LOG"', 'test -z "${DURING_TEST:-}" || sh -c "$DURING_TEST"']
-  up-to-date-test:
+  labelled-test:
     label: a label
-    status: ['true']
-    cmds: ['echo up-to-date >>"$GATE_LOG"']
+    cmds: ['echo labelled >>"$GATE_LOG"']
 EOF
     [ -z "${2:-}" ] || "$2"
     git_q "${root}/work" add -A
@@ -1918,9 +1917,9 @@ if command -v flock >/dev/null 2>&1; then
     rm -f "$GATE_LOG"
     fix_sha="$(commit_on "${root}/work" "fix: code" code.sh "four")"
     refused_without_a_name "a code fix after a revert" "$fix_sha" "$revert_sha"
-    push_counted "$fix_sha" "$revert_sha" --run-record "$record" --fix-test up-to-date-test
+    push_counted "$fix_sha" "$revert_sha" --run-record "$record" --fix-test labelled-test
     assert_rc 0
-    [ "$(gates_run)" = "check up-to-date " ] || fail "a named test with a label that calls itself up to date did not run: '$(gates_run)'"
+    [ "$(gates_run)" = "check labelled " ] || fail "a named test with a label did not run: '$(gates_run)'"
     # An entry that the matcher cannot use makes every difference code, but no
     # difference is still none.
     spaced_docs_path() {
@@ -1931,6 +1930,9 @@ if command -v flock >/dev/null 2>&1; then
     record="$(run_record run-a 1)"
     first_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
     lane_gate "$record"
+    rm -f "$GATE_LOG"
+    refused_without_a_name "a code fix before the first push" "$(commit_on "${root}/work" "fix: code" code.sh "two")" absent
+    git_q "${root}/work" reset --hard "$first_sha"
     push_counted "$first_sha" absent --run-record "$record"
     assert_rc 0
     rm -f "$GATE_LOG"
@@ -1965,13 +1967,15 @@ if command -v flock >/dev/null 2>&1; then
     for name in no-such-test short-name; do
         name_refused "$name" "'${name}' is no target of the pushed tree's Taskfile; name one that it has, or add one in the fix"
     done
-    # Where the targets cannot be listed the name is refused when it is started.
+    # Where the targets cannot be listed no name can be checked: an alias of the
+    # full gate would run uncounted.
     mkdir -p "${test_tmp}/no-listing"
     printf '#!/usr/bin/env bash\n[ "$1" != --list-all ] || exit 1\nexec %q "$@"\n' "$(command -v task)" >"${test_tmp}/no-listing/task"
     chmod +x "${test_tmp}/no-listing/task"
-    PATH="${test_tmp}/no-listing:$PATH" push_counted "$fix_sha" "$pushed_sha" --run-record "$record" --fix-test no-such-test
+    PATH="${test_tmp}/no-listing:$PATH" push_counted "$fix_sha" "$pushed_sha" --run-record "$record" --fix-test fixture-test
     assert_rc 3
-    printf '%s' "$err" | grep -F "named test 'no-such-test' did not pass (exit " >/dev/null || fail "an unknown test without a listing did not refuse the push: $err"
+    [ -z "$(gates_run)" ] || fail "a push whose targets cannot be listed ran '$(gates_run)'"
+    printf '%s' "$err" | grep -F "the targets of the pushed tree could not be listed, so the names of --fix-test cannot be checked; the way out is " >/dev/null || fail "a listing that fails did not refuse the push: $err"
     [ "$(remote_main)" = "$pushed_sha" ] || fail "a push with a refused name landed"
 
     echo "  -> what a named test changes is seen like what a gate changes"
@@ -2020,6 +2024,11 @@ if command -v flock >/dev/null 2>&1; then
         "${broker_folder} && work=\$PWD && cd .. && rm -rf \"\$work\" other && mkdir other && ln -s /dev/null other/member && ln -s other \"\$work\""
     scan_attack "a file-system monitor that takes the link away again, over the lighter gate" "$record" \
         "${broker_folder} && ln -sf /dev/null member && git -C '${root}/work' config core.fsmonitor '${test_tmp}/put-back'"
+    scanner_object="$(git rev-parse "${merge_base_sha}:scripts/gitleaks-scan.sh")"
+    scanner_object="${root}/work/.git/objects/${scanner_object:0:2}/${scanner_object:2}"
+    cp "$scanner_object" "${test_tmp}/object.saved"
+    scan_attack "a scanner object that git finds and cannot read" "$unlimited" "chmod u+w '${scanner_object}' && head -c 100 '${test_tmp}/object.saved' >'${scanner_object}'"
+    cp "${test_tmp}/object.saved" "$scanner_object"
     git_q "${root}/work" reset --hard "$clean_sha"
 
     echo "  -> a test target that the pushed commit adds can be named, and a push leaves no file behind, landed or refused"
@@ -2037,6 +2046,13 @@ if command -v flock >/dev/null 2>&1; then
     [ "$(gates_run)" = "check test check new test " ] || fail "the tests of the two pushes ran as '$(gates_run)'"
     printf '%s\n' "$out" | grep -Fx "ROUND-TESTS-${fix_sha}: new-test fixture-test" >/dev/null || fail "the evidence line does not name both tests: $out"
     [ "$(remote_main)" = "$fix_sha" ] || fail "the push with a test target of its own did not land"
+    pushed_sha=$fix_sha
+    fix_sha="$(commit_on "${root}/work" "fix: code" code.sh "five")"
+    DURING_TEST="chmod 500 '${test_tmp}'/push-tmp/round-push.*" TMPDIR="${test_tmp}/push-tmp" \
+        push_counted "$fix_sha" "$pushed_sha" --run-record "$record" --fix-test fixture-test
+    chmod -R u+w "${test_tmp}/push-tmp"
+    assert_rc 0
+    [ "$(remote_main)" = "$fix_sha" ] || fail "a push whose cleanup failed did not land"
 
     echo "  -> the lighter path scans the whole history of the change, and a red lighter gate or a tree it changed refuses the push"
     budget_fixture light-guards

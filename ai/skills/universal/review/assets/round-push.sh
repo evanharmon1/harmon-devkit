@@ -130,7 +130,7 @@ prints `ROUND-TESTS-<sha>: ...` as evidence. A name is owed where the lighter ga
 stands in and the push adds code that neither the last full gate nor the remote branch
 has. A missing or wrong name is refused before any gate; one of the policy's [gates]
 is a wrong name. The evidence says that the target ended 0. Whether it tested the fix,
-or anything (it may have no commands here), push cannot tell.
+or anything (it may be up to date, or have no commands here), push cannot tell.
 
 preflight is read-only, identical to the older gauntlet helper: it requires
 the forge to report push permission and prints the remote branch's current
@@ -1241,7 +1241,7 @@ esac
 # One work folder and one trap: a second trap would replace the first. The branch's
 # code can change what is in it, so nothing here is read again after a gate.
 work="$(mktemp -d "${TMPDIR:-/tmp}/round-push.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work" || true' EXIT # a cleanup that fails is no failed push
 verify_scanner_closure
 verify_closure_member "$policy" ".devflow.toml"
 devflow_policy_canonical="$(resolve_closure_canonical \
@@ -1384,12 +1384,13 @@ if [ "$required_target" = "$full_target" ]; then
 fi
 # The one line that starts a light target: the lighter gate and each named test.
 start_light() {
-    env -u GIT_NO_REPLACE_OBJECTS task "$@"
+    env -u GIT_NO_REPLACE_OBJECTS task "$1"
 }
 # An unknown target is refused before the gate. The listing is quick and runs
-# nothing of the branch. An alias is refused too: it could be one of a gate. A
-# listing that fails decides nothing: the test then fails when it is started.
-if [ "${#fix_tests[@]}" -gt 0 ] && targets="$(task --list-all --json --no-status 2>/dev/null | jq '[.tasks[] | .task // .name]')"; then
+# nothing of the branch. An alias is refused too: it could be one of a gate.
+if [ "${#fix_tests[@]}" -gt 0 ]; then
+    targets="$(task --list-all --json --no-status 2>/dev/null | jq '[.tasks[] | .task // .name]')" ||
+        refuse "the targets of the pushed tree could not be listed, so the names of --fix-test cannot be checked; the way out is a Taskfile, and a go-task, for which --list-all --json --no-status works"
     for name in "${fix_tests[@]}"; do
         jq -e --arg name "$name" 'index($name)' <<<"$targets" >/dev/null ||
             refuse "--fix-test '${name}' is no target of the pushed tree's Taskfile; name one that it has, or add one in the fix"
@@ -1411,9 +1412,9 @@ if [ "$gate_rc" -ne 0 ]; then
     refuse "required target '${gate_target}' did not pass (exit ${gate_rc})${gate_reason}"
 fi
 
-# Branch code, like the gate, so before the same checks. --force: also when up to date.
+# Branch code, like the gate, so before the same checks.
 for name in ${fix_tests[@]+"${fix_tests[@]}"}; do
-    start_light --force "$name" || refuse "named test '${name}' did not pass (exit $?)"
+    start_light "$name" || refuse "named test '${name}' did not pass (exit $?)"
 done
 
 # The scanner's own closure members are verified AGAIN here, immediately
