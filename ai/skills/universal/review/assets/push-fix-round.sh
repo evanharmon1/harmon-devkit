@@ -118,11 +118,9 @@ if grep -q -- '--run-record' "$broker"; then
     [ -f "$(dirname "$runner")/lib/gate-ledger.mjs" ] && [ ! -L "$(dirname "$runner")/lib/gate-ledger.mjs" ] ||
         fail 'merge base lacks the gate runner lib/gate-ledger.mjs; no branch-code fallback'
 fi
-# With a broker from before --fix-test it must not look as if the tests had run.
-if [ "${#fix_tests[@]}" -gt 0 ] && ! grep -q -- '--fix-test' "$broker"; then
-    printf 'push-fix-round: the broker of the merge base does not know --fix-test: it does NOT run the named tests (%s)\n' "${fix_tests[*]}" >&2
-    fix_tests=()
-fi
+# The fixer leaves the named tests to the broker: without one that runs them, nobody would.
+[ "${#fix_tests[@]}" -eq 0 ] || grep -q -- '--fix-test' "$broker" ||
+    fail 'the broker of the merge base does not know --fix-test: bring the branch up to date with the default branch, or run the named tests yourself and start again without --fix-test'
 # Gate targets are authorization inputs, so they come from the merge base,
 # never the feature tree; the gate itself still runs the feature payload.
 # Name the Taskfile explicitly: go-task searches enclosing directories when

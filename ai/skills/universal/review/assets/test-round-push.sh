@@ -492,7 +492,7 @@ echo "  -> the gate's own output is never captured to a file that could leak or 
 grep -F -- 'gate_log' "$helper" >/dev/null &&
     fail "a captured gate log is exactly what let a failing gate's output — which can legitimately contain credentials — get replayed into a refusal message, and it was never registered for cleanup either (Codex cloud review, confirmed both); the gate must inherit this script's own stdout/stderr instead"
 grep -F -- '    env -u GIT_NO_REPLACE_OBJECTS node "$gate_runner_script" run "$gate_target" --record "$run_record" || gate_rc=$?' "$helper" >/dev/null &&
-    grep -F -- '    env -u GIT_NO_REPLACE_OBJECTS task "$1"' "$helper" >/dev/null ||
+    grep -F -- '    env -u GIT_NO_REPLACE_OBJECTS task "$@"' "$helper" >/dev/null ||
     fail "the required target must run with its output inherited and GIT_NO_REPLACE_OBJECTS unset, through the gate runner or directly"
 
 echo "  -> the write is bound to the validated push URL, not a fresh remote-name resolution"
@@ -1652,6 +1652,10 @@ tasks:
   fixture-test:
     aliases: [short-name]
     cmds: ['echo test >>"$GATE_LOG"', 'test -z "${DURING_TEST:-}" || sh -c "$DURING_TEST"']
+  up-to-date-test:
+    label: a label
+    status: ['true']
+    cmds: ['echo up-to-date >>"$GATE_LOG"']
 EOF
     [ -z "${2:-}" ] || "$2"
     git_q "${root}/work" add -A
@@ -1869,18 +1873,18 @@ if command -v flock >/dev/null 2>&1; then
     printf '%s\n' "$out" | grep -F "ROUND-TESTS-" >/dev/null && fail "a push without a named test claims one: $out"
     rm -f "$GATE_LOG"
     fix_sha="$(commit_on "${root}/work" "fix: code" code.sh "two")"
-    refused_without_a_name() { # refused_without_a_name <what> <sha> <expected remote head> <since>
+    refused_without_a_name() { # refused_without_a_name <what> <sha> <expected remote head>
         push_counted "$2" "$3" --run-record "$record"
         assert_rc 3
-        printf '%s' "$err" | grep -F "owner/repo#7: this push adds code since $4, and no test is named for it; the way out is --fix-test " >/dev/null ||
+        printf '%s' "$err" | grep -F "owner/repo#7: this push has code that neither the last full gate nor the remote branch has, and no test is named for it; the way out is --fix-test " >/dev/null ||
             fail "$1 without a named test was not refused with the way out: $err"
         [ -z "$(gates_run)" ] || fail "$1 without a named test ran '$(gates_run)'"
-        [ "$(remote_main)" = "$first_sha" ] || fail "$1 without a named test landed"
+        [ "$(remote_main)" = "$3" ] || fail "$1 without a named test landed"
     }
-    refused_without_a_name "a code fix" "$fix_sha" "$first_sha" "$first_sha"
+    refused_without_a_name "a code fix" "$fix_sha" "$first_sha"
     # A docs commit on top of a fix that is not pushed yet does not hide it.
     docs_sha="$(commit_on "${root}/work" "docs: note" note.md "a note")"
-    refused_without_a_name "a code fix below a docs commit" "$docs_sha" "$first_sha" "$first_sha"
+    refused_without_a_name "a code fix below a docs commit" "$docs_sha" "$first_sha"
     push_counted "$docs_sha" "$first_sha" --run-record "$record" --fix-test fixture-test --fix-test fixture-test
     assert_rc 0
     [ "$(gates_run)" = "check test " ] || fail "a test that was named twice was not run once after the lighter gate: '$(gates_run)'"
@@ -1890,6 +1894,43 @@ if command -v flock >/dev/null 2>&1; then
     push_counted "$docs_sha" "$(remote_main)" --run-record "$record"
     assert_rc 0
     [ "$(remote_main)" = "$docs_sha" ] || fail "a docs commit on a pushed fix did not land without a named test"
+    # Code that is new to one of the two only is not new: a fix and its revert
+    # leave what the remote has, and going back to the verified code is what the
+    # full gate saw. A fix after that is new to both.
+    commit_on "${root}/work" "fix: code" code.sh "three" >/dev/null
+    commit_on "${root}/work" "revert: code" code.sh "two" >/dev/null
+    revert_sha="$(commit_on "${root}/work" "revert: to the verified code" code.sh "one")"
+    git_q "${root}/work" reset --hard "${revert_sha}~1"
+    push_counted "$(git rev-parse HEAD)" "$docs_sha" --run-record "$record"
+    assert_rc 0
+    git_q "${root}/work" merge --ff-only "$revert_sha"
+    push_counted "$revert_sha" "$(remote_main)" --run-record "$record"
+    assert_rc 0
+    [ "$(remote_main)" = "$revert_sha" ] || fail "a revert to the verified code did not land without a named test"
+    rm -f "$GATE_LOG"
+    fix_sha="$(commit_on "${root}/work" "fix: code" code.sh "four")"
+    refused_without_a_name "a code fix after a revert" "$fix_sha" "$revert_sha"
+    push_counted "$fix_sha" "$revert_sha" --run-record "$record" --fix-test up-to-date-test
+    assert_rc 0
+    [ "$(gates_run)" = "check up-to-date " ] || fail "a named test with a label that calls itself up to date did not run: '$(gates_run)'"
+    # An entry that the matcher cannot use makes every difference code, but no
+    # difference is still none.
+    spaced_docs_path() {
+        sed 's|^docs_only_paths = .*|docs_only_paths = ["docs/**", "my docs/**"]|' .devflow.toml >"${test_tmp}/spaced.toml"
+        cp "${test_tmp}/spaced.toml" .devflow.toml
+    }
+    budget_fixture spaced-docs-path spaced_docs_path
+    record="$(run_record run-a 1)"
+    first_sha="$(commit_on "${root}/work" "test: code" code.sh "one")"
+    lane_gate "$record"
+    push_counted "$first_sha" absent --run-record "$record"
+    assert_rc 0
+    rm -f "$GATE_LOG"
+    fix_sha="$(commit_on "${root}/work" "fix: code" code.sh "two")"
+    refused_without_a_name "a code fix under an unusable allowlist" "$fix_sha" "$first_sha"
+    push_counted "$fix_sha" "$first_sha" --run-record "$record" --fix-test fixture-test
+    assert_rc 0
+    docs_sha="$fix_sha"
 
     echo "  -> a named test that fails, and a name that is no test's, refuse the push"
     rm -f "$GATE_LOG"
@@ -1941,6 +1982,37 @@ if command -v flock >/dev/null 2>&1; then
         changed_by_test "echo '# changed' >>'${member}'" "$(basename "$member") does not match"
         cp "${test_tmp}/member.saved" "$member"
     done
+
+    echo "  -> a named test cannot switch off the secret scan through the broker's own files"
+    clean_sha="$fix_sha"
+    fake_github_token >"${root}/work/secret.txt"
+    git_q "${root}/work" add secret.txt
+    git_q "${root}/work" commit -m "fix: with a secret"
+    secret_sha="$(git rev-parse HEAD)"
+    closure_dir="$(dirname "$(dirname "${scan_args[1]}")")"
+    cp -R "$closure_dir" "${test_tmp}/closure.saved"
+    mkdir "${test_tmp}/attack-tmp"
+    empty_scanner=": >'${scan_args[1]}'; : >'${scan_args[3]}'; : >'${closure_dir}/scripts/summarize-gitleaks.mjs'"
+    broker_folder="cd '${test_tmp}/attack-tmp'/round-push.*"
+    printf '#!/bin/sh\nrm -f "%s"/round-push.*/member\n' "${test_tmp}/attack-tmp" >"${test_tmp}/put-back"
+    chmod +x "${test_tmp}/put-back"
+    unlimited="$(run_record run-unlimited "" "" "" 21)"
+    scan_attack() { # scan_attack <what> <run record> <command of the named test>
+        DURING_TEST="${empty_scanner}; $3" TMPDIR="${test_tmp}/attack-tmp" \
+            push_counted "$secret_sha" "$pushed_sha" --run-record "$2" --fix-test fixture-test
+        [ "$(remote_main)" = "$pushed_sha" ] || fail "a commit with a secret reached the remote: $1"
+        assert_rc 3
+        printf '%s' "$err" | grep -F "gitleaks-scan.sh does not match" >/dev/null || fail "$1: the emptied scanner was not refused: $err"
+        cp -R "${test_tmp}/closure.saved/." "$closure_dir/"
+        git_q "${root}/work" config --unset core.fsmonitor || true
+    }
+    scan_attack "a comparison file linked to /dev/null" "$unlimited" "${broker_folder} && ln -sf /dev/null member"
+    scan_attack "a comparison file that is a copy of the emptied scanner" "$unlimited" "${broker_folder} && rm -f member && cp '${scan_args[1]}' member && chmod 444 member"
+    scan_attack "a work folder replaced by one with that link" "$unlimited" \
+        "${broker_folder} && work=\$PWD && cd .. && rm -rf \"\$work\" other && mkdir other && ln -s /dev/null other/member && ln -s other \"\$work\""
+    scan_attack "a file-system monitor that takes the link away again, over the lighter gate" "$record" \
+        "${broker_folder} && ln -sf /dev/null member && git -C '${root}/work' config core.fsmonitor '${test_tmp}/put-back'"
+    git_q "${root}/work" reset --hard "$clean_sha"
 
     echo "  -> a test target that the pushed commit adds can be named, and a push leaves no file behind, landed or refused"
     printf "  new-test:\n    cmds: ['echo new >>\"\$GATE_LOG\"']\n" >>"${root}/work/Taskfile.yml"
@@ -2760,14 +2832,43 @@ EOF
 owner_fixture old-broker owner_old_broker
 commit_on "$root/work" 'test: owner change' code.sh 'echo one' >/dev/null
 owner_rc=0
-owner_push old-1 --spent-budget-permission "the maintainer said so" --fix-test fixture-test >"$test_tmp/owner-old.log" 2>&1 || owner_rc=$?
+owner_push old-1 --spent-budget-permission "the maintainer said so" >"$test_tmp/owner-old.log" 2>&1 || owner_rc=$?
 [ "$owner_rc" -ne 0 ] || fail 'the stand-in broker was expected to refuse'
 [ "$(head -n 1 "$OLD_BROKER_ARGS")" = push ] || fail "the merge base's broker did not run: $(cat "$test_tmp/owner-old.log")"
 if grep -qE -- '^--(gate-runner-script|run-record|spent-budget-permission|fix-test)$' "$OLD_BROKER_ARGS"; then
     fail "a broker from before the gate runner was handed its options: $(tr '\n' ' ' <"$OLD_BROKER_ARGS")"
 fi
-grep -qF 'does not know --fix-test: it does NOT run the named tests (--fix-test fixture-test)' "$test_tmp/owner-old.log" ||
-    fail "the owner command did not say that the named test was not run: $(cat "$test_tmp/owner-old.log")"
+
+echo "  -> a merge base whose broker does not know --fix-test: the option is refused before anything is reserved, and both ways out work"
+owner_broker_without_fix_test() {
+    owner_logging_taskfile
+    sed 's/--fix-test/--not-yet/g' "$helper" >ai/skills/universal/review/assets/round-push.sh
+}
+owner_fixture no-fix-test owner_broker_without_fix_test
+owner_head="$(commit_on "$root/work" 'fix: owner change' code.sh 'echo one')"
+rm -f "$GATE_LOG"
+owner_rc=0
+owner_push unknown-1 --fix-test fixture-test >"$test_tmp/owner-unknown-1.log" 2>&1 || owner_rc=$?
+[ "$owner_rc" -eq 2 ] || fail "a named test that the broker cannot run ended $owner_rc: $(cat "$test_tmp/owner-unknown-1.log")"
+grep -qF 'does not know --fix-test: bring the branch up to date with the default branch, or run the named tests yourself and start again without --fix-test' "$test_tmp/owner-unknown-1.log" ||
+    fail "the refusal does not name both ways out: $(cat "$test_tmp/owner-unknown-1.log")"
+owner_nothing_reserved || fail "a push was reserved for a broker that cannot run the named test"
+[ ! -e "${owner_state}.push-fix-lock" ] || fail "the lock of the run was taken for a broker that cannot run the named test"
+[ -z "$(gates_run)" ] || fail "a push with a named test that the broker cannot run ran '$(gates_run)'"
+# Way out 1: without the option. The refused event was never used.
+owner_push unknown-1 >"$test_tmp/owner-unknown-2.log" 2>&1 || fail "the push without the option: $(cat "$test_tmp/owner-unknown-2.log")"
+[ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_head" ] || fail 'the push without the option did not land'
+# Way out 2: the branch up to date with a default branch that has the broker.
+git_q "$root/work" switch -c newer-default "$owner_base"
+cp "$helper" ai/skills/universal/review/assets/round-push.sh
+git_q "$root/work" commit -am 'feat: a broker that knows the option'
+git update-ref refs/remotes/origin/main HEAD
+git_q "$root/work" switch topic
+git_q "$root/work" merge --no-ff -m 'test: up to date' newer-default
+rm -f "$GATE_LOG"
+owner_push unknown-3 --fix-test fixture-test >"$test_tmp/owner-unknown-3.log" 2>&1 || fail "the push after the catch-up: $(cat "$test_tmp/owner-unknown-3.log")"
+[ "$(gates_run)" = "verify test " ] || fail "the push after the catch-up ran '$(gates_run)'"
+[ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$(git rev-parse HEAD)" ] || fail 'the push after the catch-up did not land'
 grep -qF 'the merge base is from before the gate runner' "$test_tmp/owner-old.log" ||
     fail "the owner command did not say that nothing is counted: $(cat "$test_tmp/owner-old.log")"
 # A run with a budget, a run with a ceiling in its slate's plan, and a run

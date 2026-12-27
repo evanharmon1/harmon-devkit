@@ -129,7 +129,8 @@ the fix works. push runs it after the gate, whichever ran, refuses when it fails
 prints `ROUND-TESTS-<sha>: ...` as evidence. A name is owed where the lighter gate
 stands in and the push adds code that neither the last full gate nor the remote branch
 has. A missing or wrong name is refused before any gate; one of the policy's [gates]
-is a wrong name. Whether a named test shows the fix, push cannot tell.
+is a wrong name. The evidence says that the target ended 0. Whether it tested the fix,
+or anything (it may have no commands here), push cannot tell.
 
 preflight is read-only, identical to the older gauntlet helper: it requires
 the forge to report push permission and prints the remote branch's current
@@ -624,6 +625,13 @@ _docs_glob_regex() {
     printf '%s\n' "$regex"
 }
 
+# Whether the pushed tree has code that commit $1 does not have. An empty
+# difference is no code, also where the allowlist is invalid.
+new_code_since() {
+    paths_between "$1" "$resolved" >"${work}/new-paths" || refuse "what this push changes since $1 could not be listed"
+    [ -s "${work}/new-paths" ] && [ "$(classify_diff "$patterns_file" "${work}/new-paths")" = code ]
+}
+
 # Reads docs_only_paths (one pattern per line) from FILE and echoes "docs" or
 # "code" for the NUL-delimited changed paths in PATHS_FILE; it also depends on
 # the global $resolved_json for whole-allowlist validation. With a valid
@@ -771,10 +779,16 @@ verify_closure_member() {
         refuse "${caller_path} is a symlink; a closure-resident path must be a regular file"
     [ -f "$caller_path" ] ||
         refuse "${caller_path} does not exist (expected the closure's ${canonical_path})"
-    git_with_args show "${closure_base}:${canonical_path}" >"$closure_verify_tmp" 2>/dev/null ||
+    git_with_args cat-file -e "${closure_base}:${canonical_path}" 2>/dev/null ||
         refuse "could not read ${canonical_path} from --closure-base (${closure_base})"
-    cmp -s "$closure_verify_tmp" "$caller_path" ||
+    same_as_base "$canonical_path" "$caller_path" ||
         refuse "${caller_path} does not match ${canonical_path} at --closure-base (${closure_base}) — the closure's provenance could not be verified"
+}
+
+# Through a pipe: a gate or a named test could link a comparison file to /dev/null,
+# empty the scanner, and pass. pipefail refuses when git cannot read the blob.
+same_as_base() {
+    git_with_args show "${closure_base}:$1" 2>/dev/null | cmp -s - "$2"
 }
 
 # resolve_closure_canonical CANDIDATE... — the repository path a closure member
@@ -824,8 +838,8 @@ verify_closure_gitleaksignore() {
 
     gitleaks_ignore_dir="$(dirname "$gitleaks_config")"
     gitleaks_ignore_path="${gitleaks_ignore_dir}/.gitleaksignore"
-    if git_with_args show "${closure_base}:.gitleaksignore" >"$closure_verify_tmp" 2>/dev/null; then
-        [ -f "$gitleaks_ignore_path" ] && cmp -s "$closure_verify_tmp" "$gitleaks_ignore_path" ||
+    if git_with_args cat-file -e "${closure_base}:.gitleaksignore" 2>/dev/null; then
+        [ -f "$gitleaks_ignore_path" ] && same_as_base .gitleaksignore "$gitleaks_ignore_path" ||
             refuse "the closure's .gitleaksignore does not match .gitleaksignore at --closure-base (${closure_base})"
     else
         [ ! -e "$gitleaks_ignore_path" ] ||
@@ -1224,10 +1238,10 @@ esac
 # full round gate (harmon-devkit#791). That early check does not replace
 # the immediately-before-use check further below — see the comment there
 # for why the scanner members are verified a second time.
-# One work folder and one trap: a second trap would replace the first.
+# One work folder and one trap: a second trap would replace the first. The branch's
+# code can change what is in it, so nothing here is read again after a gate.
 work="$(mktemp -d "${TMPDIR:-/tmp}/round-push.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
-closure_verify_tmp="${work}/member"
 verify_scanner_closure
 verify_closure_member "$policy" ".devflow.toml"
 devflow_policy_canonical="$(resolve_closure_canonical \
@@ -1351,12 +1365,9 @@ if [ "$required_target" = "$full_target" ]; then
             refuse "the commits since the last full gate could not be listed: the remote branch has commits this checkout does not know; the way out is to fetch it, rebase the commits that are not pushed yet onto it, and push again"
         [ -z "$merges" ] ||
             refuse "${issue}: ${attempts_reason}, and a merge came after it; a merge keeps the full gate, so ${one_more}"
-        # A name is owed for code that neither that gate nor the remote branch has.
-        new_since=$last_green
-        [ "$expect" = absent ] || ! git merge-base --is-ancestor "$last_green" "$expect" 2>/dev/null || new_since=$expect
-        paths_between "$new_since" "$resolved" >"${work}/new-paths"
-        [ "${#fix_tests[@]}" -gt 0 ] || [ "$(classify_diff "$patterns_file" "${work}/new-paths")" = docs ] ||
-            refuse "${issue}: this push adds code since ${new_since}, and no test is named for it; the way out is --fix-test with the narrowest Taskfile target that shows the fix works"
+        if [ "${#fix_tests[@]}" -eq 0 ] && new_code_since "$last_green" && { [ "$expect" = absent ] || new_code_since "$expect"; }; then
+            refuse "${issue}: this push has code that neither the last full gate nor the remote branch has, and no test is named for it; the way out is --fix-test with the narrowest Taskfile target that shows the fix works"
+        fi
         gate_target=$round_docs
         light_evidence="full gate budget spent for ${issue}; last full gate green on ${last_green}; ran ${round_docs} in place of ${full_target}; allowed by [rounds.*].full_gate_runs = $(jq -r '.budget' <<<"$attempts") of the run's policy"
         ;;
@@ -1373,14 +1384,14 @@ if [ "$required_target" = "$full_target" ]; then
 fi
 # The one line that starts a light target: the lighter gate and each named test.
 start_light() {
-    env -u GIT_NO_REPLACE_OBJECTS task "$1"
+    env -u GIT_NO_REPLACE_OBJECTS task "$@"
 }
 # An unknown target is refused before the gate. The listing is quick and runs
 # nothing of the branch. An alias is refused too: it could be one of a gate. A
 # listing that fails decides nothing: the test then fails when it is started.
-if [ "${#fix_tests[@]}" -gt 0 ] && targets="$(task --list-all --json --no-status 2>/dev/null)"; then
+if [ "${#fix_tests[@]}" -gt 0 ] && targets="$(task --list-all --json --no-status 2>/dev/null | jq '[.tasks[] | .task // .name]')"; then
     for name in "${fix_tests[@]}"; do
-        jq -e --arg name "$name" 'any(.tasks[]; .name == $name)' <<<"$targets" >/dev/null ||
+        jq -e --arg name "$name" 'index($name)' <<<"$targets" >/dev/null ||
             refuse "--fix-test '${name}' is no target of the pushed tree's Taskfile; name one that it has, or add one in the fix"
     done
 fi
@@ -1400,9 +1411,9 @@ if [ "$gate_rc" -ne 0 ]; then
     refuse "required target '${gate_target}' did not pass (exit ${gate_rc})${gate_reason}"
 fi
 
-# They are the branch's code, like the gate: every check that follows it follows them.
+# Branch code, like the gate, so before the same checks. --force: also when up to date.
 for name in ${fix_tests[@]+"${fix_tests[@]}"}; do
-    start_light "$name" || refuse "named test '${name}' did not pass (exit $?)"
+    start_light --force "$name" || refuse "named test '${name}' did not pass (exit $?)"
 done
 
 # The scanner's own closure members are verified AGAIN here, immediately
