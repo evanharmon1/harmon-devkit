@@ -7,9 +7,8 @@
 # that task stops calling `test:suite`, when the project
 # test jobs stop covering the project tier, when `verify` stops calling either, or
 # when `verify` gains a `test:*` entry of its own that the workflow would never
-# run. Plain text only — a block is the lines from its key to the next key at
-# the same two-space indent; no YAML or shell is parsed, and `task` itself is
-# not needed.
+# run. Shell checks read text blocks up to the next key at the same indent.
+# The skills tests below use yq for structured workflow and dependency checks.
 #
 # It also holds the batch-branch contract (docs/guides/devflow.md, "Batch
 # branches in CI"): the Build workflow runs for `batch/**`, its browser jobs do
@@ -73,10 +72,8 @@ workflow_calls_test() {
     return 1
 }
 
-# This repo runs the three project groups on independent runners. The shared
-# group already runs in repo-guards. Require every local group in exactly one
-# gated CI job and reject overlapping group members. The skills job pipes its
-# one invocation through the group-timing filter (#2358) and nothing else.
+# The shared group runs in repo-guards. Each skills job runs one timed
+# partition. test-ci-skill-timings.py below checks their union and bindings.
 skills_timing=' --verbose 2>&1 | python3 -u scripts/ci-skill-timings.py'
 
 group_members() {
@@ -91,10 +88,13 @@ workflow_calls_project_groups() {
     if block "$taskfile" test | grep -E '^    cmds:' >/dev/null; then return 1; fi
     group_members "$taskfile" test:suite | grep -Fx 'test:project:shared' >/dev/null || return 1
     needs=$(block "$workflow" verify | grep '^    needs:') || return 1
-    for group in contracts helpers skills; do
+    for group in contracts helpers skills skills-records skills-support; do
         job=test-$group
         target=test:project:$group
-        [ "$group" != skills ] || target+=$skills_timing
+        case "$group" in
+        skills) target+=":tooling$skills_timing" ;;
+        skills-*) target="test:project:skills:${group#skills-}$skills_timing" ;;
+        esac
         steps=$(block "$workflow" "$job" | awk '/^      (- )?run: task / { sub(/^      (- )?run: task /, ""); print }')
         [ "$steps" = "$target" ] || return 1
         grep -Eq "(\[|,) *$job *(,|\])" <<<"$needs" || return 1
@@ -369,10 +369,10 @@ if project_test_tier_active "$taskfile" "$workflow"; then
       - test:result-schemas/' "$taskfile" >"${scratch}/overlap.Taskfile"
         ! workflow_calls_project_groups "${scratch}/overlap.Taskfile" "$workflow" ||
             fail "planted case: repo-guards and the helpers job both ran result-schemas"
-        sed 's/run: task test:project:skills .*/run: task test:project:skills/' "$workflow" >"${scratch}/untimed.yml"
+        sed 's/run: task test:project:skills:tooling .*/run: task test:project:skills:tooling/' "$workflow" >"${scratch}/untimed.yml"
         ! workflow_calls_project_groups "$taskfile" "${scratch}/untimed.yml" ||
             fail "planted case: the skills job lost its group timings"
-        sed 's/run: task test:project:skills .*/run: task test:project:skills --verbose | python3 -u scripts\/ci-skill-timings.py; task test:project:contracts/' \
+        sed 's/run: task test:project:skills:tooling .*/&; task test:project:contracts/' \
             "$workflow" >"${scratch}/extra-skills-step.yml"
         ! workflow_calls_project_groups "$taskfile" "${scratch}/extra-skills-step.yml" ||
             fail "planted case: the skills step ran more than its group"
