@@ -529,7 +529,7 @@ the job from the harmon-init pin or template job names.
 | `build.yml` (`Build & Validate`) | push/PR/`merge_group`/dispatch; harmon-init v5.10.0+ job/task map below; aggregate `verify`; Semgrep for free-private or no-CodeQL profiles. | [copier] |
 | `claude-plan.yml` | Mention-only, no label trigger: an authorized sender's comment or review body carrying the bot mention and then the `plan` subcommand → claims the target, posts a plan, no writes (`--disallowedTools Edit Write Bash`, `--model opus`) | [copier] |
 | `claude-implement.yml` | Mention-only, no label trigger: same gate with the `implement` subcommand → claims the target, opens a **draft** PR on a `claude/` branch (`--model opus`, `gh pr ready` denied) | [copier] |
-| `claude-review.yml` | Mention-only, no label trigger: same gate with the `review` subcommand, PR targets only, senders extended with the review bots (renovate/dependabot, coderabbit when enabled) → claims the target, posts a sticky review comment, no writes | [copier] |
+| `claude-review.yml` | Mention-only, no label trigger: same gate with the `review` subcommand, PR targets only, senders extended with the review bots (renovate/dependabot, coderabbit when enabled) → claims the target only if it is unclaimed, posts a review comment, no writes | [copier] |
 | `release.yml` | release-please; only when `use_release_please` | [copier] |
 | `codeql.yml` | only when `use_codeql=true`; triggers on PR and `merge_group` so required `codeql-verify` reports; matrix is exactly `codeql_languages`; automatic/free for public repos; private/internal requires GitHub Code Security + `FULL_SECURITY_SCAN=true` | [copier] |
 | `snyk-scheduled.yml` | only when `snyk_scan_schedule` is `weekly` or `daily`; schedule/manual advisory SAST + SCA, no PR/push trigger or required check | [copier] |
@@ -591,7 +591,7 @@ body, so quoting the phrase anywhere a workflow can read it starts a real run
 subcommand token, and keep the two apart even across a line break — rendered
 markdown joins wrapped lines back into one string.
 
-**Claim lifecycle** (all three, identical). A **job-level** `concurrency` group
+**Claim lifecycle**. A **job-level** `concurrency` group
 `claude-claim-<issue-or-PR-number>` — deliberately the same name in all three,
 so a plan and an implement run on one target serialize over their shared
 `claim:claude` label — with `cancel-in-progress: false`. It is job-level, not
@@ -607,8 +607,10 @@ an Action finishing mid-session deletes the marker the session is still working
 under and the target reads as unclaimed. That cross-harness residual is accepted
 upstream, not solved here — a claim is a signal, not a lock. Then a
 `Claim the target with claim:claude` step paginates the target's
-labels and refuses loudly (`::error::` + exit 1) when any `claim:`/`agent:`-
-prefixed label is present, when the label list is unreadable, or when
+labels. If any label starts with `claim:` or `agent:`, `plan` and `implement`
+refuse to run. On a claimed target, `review` (from harmon-init v5.29.0)
+prints a notice and runs without adding or removing any claim label.
+All three refuse (`::error::` + exit 1) when the label list is unreadable or
 `claim:claude` will not apply — all before the App token is minted, so a
 refused run mints no privileged token, spends nothing on the model, and leaves
 no claim on the target. It is not free: the runner was already provisioned and
@@ -629,7 +631,8 @@ lets the release run — rather than the **job** cap, which kills the runner wit
 the `always()` step never reached. That headroom is a margin, not a guarantee:
 a preamble (sender gate, claim, token mint, checkout, setup) that eats more than
 30 minutes, a lost runner, or a force-cancel all reach the job cap first and
-strand `claim:claude` on the target, where it makes later runs refuse. Treat a
+strand `claim:claude` on the target, where it blocks later `plan` and
+`implement` runs but allows `review` from v5.29.0 onward. Treat a
 target stuck under a claim with no live run as that residual — the marker is
 searchable, and removing it by hand is the recovery.
 
