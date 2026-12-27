@@ -1318,7 +1318,7 @@ if [ "$required_target" = "$full_target" ]; then
         since=("^${last_green}")
         [ "$expect" = absent ] || since+=("^${expect}")
         merges="$(git rev-list --min-parents=2 "$resolved" "${since[@]}")" ||
-            refuse "the commits since the last full gate could not be listed: the remote branch has commits this checkout does not know; the way out is to fetch it and bring them into this branch, then push"
+            refuse "the commits since the last full gate could not be listed: the remote branch has commits this checkout does not know; the way out is to fetch it, rebase the commits that are not pushed yet onto it, and push again"
         [ -z "$merges" ] ||
             refuse "${issue}: ${attempts_reason}, and a merge came after it; a merge keeps the full gate, so ${one_more}"
         gate_target=$round_docs
