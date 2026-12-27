@@ -18,7 +18,8 @@ re-verified against v5.11.0 on 2026-10-27; its agent-vocabulary
 target was re-verified against the registry and
 ADR on 2026-08-08; and the `claude-*` workflow rows plus their trigger-gate and
 claim-lifecycle notes in the Part 1 workflow inventory were re-verified against
-the harmon-init v4.26.0 `template/.github/workflows/` tree on 2026-08-10** — the
+the harmon-init v4.26.0 `template/.github/workflows/` tree on 2026-08-10,
+and their claim handling for `review` against v5.29.0 on 2026-12-27** — the
 rest still carries the v3.26.1 baseline, so treat a statement in those
 re-verified scopes as current and anything else as possibly lagging. (The v4.7.0
 pass recorded the setup scripts as create-if-missing; `e235d43`, released in
@@ -608,12 +609,13 @@ under and the target reads as unclaimed. That cross-harness residual is accepted
 upstream, not solved here — a claim is a signal, not a lock. Then a
 `Claim the target with claim:claude` step paginates the target's
 labels. If any label starts with `claim:` or `agent:`, `plan` and `implement`
-refuse to run. On a claimed target, `review` (from harmon-init v5.29.0)
-prints a notice and runs without adding or removing any claim label.
-All three refuse (`::error::` + exit 1) when the label list is unreadable or
-`claim:claude` will not apply — all before the App token is minted, so a
-refused run mints no privileged token, spends nothing on the model, and leaves
-no claim on the target. It is not free: the runner was already provisioned and
+refuse to run (`::error::` + exit 1). On a claimed target, `review` (from
+harmon-init v5.29.0; in older releases it refuses like the other two) prints
+a notice and runs without adding or removing any claim label.
+All three refuse the same way when the label list is unreadable or
+`claim:claude` will not apply. Every refusal comes before the App token is minted,
+so a refused run mints no privileged token, spends nothing on the model, and
+leaves no claim on the target. It is not free: the runner was already provisioned and
 the gate and claim steps ran, so repeated collisions or a stranded claim still
 burn Actions minutes or self-hosted capacity. It creates the
 label (colour `006B75`, description `Claimed by Claude`, verbatim from
