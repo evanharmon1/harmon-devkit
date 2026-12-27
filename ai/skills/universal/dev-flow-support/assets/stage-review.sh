@@ -13,15 +13,15 @@
 # --add-finder adds one, so the same registry checks refuse it. Each runs in
 # turn through the runner its registry invocation names: `<stage>:codex` is
 # scripts/codex-review.sh, any other `<stage>:<tool>` is
-# scripts/finder-review.sh <stage> <tool>, which refuses a tool it has no
-# runner for. An `agent` finder runs through scripts/finder-review.sh <stage>
+# finder-review.sh <stage> <tool>, which refuses a tool it has no
+# runner for. An `agent` finder runs through finder-review.sh <stage>
 # agent, on the harness and with the prompt file its registry entry declares;
 # that runner reads both at the merge base. It runs only with the envelope
 # flags. A `pr` finder runs on the PR and is refused before anything runs.
 #
 # Which model and effort: each runner gets the policy projection with
 # --policy, and takes its finder's model and effort from it (resolution order
-# in scripts/lib/finder-policy.sh). The projection is either the caller's
+# in lib/finder-policy.sh). The projection is either the caller's
 # (--policy, resolved under whatever governance the caller owns) or resolved
 # here from the review's BASE revision — the merge base with the default
 # branch, or with --base — never the working tree, so a change cannot choose
@@ -37,7 +37,7 @@
 # on script defaults when nothing reviewed carries a .devflow.toml.
 #
 # Which finder each runner fills: it is handed the selected slug (--finder)
-# and the registry the slug was validated against (--finder-registry), and
+# and, where supported, its registry (--finder-registry), and
 # re-validates that binding itself, so a registry alias of a runner is filled,
 # reported and bound as itself. A multi-finder run reads a fingerprint of the
 # review subject (HEAD, the base refs, the working tree) before the first
@@ -55,6 +55,8 @@
 # Never 0 with nothing run: a skipped finder that exits 0 reads as the clean
 # pass a capped stage exits on.
 set -euo pipefail
+# A caller's Git environment must not redirect discovery away from the asset.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 script_dir="$(cd "$(dirname "$0")" && pwd -P)"
 
 usage() {
@@ -148,10 +150,12 @@ fi
 command -v jq >/dev/null 2>&1 || die "jq is required"
 
 # Git runs against the reviewed checkout: --repo-root's, else this one.
-repo="${repo_root:-$script_dir/..}"
+code_root="$(git -C "$script_dir" rev-parse --show-toplevel)" || die "the stage runner must be installed in a Git worktree"
+codex_runner="$code_root/scripts/codex-review.sh"
+repo="${repo_root:-$code_root}"
 repo="$(cd "$repo" && pwd -P)" || die "--repo-root is not a directory: $repo_root"
 g() { GIT_NO_REPLACE_OBJECTS=1 git -C "$repo" "$@"; }
-# shellcheck source=scripts/lib/review-scope.sh
+# shellcheck source=lib/review-scope.sh
 . "$script_dir/lib/review-scope.sh"
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/stage-review.XXXXXX")" || die "could not create a scratch directory"
@@ -376,18 +380,33 @@ else
         esac
         target="$(jq -r '.invocation.target // ""' <<<"$entry")"
         case "$target" in
-        "$MODE:codex") runners+=("$slug|codex|yes") ;;
+        "$MODE:codex")
+            # Only DevKit's own Codex accepts --finder-registry. Validate
+            # here for the template, which takes just --finder and --policy.
+            if [ "$script_dir" = "$code_root/ai/skills/universal/dev-flow-support/assets" ]; then
+                runners+=("$slug|codex|yes")
+            else
+                # shellcheck source=lib/finder-policy.sh
+                . "$script_dir/lib/finder-policy.sh"
+                finder_binding_check "$registry_file" "$slug" "$MODE" codex
+                runners+=("$slug|codex|public")
+            fi
+            ;;
         "$MODE:"?*) runners+=("$slug|${target#"$MODE:"}|yes") ;;
         *) die "'$slug' declares Taskfile target '$target', which is not a $MODE finder" ;;
         esac
     done
 fi
-if [ -n "$repo_root" ]; then
-    for runner in "${runners[@]}"; do
-        tool="${runner#*|}"
-        [ "${tool%%|*}" = codex ] || die "--repo-root is supported by the Codex runner only, not by ${runner%%|*}"
-    done
-fi
+# Check the entire selection before the first call, including the registryless
+# default. An external --repo-root supplies the review subject, never the CLI.
+for runner in "${runners[@]}"; do
+    case "$runner" in
+    *'|codex|'*)
+        [ -f "$codex_runner" ] && [ -x "$codex_runner" ] || die "missing or non-executable Codex runner: $codex_runner"
+        ;;
+    *) [ -z "$repo_root" ] || die "--repo-root is supported by the Codex runner only, not by ${runner%%|*}" ;;
+    esac
+done
 
 # The runners resolve their scope live, so a --commit ref is handed on as the
 # SHA resolved above.
@@ -437,7 +456,7 @@ for runner in "${runners[@]}"; do
     echo "==> stage-review [$index/${#runners[@]}] $MODE finder $slug" >&2
     status=0
     if [ "$tool" = codex ]; then
-        "$script_dir/codex-review.sh" "$MODE" ${argv[@]+"${argv[@]}"} || status=$?
+        "$codex_runner" "$MODE" ${argv[@]+"${argv[@]}"} || status=$?
     else
         "$script_dir/finder-review.sh" "$MODE" "$tool" ${argv[@]+"${argv[@]}"} || status=$?
     fi

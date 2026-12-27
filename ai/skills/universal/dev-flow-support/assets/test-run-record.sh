@@ -6236,12 +6236,10 @@ JS
     git init -q -b main "$repo"
     state="$repo/.git/dev-flow-v2"
     # Only what the runner loads: the sandbox hashes the whole reviewed tree.
-    mkdir -p "$repo/scripts/lib" "$repo/prompts" "$repo/ai/skills/universal/dev-flow-support/assets"
-    cp -R "$asset_dir"/{lib,schemas,*.mjs} "$repo/ai/skills/universal/dev-flow-support/assets/"
+    support="$repo/ai/skills/universal/dev-flow-support/assets"
+    mkdir -p "$repo/prompts" "$support"
+    cp -R "$asset_dir"/{lib,schemas,*.mjs,stage-review.sh,finder-review.sh} "$support/"
     cp "$source_root/.devflow.toml" "$repo/"
-    cp "$source_root/scripts/stage-review.sh" "$source_root/scripts/finder-review.sh" "$repo/scripts/"
-    cp "$source_root/scripts/lib/"{review-scope,finder-policy,readonly-sandbox}.sh "$repo/scripts/lib/"
-    cp -R "$source_root/scripts/lib/review-instructions" "$repo/scripts/lib/"
     printf 'Attack the change.\n' >"$repo/prompts/challenger.md"
     printf 'Check the change.\n' >"$repo/prompts/reviewer.md"
     jq '(.families[] | select(.slug == "gemini") | .models[]) |= (.cli_ids = {antigravity: ("fixture-gemini-" + .slug)}) |
@@ -6298,7 +6296,7 @@ JS
             printf 'ANSWER\n'
         } >"$tmp/bin/agy"
         chmod +x "$tmp/bin/agy"
-        (cd "$repo" && FOREMAN_DEVCONTAINER='' ./scripts/stage-review.sh challenge --policy "$af_dir/policy.json" --finder gemini-low --envelope \
+        (cd "$repo" && FOREMAN_DEVCONTAINER='' "$support/stage-review.sh" challenge --policy "$af_dir/policy.json" --finder gemini-low --envelope \
             --run-id "$af" --head "$head" --stage challenge --round 1 --slot gemini-low --tier standard \
             --record-dir "$af_dir" --base main 2>"$tmp/agent-dispatch.err")
     }
@@ -6394,7 +6392,7 @@ ROWS
             printf 'ANSWER\n'
         } >"$tmp/bin/$tool"
         chmod +x "$tmp/bin/$tool"
-        candidate="$(cd "$repo" && FOREMAN_DEVCONTAINER='' ./scripts/stage-review.sh review --policy "$af_dir/policy.json" --finder "$finder" --envelope \
+        candidate="$(cd "$repo" && FOREMAN_DEVCONTAINER='' "$support/stage-review.sh" review --policy "$af_dir/policy.json" --finder "$finder" --envelope \
             --run-id "$af" --head "$head" --stage review --round 1 --slot "$finder" --tier "$(jq -r .tier <<<"$entry")" \
             --record-dir "$af_dir" --base main 2>"$tmp/agent-dispatch.err")" || fail "$finder failed in the review stage: $(cat "$tmp/agent-dispatch.err")"
         jq -e --arg harness "$harness" --argjson entry "$entry" '.role == "reviewer" and .payload.stage == "review" and

@@ -199,7 +199,7 @@ committed round, require every source and diff read to resolve from those
 captured Git revisions, never mutable worktree bytes. For an orchestrated
 `codex-cli` pass, give `scripts/codex-review.sh` the resolved values as leading
 `--model <model> --reasoning <level>` arguments; in envelope mode (below),
-give every other local-CLI finder (`scripts/finder-review.sh`) its resolved
+give every other local-CLI finder (`dev-flow-support/assets/finder-review.sh`) its resolved
 model as `--model <model>`, which the runner pins into the vendor invocation
 and records in the envelope.
 Pass each dispatch the
@@ -313,7 +313,7 @@ the pass's findings. Older immutable passes and finders without a Codex CLI
 invocation remain valid with this optional field absent.
 
 **Envelope mode is an additional producer, where it publishes.** A local-CLI
-runner (`scripts/codex-review.sh`, `scripts/finder-review.sh`) run with
+runner (`scripts/codex-review.sh`, `dev-flow-support/assets/finder-review.sh`) run with
 `--envelope` and the captured binding as leading flags — `--run-id`, `--head`,
 `--stage`, `--round`, `--slot`, `--tier` (the resolved challenger or reviewer
 tier) and `--record-dir` — then the branch-scoped `--base <ref>` produces the
@@ -332,9 +332,39 @@ writes `run.json`**. **Codex envelope mode currently fails closed**:
 publishes no pass, and Codex slots stay with the role agents until
 harmon-devkit#1365 delivers a schema-enforcing, approval-never path.
 
-**An `agent` finder always runs through its runner.** Dispatch it with
-`scripts/stage-review.sh <stage> --finder <slug> --policy <record>/policy.json`
-and the envelope flags above; `--tier` is the tier that `policy.json`
+**Check before dispatch.** An `agent` finder cannot judge changes to its own
+runner. Before starting any task or runner for it, use the trusted skill's
+instructions from the repository root. Compare the captured merge base and
+head, including the whole `dev-flow-support` package at every supported root,
+the legacy runners and their libraries. In this check, `base` and `head` are
+the captured commit IDs. Require a clean checkout of that head.
+
+```bash
+# Agent finder preflight
+test "$(git rev-parse --verify HEAD)" = "$head" &&
+  changes="$(git status --porcelain --untracked-files=all --ignore-submodules=none)" &&
+  test -z "$changes" &&
+  git --no-replace-objects diff --quiet --no-ext-diff --no-renames --ignore-submodules=none "$base" "$head" -- \
+    .devflow.toml agent-registry.json Taskfile.yml taskfiles scripts/lib scripts/{stage,finder}-review.sh \
+    ai/skills/universal/dev-flow-support .claude/skills/dev-flow-support .agents/skills/dev-flow-support
+```
+
+If the check fails or cannot complete, the finder counts as unavailable,
+and the fallback rules above decide. There is no retry for such a change.
+Never start changed code to check its own availability. Use an independent
+fallback or stop. The runner itself refuses a checkout with uncommitted or
+untracked files.
+
+**An `agent` finder always runs through its runner.** After the check passes,
+invoke `dev-flow-support/assets/stage-review.sh` using the physical sibling
+path above. This also works in a consumer without stage tasks. For a CLI
+finder use the same command with its own flags.
+
+```bash
+"$support_dir/stage-review.sh" "$stage" --finder "$slug" --policy "$record/policy.json" "${envelope_flags[@]}"
+```
+
+For an agent, supply all the envelope flags above. Its `--tier` is the tier that `policy.json`
 `finder_models` resolves for that finder, which may be below the role's. It
 runs only with the envelope flags. The runner takes the finder's harness,
 family and prompt file from the registry at the merge base, never from the
@@ -345,19 +375,9 @@ that no review ran: apply the retry and fallback rules, and never run the
 finder on another harness. A fallback that stands in for it names it as
 `--slot`.
 
-The dispatcher, the runner and their libraries are the reviewed checkout's own,
-as for the Copilot finder. So before you dispatch an `agent` finder, look at the
-changed paths (`git diff --name-only <base>...<head>`): if the change touches
-`.devflow.toml`, `agent-registry.json`, `Taskfile.yml`, `taskfiles/`,
-`scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/` or the
-`dev-flow-support` package, the finder counts as unavailable, and the fallback
-rules above decide. There is no retry for such a change, because a retry would
-start the changed runner; go straight to the fallback chain. The runner refuses
-such a change too, but by then it is the changed runner that decides. Nothing
-else takes the finder's slot under its name: the receipt refuses a pass of an
+Nothing else takes the finder's slot under its name: the receipt refuses a pass of an
 `agent` finder from any other producer than the one `policy.json` resolved for
-it. This look is about commits; the runner itself refuses a checkout with
-uncommitted or untracked files.
+it.
 
 **Append the pass receipt, then verify.** One command decides whether a pass
 is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner

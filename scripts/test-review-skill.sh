@@ -304,10 +304,11 @@ for text in 'The role agents assemble the pass for every `labelled-text` finder'
     'Codex envelope mode currently fails closed' 'harmon-devkit#1365' \
     '**An `agent` finder always runs through its runner.**' 'It writes its envelope to `<record>/candidates/`, not to `passes/`' \
     'never run the finder on another harness' 'It runs only with the envelope flags.' \
-    'if the change touches `.devflow.toml`, `agent-registry.json`, `Taskfile.yml`, `taskfiles/`, `scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/` or the `dev-flow-support` package, the finder counts as unavailable, and the fallback rules above decide. There is no retry for such a change' \
+    'Before starting any task or runner for it' 'the whole `dev-flow-support` package at every supported root' \
+    'the finder counts as unavailable, and the fallback rules above decide. There is no retry for such a change' \
     "Nothing else takes the finder's slot under its name" \
     'A finder of another kind than `agent` is unavailable only where the harness can neither dispatch that role nor run a runner' \
-    'the runner itself refuses a checkout with uncommitted or untracked files' \
+    'The runner itself refuses a checkout with uncommitted or untracked files' \
     'Append the pass receipt, then verify.' 'never writes `run.json`' \
     'One command decides whether a pass is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner of the run record' \
     'Never repair, complete, or unwrap that text.' \
@@ -335,8 +336,8 @@ esac
 implement_flat="$(tr '\n' ' ' <ai/skills/universal/implement/SKILL.md | tr -s '[:space:]' ' ')"
 for text in 'role agents assemble the pass for every `labelled-text` finder' \
     '`task challenge -- --finder <finder> --policy <record>/policy.json` or `task review -- --finder <finder> --policy <record>/policy.json`' \
-    'It runs only with the envelope flags.' 'unless the rule on changed paths in `review/SKILL.md` makes it unavailable' \
-    'take the one line that names a file under `<record>/candidates/`, or call `scripts/stage-review.sh` directly, which prints only the path' \
+    'It runs only with the envelope flags.' 'run the preflight in `review/SKILL.md` before starting any task or runner' \
+    'take the one line that names a file under `<record>/candidates/`, or call `"$support_dir/stage-review.sh"` directly, which prints only the path' \
     "name the finder and the run's policy: \`task challenge -- --finder <finder> --policy <record>/policy.json\` or \`task review -- --finder <finder> --policy <record>/policy.json\`. The bare task" \
     'a lane never receipts or adjudicates its own'; do
     case "$implement_flat" in
@@ -344,6 +345,46 @@ for text in 'role agents assemble the pass for every `labelled-text` finder' \
     *) fail "implement skill is missing the producer/receipt contract: $text" ;;
     esac
 done
+# Exercise the published preflight before starting even the first line of a changed runner.
+sed -n '/^# Agent finder preflight$/,/^```$/p' "$skill" | sed '$d' >"$tmp/preflight"
+grep -q 'git .*diff' "$tmp/preflight" || fail 'missing pre-dispatch comparison'
+(
+    git init -q -b main "$tmp/subject"
+    cd "$tmp/subject"
+    git config user.email fixture@example.invalid
+    git config user.name Fixture
+    git commit -qm base --allow-empty
+    base="$(git rev-parse HEAD)"
+    for path in unrelated scripts/{stage,finder}-review.sh scripts/lib/finder-policy.sh \
+        {ai/skills/universal,.claude/skills,.agents/skills}/dev-flow-support/assets/{stage-review.sh,finder-review.sh,lib/review-scope.sh}; do
+        mkdir -p "$(dirname "$path")"
+        printf 'touch "%s"\n' "$tmp/started" >"$path"
+        git add -f "$path"
+        git commit -qm "test: change $path"
+        head="$(git rev-parse HEAD)"
+        if base="$base" head="$head" bash "$tmp/preflight"; then
+            bash "$path"
+        fi
+        if [ "$path" = unrelated ]; then
+            [ -e "$tmp/started" ] || fail 'preflight refused an unrelated change'
+            rm "$tmp/started"
+        else
+            [ ! -e "$tmp/started" ] || fail "started changed code at $path"
+        fi
+        base="$head"
+    done
+    touch dirty
+    if base="$base" head="$head" bash "$tmp/preflight"; then fail 'dirty subject passed preflight'; fi
+)
+for doc in "$skill" ai/skills/universal/implement/SKILL.md; do
+    for phrase in 'dev-flow-support/assets/finder-review.sh' 'dev-flow-support/assets/stage-review.sh' \
+        'pwd -P' '"$support_dir/stage-review.sh" "$stage" --finder'; do
+        grep -qF "$phrase" "$doc" || fail "$doc lacks $phrase"
+    done
+done
+rc=0
+git -C "$source_root" grep -nE 'scripts/(stage|finder)-review\.sh' -- 'ai/skills/**/SKILL.md' 'ai/agents/*.md' || rc=$?
+[ "$rc" -eq 1 ] || fail 'could not rule out obsolete runner paths in skills or agents'
 dev_flow_support_skill="ai/skills/universal/dev-flow-support/SKILL.md"
 grep -Fq 'Resolving the assets from an agent file' "$dev_flow_support_skill" ||
     fail "dev-flow-support skill is missing the agent-file asset resolution section"

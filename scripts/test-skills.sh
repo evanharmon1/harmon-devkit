@@ -5294,7 +5294,7 @@ expect_ok "both local review runners apply the standardize profile after binding
         grep -qF "review_scope_apply_profile" "$1" &&
         grep -qF -- "--profile standardize" "$2" &&
         grep -qF "review_scope_apply_profile" "$2"' sh \
-    "$repo/scripts/codex-review.sh" "$repo/scripts/finder-review.sh"
+    "$repo/scripts/codex-review.sh" "$repo/ai/skills/universal/dev-flow-support/assets/finder-review.sh"
 expect_ok "standardize profile and guide document upstream filing without severity downgrade" \
     sh -c 'grep -qF "filed upstream" "$1" &&
         grep -qF "never the finding" "$1" &&
@@ -9931,6 +9931,52 @@ for anchor in "The Tier is a label on every owner type" "Both Risk and Complexit
     expect_ok "AC5: the vendored dev-flow-support tier procedure states: $anchor" \
         grep -qF -- "$anchor" "$AC5_SKILLS/dev-flow-support/SKILL.md"
 done
+
+# #2607: run both kinds of local finder through the synced dispatcher. Only
+# the vendor CLIs are stubs. The consumer has neither root runners nor tasks.
+(
+    cd "$AC5_CON"
+    support="$AC5_SKILLS/dev-flow-support/assets"
+    record="$TMPROOT/synced-record"
+    bin="$TMPROOT/synced-bin"
+    mkdir -p "$record" "$bin" "$TMPROOT/synced-home"
+    export PATH="$bin:$PATH" HOME="$TMPROOT/synced-home" FOREMAN_DEVCONTAINER=''
+    unset FINDER_REVIEW_DRY_RUN FINDER_REVIEW_COPILOT_ARGS FINDER_REVIEW_COPILOT_CONFIG_DIR RESULT_SCHEMAS_DIR
+    export FINDER_REVIEW_COPILOT_BIN="$bin/copilot"
+    printf '#!/usr/bin/env bash\necho synced-copilot\n' >"$bin/copilot"
+    printf 'Review the change.\n' >prompt.md
+    jq '(.families[] | select(.slug == "gemini") | .models[]) |= (.cli_ids = {antigravity: ("fixture-gemini-" + .slug)}) |
+        .finders += [{slug: "gemini-low", kind: "agent", display_name: "Gemini", stages: ["challenge"], role: "challenger",
+            trusted_actor_id: null, trusted_actor_login: null, result_schema: "ai/schemas/result.challenger.schema.json",
+            harness: "antigravity", family: "gemini", prompt_file: "prompt.md", tier: "standard"}]' \
+        "$repo/agent-registry.json" >agent-registry.json
+    git_init .
+    git_commit_all . "test: synced skills and governing inputs"
+    git switch -q -c feature
+    printf 'change\n' >change.txt
+    git_commit_all . "test: unrelated change"
+    head="$(git rev-parse HEAD)"
+    {
+        printf "#!/usr/bin/env bash\ncat <<'ANSWER'\n"
+        jq -n --arg head "$head" '{stage: "challenge", round: 1, reviewed_head: $head, finder: "gemini-low",
+            slot: "gemini-low", findings: [], counts: {P0: 0, P1: 0, P2: 0, P3: 0},
+            attack_scenarios: [{id: "as-1", description: "stub attack", outcome: "held", finding_id: null}]} |
+            {status: "SUCCESS", response: tojson}'
+        printf 'ANSWER\n'
+    } >"$bin/agy"
+    chmod +x "$bin/agy" "$bin/copilot"
+    printf '{"run_id":"run-2607","initiated_by":"human"}\n' >"$record/run.json"
+    node "$support/devflow-policy.mjs" resolve --policy .devflow.toml --registry agent-registry.json \
+        --rigor deep --add-finder challenge:gemini-low --json >"$record/policy.json" || [ "$?" -eq 3 ]
+    "$support/stage-review.sh" challenge --finder copilot-adversarial --base main >"$record/copilot.out"
+    grep -qx synced-copilot "$record/copilot.out"
+    candidate="$("$support/stage-review.sh" challenge --finder gemini-low --policy "$record/policy.json" \
+        --envelope --run-id run-2607 --head "$head" --stage challenge --round 1 --slot gemini-low \
+        --tier standard --record-dir "$record" --base main)"
+    [ "$(dirname "$candidate")" = "$record/candidates" ]
+    jq -e --arg head "$head" '.payload.reviewed_head == $head and .payload.finder == "gemini-low"' "$candidate" >/dev/null
+)
+ok "synced stage and finder runners produce CLI output and an agent candidate without root scripts"
 
 # AC 4 of #974 — a mechanical `task verify` check that fails when a vendored
 # asset invokes a repository-root `scripts/` path — is deliberately NOT

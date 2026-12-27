@@ -17,7 +17,7 @@
 #                    [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]
 #
 # --policy <projection.json> takes the model from a resolved policy projection
-# (its `finder_models` entry for this finder; scripts/lib/finder-policy.sh,
+# (its `finder_models` entry for this finder; lib/finder-policy.sh,
 # harmon-devkit#942); an explicit --model wins, and without either the vendor
 # default runs (FINDER_REVIEW_<TOOL>_ARGS). No runner here passes a reasoning
 # effort to its CLI, so a requested one (--reasoning, or the projection's) is
@@ -29,7 +29,7 @@
 # result.<role> payload, and the runner binds, validates and publishes that as
 # exactly one immutable file under <record-dir>/passes/, printing its path on
 # stdout. It never writes run.json — the caller appends the pass receipt. The
-# contract is scripts/lib/review-scope.sh § "Envelope mode".
+# contract is lib/review-scope.sh § "Envelope mode".
 #
 # AGENT FINDERS. The tool `agent` runs the registered finder of kind `agent`
 # that --finder names, on the harness, family and prompt file its registry
@@ -63,8 +63,8 @@
 #
 # Local and advisory only, exactly like scripts/codex-review.sh: nothing here
 # runs in CI and no verify/ci step depends on it. WHAT gets reviewed is
-# resolved by the shared scripts/lib/review-scope.sh, and the mode and
-# severity prose come from scripts/lib/review-instructions/, so a finder can
+# resolved by the shared lib/review-scope.sh, and the mode and
+# severity prose come from lib/review-instructions/, so a finder can
 # never silently review a different scope or gate on a different scale than
 # Codex does.
 #
@@ -72,7 +72,7 @@
 # credential protections around a third-party CLI whose capability model and
 # configuration belong to the operator.
 #
-# So the boundary is built AROUND it instead, by scripts/lib/readonly-sandbox.sh
+# So the boundary is built AROUND it instead, by lib/readonly-sandbox.sh
 # — a per-run scratch `git worktree` checkout, made unwritable, entered with
 # write credentials and git credential helpers stripped from the environment,
 # under `bwrap --ro-bind` where bubblewrap exists — and then checked: the pass
@@ -124,14 +124,17 @@
 #
 # See docs/guides/codex-review.md for enabling each finder.
 set -euo pipefail
-script_dir="$(cd "$(dirname "$0")" && pwd)"
-cd "$script_dir/.."
+# A caller's Git environment must not redirect discovery away from the asset.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+script_dir="$(cd "$(dirname "$0")" && pwd -P)"
+code_root="$(git -C "$script_dir" rev-parse --show-toplevel)" || exit 2
+cd "$code_root"
 
 usage() {
     echo "usage: $0 <review|challenge> <tool> [--policy <projection.json>] [--finder <slug> [--finder-registry <file>]] [--model <model>] [--reasoning <level>] [--envelope --model <model> --run-id <id> --head <sha> --stage <stage> --round <n> --slot <finder> --tier <tier> --record-dir <dir> [--registry <file>]] [--profile standardize --release <release> --frozen-render <bundle>] [--base <ref>|--uncommitted|--commit <sha>] [focus text ...]" >&2
 }
 
-# shellcheck source=scripts/lib/review-scope.sh
+# shellcheck source=lib/review-scope.sh
 . "$script_dir/lib/review-scope.sh"
 
 MODE="${1:-}"
@@ -298,7 +301,7 @@ fi
 # explicit --model, else the --policy projection's resolved CLI model, else the
 # vendor default (FINDER_REVIEW_<TOOL>_ARGS decides). Refused here, before any
 # model call, when the projection cannot answer for this finder.
-# shellcheck source=scripts/lib/finder-policy.sh
+# shellcheck source=lib/finder-policy.sh
 . "$script_dir/lib/finder-policy.sh"
 agent_tmp=
 if [ "$TOOL" = agent ]; then
@@ -381,7 +384,7 @@ actual_target="$(printf '%s' "$finder_entry" | jq -r '.invocation.target')"
     exit 2
 }
 # A --finder slug is held to the same binding rule codex-review.sh applies
-# (scripts/lib/finder-policy.sh): kind, stage and target, not the target alone.
+# (lib/finder-policy.sh): kind, stage and target, not the target alone.
 [ -z "$finder_slug" ] || finder_binding_check "$registry" "$slug" "$MODE" "$TOOL"
 
 case "$TOOL" in
@@ -724,7 +727,7 @@ if [ "$dry_run" = 1 ]; then
     exit 0
 fi
 
-# shellcheck source=scripts/lib/readonly-sandbox.sh
+# shellcheck source=lib/readonly-sandbox.sh
 . "$script_dir/lib/readonly-sandbox.sh"
 # The ONE credential path this finder may read inside an otherwise empty HOME.
 # Per tool and overridable, because where a vendor keeps its token is the

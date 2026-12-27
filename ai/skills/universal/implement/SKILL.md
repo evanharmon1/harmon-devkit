@@ -581,27 +581,37 @@ on with the inline procedure.
    commit, `VERIFY-EXIT=0`). Their `entered_at` is the time of this write,
    not of the work; the exits carry the facts.
 3. **One pass per configured finder slot, per round.** Capture the head first.
-   Where the finder's runner publishes in envelope mode, run **that finder's
-   own task target** so — for a `scripts/finder-review.sh` finder, for
-   example `task challenge:copilot -- --model <model> --envelope --run-id …
-   --head … --stage challenge --round <n> --slot <finder> --tier <challenger
-   tier> --record-dir <record> --base <default branch>`. For a finder of kind
-   `agent`, unless the rule on changed paths in `review/SKILL.md` makes it
-   unavailable, run the stage's own task, `task challenge -- --finder <finder>
-   --policy <record>/policy.json` or `task review -- --finder <finder>
-   --policy <record>/policy.json`, with the same envelope flags for that stage,
-   and as `--tier` the tier that file's `finder_models` resolves for it. It
+   For a finder of kind `agent`, run the preflight in `review/SKILL.md` before
+   starting any task or runner. If it makes the finder unavailable, go straight
+   to the fallback rules there. Resolve this skill's directory physically with
+   `skill_dir="$(cd "${CLAUDE_SKILL_DIR}" && pwd -P)"` (substitute the installed
+   implement directory on other harnesses), then set
+   `support_dir="$skill_dir/../dev-flow-support/assets"`. Use the vendored
+   `dev-flow-support/assets/stage-review.sh` directly where tasks do not dispatch
+   finders. It starts `dev-flow-support/assets/finder-review.sh` for non-Codex
+   local finders. For example, to publish a CLI or agent envelope, run
+
+   ```sh
+   "$support_dir/stage-review.sh" "$stage" --finder "$finder" --policy "$record/policy.json" \
+     --envelope --run-id "$run_id" --head "$head" --stage "$stage" --round "$round" \
+     --slot "$slot" --tier "$tier" --record-dir "$record" --base "$default_branch"
+   ```
+
+   For a CLI finder use its role tier and pass the resolved `--model <model>`
+   before `--envelope` when overriding the projection. For an agent use
+   the tier that `policy.json` resolves for it in `finder_models`. It
    runs only with the envelope flags. Its harness and prompt file come from the
    registry at the merge base, its model from that policy file. It prints a file
    under `<record>/candidates/`, which the receipt publishes, so a refused one
    does not occupy the slot; the other runners still write into `passes/`
    directly. The task command prints Task's own lines and the runner's messages
    around that path: take the one line that names a file under
-   `<record>/candidates/`, or call `scripts/stage-review.sh` directly, which
+   `<record>/candidates/`, or call `"$support_dir/stage-review.sh"` directly, which
    prints only the path. A line that starts with `unavailable:` means that no
    review ran.
    Codex's envelope mode fails closed today (harmon-devkit#1365), so for every
-   Codex finder run the stage's task without the envelope flags, but name the
+   Codex finder run the direct command without envelope flags, or use the
+   stage's task where it dispatches finders. In either case name the
    finder and the run's policy: `task challenge -- --finder <finder> --policy
    <record>/policy.json` or `task review -- --finder <finder> --policy
    <record>/policy.json`. The bare task runs every finder of the stage, at the

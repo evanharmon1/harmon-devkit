@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test-finder-review.sh — offline guards for scripts/finder-review.sh.
+# test-finder-review.sh — offline guards for the vendored finder-review.sh.
 #
 # Neither vendor CLI is installed here (nor on CI), so every case runs against
 # a stub on PATH and the runner's own dry-run mode. What is asserted is this
@@ -12,7 +12,8 @@ set -euo pipefail
 repo="$(git rev-parse --show-toplevel)"
 cd "$repo"
 
-runner="scripts/finder-review.sh"
+finder_assets=ai/skills/universal/dev-flow-support/assets
+runner="$finder_assets/finder-review.sh"
 fail() {
     echo "TEST FAIL: $*" >&2
     exit 1
@@ -35,6 +36,63 @@ EOF
     chmod +x "$stub_bin/$tool"
 done
 
+install_finder() {
+    cp "$repo/$runner" "$1/$finder_assets/"
+    cp "$repo/$finder_assets/lib/"{review-scope,finder-policy,readonly-sandbox}.sh "$1/$finder_assets/lib/"
+    cp -R "$repo/$finder_assets/lib/review-instructions" "$1/$finder_assets/lib/"
+}
+
+# Codex still ships its own library tree. Compare just the shared runtime,
+# including every instruction file on either side, even in nested directories.
+python3 - scripts/lib "$finder_assets/lib" "$tmp" <<'PY'
+from pathlib import Path
+from shlex import quote
+import shutil
+import sys
+
+source, package, tmp = map(Path, sys.argv[1:])
+libraries = {"review-scope.sh", "finder-policy.sh", "readonly-sandbox.sh"}
+
+
+def files(root):
+    folder = root / "review-instructions"
+    if not folder.is_dir() or folder.is_symlink():
+        sys.exit(f"Expected a directory at {folder}. Restore with cp -Rp {source}/review-instructions {package}/")
+    return libraries | {str(p.relative_to(root)) for p in folder.rglob("*") if p.is_symlink() or not p.is_dir()}
+
+
+def differences(left, right):
+    for name in sorted(files(left) | files(right)):
+        a, b = left / name, right / name
+        if not (a.is_file() and b.is_file() and not a.is_symlink() and not b.is_symlink()
+                and a.read_bytes() == b.read_bytes() and (a.stat().st_mode ^ b.stat().st_mode) & 0o111 == 0):
+            if not a.exists() and name not in libraries:
+                repair = f"git rm -- {quote(str(b))}"
+            else:
+                repair = f"cp -p {quote(str(a))} {quote(str(b))}"
+            yield f"Review library mismatch: {name}. Refresh with {repair}"
+
+
+errors = list(differences(source, package))
+if errors:
+    sys.exit("\n".join(errors))
+
+fixture = tmp / "twins"
+shutil.copytree(package / "review-instructions", fixture / "review-instructions")
+for name in libraries:
+    shutil.copy2(package / name, fixture / name)
+(fixture / "review-scope.sh").write_bytes(b"changed")
+(fixture / "review-instructions/review.txt").unlink()
+(fixture / "review-instructions/extra.txt").touch()
+sandbox = fixture / "readonly-sandbox.sh"
+sandbox.chmod(sandbox.stat().st_mode ^ 0o100)
+for left, right in [(source, fixture), (fixture, source)]:
+    found = list(differences(left, right))
+    for name in ["review-scope.sh", "review-instructions/review.txt", "review-instructions/extra.txt", "readonly-sandbox.sh"]:
+        if not any(f"mismatch: {name}. Refresh with " in error for error in found):
+            sys.exit(f"Missed review library drift in {name}")
+PY
+
 # A worktree with something to review, so the shared scope resolver has a
 # non-empty target: it refuses an empty scope by design, and that refusal is
 # its own test in scripts/test-codex-review.sh.
@@ -43,11 +101,8 @@ mkdir -p "$work"
 git init -q "$work"
 git -C "$work" config user.email fixture@example.invalid
 git -C "$work" config user.name 'Fixture Author'
-mkdir -p "$work/scripts/lib" "$work/src"
-cp "$repo/$runner" "$work/scripts/"
-cp "$repo/scripts/lib/review-scope.sh" "$repo/scripts/lib/finder-policy.sh" "$work/scripts/lib/"
-cp "$repo/scripts/lib/readonly-sandbox.sh" "$work/scripts/lib/"
-cp -R "$repo/scripts/lib/review-instructions" "$work/scripts/lib/"
+mkdir -p "$work/$finder_assets/lib" "$work/src"
+install_finder "$work"
 cp "$repo/agent-registry.json" "$work/"
 # The tooling is its own commit, so the fixture's base commit is the reviewed
 # file alone: a `--commit` case below hands the finder that commit's whole
@@ -65,7 +120,7 @@ run_in_work() {
 }
 
 echo "==> copilot is driven with the shared scope, mode and severity instructions"
-out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot --uncommitted 2>/dev/null)"
+out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 "./$runner" challenge copilot --uncommitted 2>/dev/null)"
 grep -Fq 'finder: copilot-adversarial' <<<"$out" ||
     fail "the dry run did not resolve the registry finder slug: $out"
 grep -Fq 'Run an ADVERSARIAL review' <<<"$out" ||
@@ -80,7 +135,7 @@ grep -Fq 'The change itself:' <<<"$out" ||
     fail "the change was not embedded for a finder that is given the diff"
 
 echo "==> the review mode renders the verification instruction, not the adversarial one"
-out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh review copilot --uncommitted 2>/dev/null)"
+out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 "./$runner" review copilot --uncommitted 2>/dev/null)"
 grep -Fq 'finder: copilot-verification' <<<"$out" || fail "review mode resolved the wrong finder: $out"
 grep -Fq 'Run a VERIFICATION-CHECKPOINT review' <<<"$out" || fail "review mode instruction missing"
 grep -Fq 'Run an ADVERSARIAL review' <<<"$out" && fail "review mode rendered the adversarial instruction"
@@ -90,13 +145,10 @@ grep -Fq 'Run an ADVERSARIAL review' <<<"$out" && fail "review mode rendered the
 echo "==> the finder selects the shared standardize profile and filtered manifest"
 standardize_work="$tmp/standardize-repo"
 standardize_bundle="$tmp/standardize-bundle"
-mkdir -p "$standardize_work/scripts/lib" \
+mkdir -p "$standardize_work/$finder_assets/lib" \
     "$standardize_work/ai/skills/repo/standardize-repo/assets" \
     "$standardize_work/src" "$standardize_bundle/previous/src" "$standardize_bundle/current/src"
-cp "$repo/$runner" "$standardize_work/scripts/"
-cp "$repo/scripts/lib/review-scope.sh" "$repo/scripts/lib/finder-policy.sh" "$standardize_work/scripts/lib/"
-cp "$repo/scripts/lib/readonly-sandbox.sh" "$standardize_work/scripts/lib/"
-cp -R "$repo/scripts/lib/review-instructions" "$standardize_work/scripts/lib/"
+install_finder "$standardize_work"
 cp "$repo/agent-registry.json" "$standardize_work/"
 cp "$repo/ai/skills/repo/standardize-repo/assets/"{diff-template,render-bundle}.sh \
     "$standardize_work/ai/skills/repo/standardize-repo/assets/"
@@ -125,7 +177,7 @@ printf 'format=harmon-devkit-review-frozen-render-v1\nrelease=v2.0.0\nprevious-r
 : >"$standardize_bundle/repo-owned.nul"
 render_bundle_fixture "$standardize_bundle" "$standardize_work" "$standardize_base" "$standardize_head" v2.0.0
 out="$(cd "$standardize_work" && PATH="$stub_bin:$PATH" FINDER_REVIEW_DRY_RUN=1 \
-    ./scripts/finder-review.sh review copilot --profile standardize --release v2.0.0 \
+    "./$runner" review copilot --profile standardize --release v2.0.0 \
     --frozen-render "$standardize_bundle" --base "$standardize_base" 2>/dev/null)" ||
     fail "finder standardize dry run failed: $out"
 grep -Fq 'src/generated.txt' <<<"$out" &&
@@ -156,13 +208,13 @@ chmod +x "$writer_bin/copilot"
 # suite under `set -e`. Since these suites now run under `task verify`, that
 # would fail the definition-of-done gate on supported no-bubblewrap hosts.
 # The degraded-mode cases further down cover that environment and still run.
-if (cd "$work" && . ./scripts/lib/readonly-sandbox.sh && sandbox_resolve_bwrap) >/dev/null 2>&1; then
+if (cd "$work" && . "./$finder_assets/lib/readonly-sandbox.sh" && sandbox_resolve_bwrap) >/dev/null 2>&1; then
     echo "==> a write from inside the pass is denied by the kernel"
     # /review requires the capability split to be installed and VERIFIED. It is
     # built around the CLI rather than asked of it: a bubblewrap sandbox over a
     # scratch git worktree, an isolated HOME, and the tree proven unchanged
     # afterwards. First defence — a write simply fails.
-    out="$( (cd "$work" && PATH="$writer_bin:$PATH" ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+    out="$( (cd "$work" && PATH="$writer_bin:$PATH" "./$runner" challenge copilot --uncommitted) 2>&1)"
     grep -Eq 'Read-only file system|Permission denied' <<<"$out" ||
         fail "the scratch checkout was writable from inside the pass: $out"
     [ ! -e "$work/TAMPERED.txt" ] ||
@@ -180,7 +232,7 @@ git update-ref refs/heads/attacked HEAD 2>&1 | head -1
 echo "P1 src/app.txt:1 — a finding"
 EOF
     chmod +x "$refattack_bin/copilot"
-    out="$( (cd "$work" && PATH="$refattack_bin:$PATH" ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+    out="$( (cd "$work" && PATH="$refattack_bin:$PATH" "./$runner" challenge copilot --uncommitted) 2>&1)"
     git -C "$work" rev-parse --verify --quiet refs/heads/attacked >/dev/null &&
         fail "a pass wrote a ref into the real repository: $out"
 
@@ -198,7 +250,7 @@ done
 echo "P1 src/app.txt:1 — a finding"
 EOF
     chmod +x "$creds_bin/copilot"
-    out="$( (cd "$work" && PATH="$creds_bin:$PATH" ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+    out="$( (cd "$work" && PATH="$creds_bin:$PATH" "./$runner" challenge copilot --uncommitted) 2>&1)"
     ! grep -q '^VISIBLE ' <<<"$out" ||
         fail "host credentials were visible inside the sandbox: $(grep '^VISIBLE ' <<<"$out")"
 
@@ -214,7 +266,7 @@ echo "PIDS=$(ls -d /proc/[0-9]* 2>/dev/null | wc -l)"
 echo "P1 src/app.txt:1 — a finding"
 EOF
     chmod +x "$psbin/copilot"
-    out="$( (cd "$work" && PATH="$psbin:$PATH" ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+    out="$( (cd "$work" && PATH="$psbin:$PATH" "./$runner" challenge copilot --uncommitted) 2>&1)"
     pids="$(sed -n 's/^PIDS=//p' <<<"$out")"
     [ -n "$pids" ] || fail "the process-visibility probe did not run: $out"
     [ "$pids" -le 5 ] ||
@@ -239,7 +291,7 @@ EOF
     chmod +x "$probe_bin/copilot"
     out="$( (cd "$work" && PATH="$probe_bin:$PATH" \
         SECRET_PROBE_PATH="$secret_dir/token" SECRET_PROBE_VALUE=leaked \
-        ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+        "./$runner" challenge copilot --uncommitted) 2>&1)"
     grep -q 'VISIBLE_PATH' <<<"$out" &&
         fail "a host path outside the allowlist was readable inside the sandbox"
     grep -q 'VISIBLE_ENV' <<<"$out" &&
@@ -250,7 +302,7 @@ EOF
         SECRET_PROBE_PATH="$secret_dir/token" SECRET_PROBE_VALUE=allowed \
         FINDER_REVIEW_SANDBOX_EXTRA_RO="$secret_dir" \
         FINDER_REVIEW_SANDBOX_ENV="SECRET_PROBE_PATH:SECRET_PROBE_VALUE" \
-        ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+        "./$runner" challenge copilot --uncommitted) 2>&1)"
     grep -q 'VISIBLE_PATH' <<<"$out" ||
         fail "a deliberately named path was still not readable: $out"
     grep -q 'VISIBLE_ENV' <<<"$out" ||
@@ -266,7 +318,7 @@ echo "==> the verification catches a tree that changed, independently of the ker
 (
     cd "$work" || exit 1
     # shellcheck source=/dev/null
-    . ./scripts/lib/readonly-sandbox.sh
+    . "./$finder_assets/lib/readonly-sandbox.sh"
     sandbox_create HEAD 1 >/dev/null || exit 1
     chmod u+w "$readonly_sandbox_dir"
     printf 'tampered\n' >"$readonly_sandbox_dir/TAMPERED.txt"
@@ -290,7 +342,7 @@ echo "==> no kernel sandbox degrades the pass and says so, rather than refusing"
 # are correct behaviour; what this case asserts is the DISCLOSURE, which is
 # present either way.
 out="$( (cd "$work" && PATH="$writer_bin:$PATH" READONLY_SANDBOX_BWRAP=/nonexistent/bwrap \
-    ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1 || true)"
+    "./$runner" challenge copilot --uncommitted) 2>&1 || true)"
 grep -Fq 'sandbox: degraded (no bubblewrap)' <<<"$out" ||
     fail "the degraded fallback did not disclose itself: $out"
 # As root the write is not denied by mode bits at all; the boundary that then
@@ -319,7 +371,7 @@ cat >"$nvm_prefix/lib/node_modules/@github/copilot/cli.sh" <<'EOF'
 # Resolves its own real path first, the way a launcher reached through a
 # symlink does, then reads a sibling package as a dependency.
 # Portable symlink resolution: macOS's system readlink has no -f, so this
-# follows the chain one hop at a time — the same idiom scripts/lib/
+# follows the chain one hop at a time — the same idiom lib/
 # readonly-sandbox.sh's sandbox_realpath uses. With `readlink -f` here the
 # stub resolved to the scratch root, printed an empty DEP= and failed the
 # assertion below on every macOS run.
@@ -338,7 +390,7 @@ echo "P1 src/app.txt:1 — a finding"
 EOF
 chmod +x "$nvm_prefix/lib/node_modules/@github/copilot/cli.sh"
 ln -s "../lib/node_modules/@github/copilot/cli.sh" "$nvm_prefix/bin/copilot"
-out="$( (cd "$work" && PATH="$nvm_prefix/bin:$PATH" ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+out="$( (cd "$work" && PATH="$nvm_prefix/bin:$PATH" "./$runner" challenge copilot --uncommitted) 2>&1)"
 grep -Fq 'DEP=sibling-dependency' <<<"$out" ||
     fail "a launcher symlinked into an npm package tree could not execute in the sandbox: $out"
 
@@ -346,7 +398,7 @@ echo "==> a launcher whose shebang names an interpreter outside /usr still execu
 # An NVM-installed node lives under ~/.nvm/versions/.../bin/node, which is
 # outside the base allowlist. Without the interpreter bind the sandbox has the
 # script but not the interpreter it names.
-if (cd "$work" && . ./scripts/lib/readonly-sandbox.sh && sandbox_resolve_bwrap) >/dev/null 2>&1; then
+if (cd "$work" && . "./$finder_assets/lib/readonly-sandbox.sh" && sandbox_resolve_bwrap) >/dev/null 2>&1; then
     interp_prefix="$tmp/custom-interp"
     mkdir -p "$interp_prefix/runtime/bin" "$interp_prefix/pkg/lib/node_modules/@github/copilot"
     cat >"$interp_prefix/runtime/bin/mynode" <<'EOF'
@@ -367,7 +419,7 @@ EOF
     mkdir -p "$interp_prefix/pkg/bin"
     ln -s "../lib/node_modules/@github/copilot/cli.sh" "$interp_prefix/pkg/bin/copilot"
     out="$( (cd "$work" && PATH="$interp_prefix/pkg/bin:$PATH" \
-        ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+        "./$runner" challenge copilot --uncommitted) 2>&1)"
     grep -Fq 'INTERP_EXECUTED=yes' <<<"$out" ||
         fail "a launcher whose interpreter is outside /usr could not execute in the sandbox: $out"
 
@@ -378,7 +430,7 @@ echo "should not reach here without the interpreter"
 EOF
     chmod +x "$interp_prefix/pkg/lib/node_modules/@github/copilot/cli.sh"
     out="$( (cd "$work" && PATH="$interp_prefix/runtime/bin:$interp_prefix/pkg/bin:$PATH" \
-        ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+        "./$runner" challenge copilot --uncommitted) 2>&1)"
     grep -Fq 'INTERP_EXECUTED=yes' <<<"$out" ||
         fail "a launcher with #!/usr/bin/env <interp> outside /usr could not execute in the sandbox: $out"
 
@@ -389,7 +441,7 @@ echo "should not reach here without the interpreter"
 EOF
     chmod +x "$interp_prefix/pkg/lib/node_modules/@github/copilot/cli.sh"
     out="$( (cd "$work" && PATH="$interp_prefix/runtime/bin:$interp_prefix/pkg/bin:$PATH" \
-        ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+        "./$runner" challenge copilot --uncommitted) 2>&1)"
     grep -Fq 'INTERP_EXECUTED=yes' <<<"$out" ||
         fail "a launcher with #!/usr/bin/env -S <interp> could not execute in the sandbox: $out"
 
@@ -400,7 +452,7 @@ echo "should not reach here without the interpreter"
 EOF
     chmod +x "$interp_prefix/pkg/lib/node_modules/@github/copilot/cli.sh"
     out="$( (cd "$work" && PATH="$interp_prefix/runtime/bin:$interp_prefix/pkg/bin:$PATH" \
-        ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+        "./$runner" challenge copilot --uncommitted) 2>&1)"
     grep -Fq 'INTERP_EXECUTED=yes' <<<"$out" ||
         fail "a launcher with #!/usr/bin/env -S VAR=x <interp> could not execute in the sandbox: $out"
 else
@@ -415,7 +467,7 @@ printf 'aaaa\n' >"$work/src/probe.txt"
 (
     cd "$work" || exit 1
     # shellcheck source=/dev/null
-    . ./scripts/lib/readonly-sandbox.sh
+    . "./$finder_assets/lib/readonly-sandbox.sh"
     sandbox_create HEAD 1 >/dev/null || exit 1
     chmod u+w "$readonly_sandbox_dir" "$readonly_sandbox_dir/src/probe.txt"
     printf 'bbbb\n' >"$readonly_sandbox_dir/src/probe.txt"
@@ -438,7 +490,7 @@ echo "==> a snapshot that cannot hash fails closed rather than baselining nothin
 (
     cd "$work" || exit 1
     # shellcheck source=/dev/null
-    . ./scripts/lib/readonly-sandbox.sh
+    . "./$finder_assets/lib/readonly-sandbox.sh"
     sandbox_create HEAD 0 >/dev/null || exit 1
     # Hide both hashers from the snapshot's own lookup.
     hash_probe_bin="$(mktemp -d)"
@@ -470,7 +522,7 @@ echo "P1 src/app.txt:1 — a finding"
 EOF
 chmod +x "$homeprobe_bin/copilot"
 out="$( (cd "$work" && PATH="$homeprobe_bin:$PATH" READONLY_SANDBOX_BWRAP=/nonexistent/bwrap \
-    ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+    "./$runner" challenge copilot --uncommitted) 2>&1)"
 grep -Fxq "HOME_IS=$HOME" <<<"$out" &&
     fail "the degraded path handed the real home directory to the finder: $out"
 grep -q 'VISIBLE_GH' <<<"$out" &&
@@ -480,7 +532,7 @@ echo "==> the degraded path still fails a tampered tree"
 (
     cd "$work" || exit 1
     # shellcheck source=/dev/null
-    . ./scripts/lib/readonly-sandbox.sh
+    . "./$finder_assets/lib/readonly-sandbox.sh"
     READONLY_SANDBOX_BWRAP=/nonexistent/bwrap sandbox_create HEAD 1 >/dev/null || exit 1
     [ "$readonly_sandbox_degraded" = 1 ] || {
         sandbox_cleanup
@@ -509,14 +561,11 @@ moved_resolving="$tmp/moved-resolving"
 moved_pid="$tmp/moved-runner-pid"
 moved_tmpdir="$tmp/moved-tmpdir"
 moved_held="$tmp/moved-held"
-mkdir -p "$moved/scripts/lib" "$moved/src" "$moved_bin" "$moved_tmpdir"
+mkdir -p "$moved/$finder_assets/lib" "$moved/src" "$moved_bin" "$moved_tmpdir"
 git init -q -b main "$moved"
 git -C "$moved" config user.email fixture@example.invalid
 git -C "$moved" config user.name 'Fixture Author'
-cp "$repo/$runner" "$moved/scripts/"
-cp "$repo/scripts/lib/review-scope.sh" "$repo/scripts/lib/finder-policy.sh" "$moved/scripts/lib/"
-cp "$repo/scripts/lib/readonly-sandbox.sh" "$moved/scripts/lib/"
-cp -R "$repo/scripts/lib/review-instructions" "$moved/scripts/lib/"
+install_finder "$moved"
 cp "$repo/agent-registry.json" "$moved/"
 printf 'src/ignored.txt\n' >"$moved/.gitignore"
 git -C "$moved" add -A
@@ -606,7 +655,7 @@ EOF
     # The sh records its pid and becomes the runner, so a case can signal it.
     # shellcheck disable=SC2016 # expanded by that sh
     (cd "$moved" && PATH="$moved_bin:$PATH" TMPDIR="$moved_tmpdir" READONLY_SANDBOX_BWRAP=/nonexistent/bwrap \
-        sh -c 'echo $$ >"$0"; exec "$@"' "$moved_pid" ./scripts/finder-review.sh challenge copilot "$@") \
+        sh -c 'echo $$ >"$0"; exec "$@"' "$moved_pid" "./$runner" challenge copilot "$@") \
         >"$tmp/moved.out" 2>"$tmp/moved.err" || moved_rc=$?
 }
 moved_nothing_held() { # CASE
@@ -773,14 +822,14 @@ echo "SEEN=$(cat src/app.txt 2>/dev/null)"
 echo "P1 src/app.txt:1 — a finding"
 EOF
 chmod +x "$scope_bin/copilot"
-out="$( (cd "$work" && PATH="$scope_bin:$PATH" ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+out="$( (cd "$work" && PATH="$scope_bin:$PATH" "./$runner" challenge copilot --uncommitted) 2>&1)"
 grep -Fq 'SEEN=changed' <<<"$out" ||
     fail "the scratch tree did not carry the uncommitted content the diff describes: $out"
 base_sha="$(git -C "$work" rev-parse HEAD)"
 # The raised bound keeps this case independent of the prompt-size refusal,
 # which is exercised on its own elsewhere and is not what this case is about.
 out="$( (cd "$work" && PATH="$scope_bin:$PATH" FINDER_REVIEW_MAX_PROMPT_BYTES=2000000 \
-    ./scripts/finder-review.sh challenge copilot --commit "$base_sha") 2>&1)"
+    "./$runner" challenge copilot --commit "$base_sha") 2>&1)"
 grep -Fq 'SEEN=initial' <<<"$out" ||
     fail "the scratch tree for --commit did not carry that commit's content: $out"
 
@@ -791,7 +840,7 @@ cat >"$scope_bin/copilot" <<'EOF'
 echo "UNTRACKED=$(cat src/added.txt 2>/dev/null)"
 echo "P1 src/added.txt:1 — a finding"
 EOF
-out="$( (cd "$work" && PATH="$scope_bin:$PATH" ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+out="$( (cd "$work" && PATH="$scope_bin:$PATH" "./$runner" challenge copilot --uncommitted) 2>&1)"
 rm -f "$work/src/added.txt"
 grep -Fq 'UNTRACKED=brand new' <<<"$out" ||
     fail "an untracked file in scope was missing from the scratch tree: $out"
@@ -804,7 +853,7 @@ cat >"$quiet_bin/copilot" <<'EOF'
 echo "P1 src/app.txt:1 — a finding"
 EOF
 chmod +x "$quiet_bin/copilot"
-out="$( (cd "$work" && PATH="$quiet_bin:$PATH" ./scripts/finder-review.sh challenge copilot --uncommitted) 2>/dev/null)"
+out="$( (cd "$work" && PATH="$quiet_bin:$PATH" "./$runner" challenge copilot --uncommitted) 2>/dev/null)"
 grep -Fq 'P1 src/app.txt:1' <<<"$out" ||
     fail "a clean sandboxed pass did not return its output: $out"
 
@@ -821,13 +870,11 @@ echo "==> CodeRabbit is handed exactly the scope of each target, and nothing els
 cr="$tmp/coderabbit-repo"
 cr_answers="$repo/scripts/fixtures/coderabbit-cli"
 crg() { git -C "$cr" "$@"; }
-mkdir -p "$cr/scripts/lib"
+mkdir -p "$cr/$finder_assets/lib"
 git init -q -b main "$cr"
 crg config user.email fixture@example.invalid
 crg config user.name 'Fixture Author'
-cp "$repo/$runner" "$cr/scripts/"
-cp "$repo/scripts/lib/review-scope.sh" "$repo/scripts/lib/finder-policy.sh" "$repo/scripts/lib/readonly-sandbox.sh" "$cr/scripts/lib/"
-cp -R "$repo/scripts/lib/review-instructions" "$cr/scripts/lib/"
+install_finder "$cr"
 cp "$repo/agent-registry.json" "$cr/"
 crg add -A
 crg commit -qm 'test: fixture tooling'
@@ -891,7 +938,7 @@ cr_run() {
     } >"$dir/bin/coderabbit"
     chmod +x "$dir/bin/coderabbit"
     local rc=0
-    (cd "$cr" && PATH="$dir/bin:$PATH" ./scripts/finder-review.sh challenge coderabbit "$@") >"$dir/out" 2>"$dir/err-raw" || rc=$?
+    (cd "$cr" && PATH="$dir/bin:$PATH" "./$runner" challenge coderabbit "$@") >"$dir/out" 2>"$dir/err-raw" || rc=$?
     sed 's/^    | //' "$dir/err-raw" >"$dir/err" # what the stand-in itself wrote
     echo "$rc" >"$dir/rc"
 }
@@ -1007,7 +1054,7 @@ critical z.py:1"
     git init -q -b main --object-format=sha256 "$cr"
     crg config user.email fixture@example.invalid
     crg config user.name 'Fixture Author'
-    cp -Rp "$tmp/cr-many/scripts" "$tmp/cr-many/agent-registry.json" "$cr/"
+    cp -Rp "$tmp/cr-many/ai" "$tmp/cr-many/agent-registry.json" "$cr/"
     git -C "$tmp/cr-linked" show main:calc.py >"$cr/calc.py"
     crg add -A
     crg commit -qm 'test: base'
@@ -1018,10 +1065,10 @@ critical z.py:1"
 ) &
 # The first bubblewrap that works here, also one the runner itself does not look for.
 cr_bwrap=
-for cr_candidate in "$(. "$repo/scripts/lib/readonly-sandbox.sh" && sandbox_resolve_bwrap 2>/dev/null && printf '%s' "$readonly_sandbox_bwrap")" \
+for cr_candidate in "$(. "$repo/$finder_assets/lib/readonly-sandbox.sh" && sandbox_resolve_bwrap 2>/dev/null && printf '%s' "$readonly_sandbox_bwrap")" \
     /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/*/codex-resources/bwrap; do
     [ -x "$cr_candidate" ] && [ -z "$cr_bwrap" ] || continue
-    (. "$repo/scripts/lib/readonly-sandbox.sh" && READONLY_SANDBOX_BWRAP="$cr_candidate" sandbox_resolve_bwrap 2>/dev/null) && cr_bwrap="$cr_candidate"
+    (. "$repo/$finder_assets/lib/readonly-sandbox.sh" && READONLY_SANDBOX_BWRAP="$cr_candidate" sandbox_resolve_bwrap 2>/dev/null) && cr_bwrap="$cr_candidate"
 done
 if [ -n "$cr_bwrap" ]; then
     mkdir -p "$tmp/.coderabbit"
@@ -1135,7 +1182,7 @@ cr_second_group() {
     # A repository that has a commit and no index yet.
     git init -q -b main "$tmp/cr-no-index"
     git -C "$tmp/cr-no-index" -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m 'test: empty'
-    cp -Rp "$cr/scripts" "$cr/agent-registry.json" "$cr/calc.py" "$tmp/cr-no-index/"
+    cp -Rp "$cr/ai" "$cr/agent-registry.json" "$cr/calc.py" "$tmp/cr-no-index/"
     rm -f "$tmp/cr-no-index/.git/index"
     git -C "$tmp/cr-no-index" ls-files -z --others | jq -Rs 'split([0] | implode)[:-1]' >"$tmp/cr-no-index.json"
     cr_no_index="$(cr_answer no-index clean "del(.[-1].excludedBinaryFiles) | .[-1].reviewedFiles = $(cat "$tmp/cr-no-index.json")")"
@@ -1489,7 +1536,7 @@ cr_run noisy 0 "$cr_answers/finding.jsonl" 'printf "a\\033[2Jb\\rc\\n"' --base m
 (
     cr_run orphan 0 "$cr_answers/finding.jsonl" 'sleep 60 &' --base main
     SECONDS=0
-    out="$(cd "$cr" && PATH="$tmp/cr-orphan/bin:$PATH" ./scripts/finder-review.sh challenge coderabbit --base main 2>&1)" || SECONDS=99
+    out="$(cd "$cr" && PATH="$tmp/cr-orphan/bin:$PATH" "./$runner" challenge coderabbit --base main 2>&1)" || SECONDS=99
     printf '%s\n%s\n' "$SECONDS" "$out" >"$tmp/cr-orphan/piped"
 ) &
 wait
@@ -1508,23 +1555,23 @@ cr_reset
 
 echo "==> CodeRabbit has no envelope, takes no profile, and says what it does not apply"
 rc=0
-out="$(cd "$cr" && ./scripts/finder-review.sh challenge coderabbit --envelope --run-id run-809 --head "$cr_topic" \
+out="$(cd "$cr" && "./$runner" challenge coderabbit --envelope --run-id run-809 --head "$cr_topic" \
     --stage challenge --round 1 --slot coderabbit-adversarial --tier frontier --record-dir "$tmp" --base main 2>&1)" || rc=$?
 [ "$rc" -eq 2 ] && grep -Fq 'has no envelope mode' <<<"$out" || fail "--envelope was not refused (rc $rc): $out"
 rc=0
-out="$(cd "$cr" && PATH="$stub_bin:$PATH" ./scripts/finder-review.sh review coderabbit --profile standardize --release v1 \
+out="$(cd "$cr" && PATH="$stub_bin:$PATH" "./$runner" review coderabbit --profile standardize --release v1 \
     --frozen-render "$tmp" --base main 2>&1)" || rc=$?
 [ "$rc" -eq 2 ] && grep -Fq 'cannot take --profile standardize' <<<"$out" || fail "--profile was not refused (rc $rc): $out"
-out="$(cd "$cr" && PATH="$stub_bin:$PATH" FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh review coderabbit --model m --base main look here 2>&1)"
+out="$(cd "$cr" && PATH="$stub_bin:$PATH" FINDER_REVIEW_DRY_RUN=1 "./$runner" review coderabbit --model m --base main look here 2>&1)"
 grep -Fq 'takes neither a model nor a focus text' <<<"$out" && grep -Fq 'finder: coderabbit-verification' <<<"$out" ||
     fail "an ignored model and focus were not disclosed: $out"
 rc=0
-out="$(cd "$cr" && FINDER_REVIEW_CODERABBIT_BIN=definitely-not-installed ./scripts/finder-review.sh review coderabbit --base main 2>&1)" || rc=$?
+out="$(cd "$cr" && FINDER_REVIEW_CODERABBIT_BIN=definitely-not-installed "./$runner" review coderabbit --base main 2>&1)" || rc=$?
 [ "$rc" -eq 1 ] && grep -Fq 'Install the CodeRabbit CLI' <<<"$out" || fail "a missing CodeRabbit CLI was not refused (rc $rc): $out"
 
 echo "==> a finder with no registry entry at all is refused before any model call"
 set +e
-out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh review nosuchtool 2>&1)"
+out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 "./$runner" review nosuchtool 2>&1)"
 status=$?
 set -e
 [ "$status" -eq 2 ] || fail "an unregistered finder was accepted (rc $status): $out"
@@ -1537,7 +1584,7 @@ echo "==> an untracked path containing a newline still reaches the prompt"
 # with its contents silently absent from the review.
 newline_file="$work/src/we$(printf '\n')ird.txt"
 printf 'contents behind a newline in the path\n' >"$newline_file"
-out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot --uncommitted 2>/dev/null)"
+out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 "./$runner" challenge copilot --uncommitted 2>/dev/null)"
 grep -Fq 'contents behind a newline in the path' <<<"$out" ||
     fail "an untracked file whose path contains a newline was dropped from the prompt"
 rm -f "$newline_file"
@@ -1567,7 +1614,7 @@ printf 'new file\n' >"$work/src/untracked.txt"
 set +e
 out="$( (cd "$work" && PATH="$fail_bin:$stub_bin:$PATH" FINDER_REVIEW_DRY_RUN=1 \
     \
-    ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+    "./$runner" challenge copilot --uncommitted) 2>&1)"
 status=$?
 set -e
 rm -f "$work/src/untracked.txt"
@@ -1578,7 +1625,7 @@ grep -Fq 'Refusing rather than reviewing a partial diff' <<<"$out" ||
 echo "==> the vendor invocation is overridable without editing the runner"
 out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 \
     FINDER_REVIEW_COPILOT_ARGS='--prompt --no-color' \
-    ./scripts/finder-review.sh review copilot --uncommitted 2>/dev/null)"
+    "./$runner" review copilot --uncommitted 2>/dev/null)"
 grep -Fq 'command: copilot --prompt --no-color' <<<"$out" ||
     fail "the vendor argument override was ignored: $out"
 
@@ -1588,7 +1635,7 @@ echo "==> a prompt past the bound refuses rather than reviewing part of the chan
 set +e
 out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 \
     FINDER_REVIEW_MAX_PROMPT_BYTES=10 \
-    ./scripts/finder-review.sh challenge copilot --uncommitted 2>&1)"
+    "./$runner" challenge copilot --uncommitted 2>&1)"
 status=$?
 set -e
 [ "$status" -eq 1 ] || fail "an oversized prompt was truncated rather than refused (rc $status): $out"
@@ -1603,7 +1650,7 @@ grep -Fq 'Narrow the scope' <<<"$out" ||
 set +e
 out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 \
     FINDER_REVIEW_MAX_PROMPT_BYTES=2000 \
-    ./scripts/finder-review.sh challenge copilot --uncommitted \
+    "./$runner" challenge copilot --uncommitted \
     "$(head -c 2500 /dev/zero | tr '\0' 'x')" 2>&1)"
 status=$?
 set -e
@@ -1615,7 +1662,7 @@ grep -Fq 'assembled prompt' <<<"$out" ||
 echo "==> a missing binary refuses non-zero rather than reading as a clean pass"
 set +e
 out="$( (cd "$work" && FINDER_REVIEW_COPILOT_BIN=definitely-not-installed \
-    ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+    "./$runner" challenge copilot --uncommitted) 2>&1)"
 status=$?
 set -e
 [ "$status" -eq 1 ] || fail "a missing finder binary exited $status, not 1"
@@ -1628,7 +1675,7 @@ jq '(.finders[] | select(.slug == "copilot-adversarial") | .invocation.target) =
     "$repo/agent-registry.json" >"$mutated"
 cp "$mutated" "$work/agent-registry.json"
 set +e
-out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot --uncommitted 2>&1)"
+out="$(run_in_work env FINDER_REVIEW_DRY_RUN=1 "./$runner" challenge copilot --uncommitted 2>&1)"
 status=$?
 set -e
 cp "$repo/agent-registry.json" "$work/agent-registry.json"
@@ -1664,7 +1711,7 @@ ln -s "$canary_dir/token.txt" "$work/linked-secret"
 (
     cd "$work" || exit 1
     # shellcheck source=/dev/null
-    . ./scripts/lib/readonly-sandbox.sh
+    . "./$finder_assets/lib/readonly-sandbox.sh"
     sandbox_create HEAD 1 >/dev/null || exit 1
     status=0
     # The invariant is that no DEREFERENCED COPY was made: the scratch entry
@@ -1686,7 +1733,7 @@ echo "==> the prompt bound refuses a value too wide for shell arithmetic"
 # enforced and an oversized prompt failed later with E2BIG instead.
 set +e
 out="$(run_in_work env FINDER_REVIEW_MAX_PROMPT_BYTES=99999999999999999999 \
-    FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot --uncommitted 2>&1)"
+    FINDER_REVIEW_DRY_RUN=1 "./$runner" challenge copilot --uncommitted 2>&1)"
 status=$?
 set -e
 [ "$status" -eq 2 ] || fail "an implausibly wide prompt bound exited $status, not 2"
@@ -1702,7 +1749,7 @@ echo "==> an untracked path beginning with a dash is copied, not read as an opti
 (
     cd "$work" || exit 1
     # shellcheck source=/dev/null
-    . ./scripts/lib/readonly-sandbox.sh
+    . "./$finder_assets/lib/readonly-sandbox.sh"
     sandbox_create HEAD 1 >/dev/null || exit 1
     status=0
     [ -f "$readonly_sandbox_dir/-new" ] || status=1
@@ -1731,7 +1778,7 @@ chmod +x "$lsfail_bin/git"
 (
     cd "$work" || exit 1
     # shellcheck source=/dev/null
-    . ./scripts/lib/readonly-sandbox.sh
+    . "./$finder_assets/lib/readonly-sandbox.sh"
     if PATH="$lsfail_bin:$PATH" sandbox_create HEAD 1 >/dev/null 2>&1; then
         sandbox_cleanup
         exit 1
@@ -1744,7 +1791,7 @@ echo "==> the launcher's directory is NOT bound, only the launcher itself"
 # A launcher commonly sits in a personal ~/bin or a shared prefix beside
 # unrelated private files. Binding dirname(launcher) handed every one of them
 # to a general agent with open egress.
-if (cd "$work" && . ./scripts/lib/readonly-sandbox.sh && sandbox_resolve_bwrap) >/dev/null 2>&1; then
+if (cd "$work" && . "./$finder_assets/lib/readonly-sandbox.sh" && sandbox_resolve_bwrap) >/dev/null 2>&1; then
     nosib_bin="$tmp/nosib-bin"
     mkdir -p "$nosib_bin"
     printf 'PRIVATE-SIBLING-CANARY\n' >"$nosib_bin/private-notes.txt"
@@ -1755,7 +1802,7 @@ if [ -e "$here/private-notes.txt" ]; then echo "SIBLING_VISIBLE"; fi
 echo "P1 src/app.txt:1 — a finding"
 EOF
     chmod +x "$nosib_bin/copilot"
-    out="$( (cd "$work" && PATH="$nosib_bin:$PATH" ./scripts/finder-review.sh challenge copilot --uncommitted) 2>&1)"
+    out="$( (cd "$work" && PATH="$nosib_bin:$PATH" "./$runner" challenge copilot --uncommitted) 2>&1)"
     grep -q 'SIBLING_VISIBLE' <<<"$out" &&
         fail "an unrelated file beside the launcher was readable inside the sandbox: $out"
 else
@@ -1780,7 +1827,7 @@ git -C "$work" config diff.external "$tmp/empty-diff-driver.sh"
 (
     cd "$work" || exit 1
     # shellcheck source=/dev/null
-    . ./scripts/lib/readonly-sandbox.sh
+    . "./$finder_assets/lib/readonly-sandbox.sh"
     sandbox_create HEAD 1 >/dev/null || exit 1
     status=0
     grep -q 'new-content' "$readonly_sandbox_dir/tracked.txt" || status=1
@@ -1798,8 +1845,8 @@ echo "==> the review path uses no GNU-only construct macOS lacks"
 # family for its own recipe. This is the guard that stops them coming back —
 # checked against the real files rather than a copy, so it covers the library
 # whichever suite runs first.
-for gnu_only_file in scripts/finder-review.sh scripts/lib/readonly-sandbox.sh \
-    scripts/lib/review-scope.sh; do
+for gnu_only_file in "$runner" "$finder_assets/lib/readonly-sandbox.sh" \
+    "$finder_assets/lib/review-scope.sh"; do
     while IFS= read -r pattern; do
         # Skip prose: only flag a construct that is actually invoked, not one
         # named in a comment explaining why it is banned.
@@ -1823,10 +1870,7 @@ ework="$tmp/envelope-repo"
 git init -q -b main "$ework"
 git -C "$ework" config user.email fixture@example.invalid
 git -C "$ework" config user.name 'Fixture Author'
-mkdir -p "$ework/scripts/lib" "$ework/ai/skills/universal"
-cp "$repo/$runner" "$ework/scripts/"
-cp "$repo/scripts/lib/review-scope.sh" "$repo/scripts/lib/finder-policy.sh" "$repo/scripts/lib/readonly-sandbox.sh" "$ework/scripts/lib/"
-cp -R "$repo/scripts/lib/review-instructions" "$ework/scripts/lib/"
+mkdir -p "$ework/ai/skills/universal"
 cp -R "$repo/ai/skills/universal/dev-flow-support" "$ework/ai/skills/universal/"
 cp "$repo/agent-registry.json" "$ework/"
 printf 'initial\n' >"$ework/app.txt"
@@ -1877,7 +1921,7 @@ envelope_finder() {
     rm -rf "$erecord"
     mkdir -p "$erecord"
     printf '{"run_id":"run-941","initiated_by":"human"}\n' >"$erecord/run.json"
-    (cd "$ework" && PATH="$ebin:$PATH" "$@" ./scripts/finder-review.sh challenge copilot \
+    (cd "$ework" && PATH="$ebin:$PATH" "$@" "./$runner" challenge copilot \
         --model claude-sonnet-5-5 --envelope --run-id run-941 --head "$ehead" --stage challenge \
         --round 1 --slot copilot-adversarial --tier frontier \
         --record-dir "$erecord" --base main)
@@ -1908,12 +1952,12 @@ envelope_finder env FINDER_REVIEW_COPILOT_ARGS='-p --model other' >/dev/null 2>&
 
 echo "==> envelope: --envelope without --model (or a policy that resolves one) is refused"
 rc=0
-(cd "$ework" && PATH="$ebin:$PATH" ./scripts/finder-review.sh challenge copilot --envelope --base main) >/dev/null 2>&1 || rc=$?
+(cd "$ework" && PATH="$ebin:$PATH" "./$runner" challenge copilot --envelope --base main) >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || fail "--envelope without --model exited $rc, want 2"
 
 echo "==> --model and --policy select the model in a prose pass too, and the header says where it came from (#942)"
 finder_dry() {
-    (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot "$@" --base main)
+    (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 "./$runner" challenge copilot "$@" --base main)
 }
 out="$(finder_dry --model claude-sonnet-5-5 2>"$tmp/herr")" || fail "--model without --envelope failed: $(cat "$tmp/herr")"
 grep -Fq 'command: copilot --model claude-sonnet-5-5 -p' <<<"$out" || fail "prose --model not pinned: $out"
@@ -1925,7 +1969,7 @@ grep -Fq 'model the vendor default [default (the vendor default) — no --policy
     fail "default header does not say the vendor default applies: $(cat "$tmp/herr")"
 rc=0
 (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_COPILOT_ARGS='-p --model other' \
-    ./scripts/finder-review.sh challenge copilot --model m --base main) >/dev/null 2>&1 || rc=$?
+    "./$runner" challenge copilot --model m --base main) >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || fail "a vendor-arg model beside --model was accepted in a prose pass (rc $rc)"
 # A projection: a copilot finder declares no registry family, so the policy
 # resolves no CLI model (vendor default), and its effort is disclosed unapplied.
@@ -1949,7 +1993,7 @@ grep -Fq 'command: copilot --model claude-opus-5-5 -p' <<<"$out" &&
     fail "the explicit model did not win over the policy: $out $(cat "$tmp/herr")"
 # Explicit flags written AFTER a scope flag stay flags: they are neither
 # swallowed into focus text nor dropped (challenge 1, finder-review.sh:184).
-out="$( (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot \
+out="$( (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 "./$runner" challenge copilot \
     --base main --model claude-opus-5-5 --reasoning xhigh --policy "$tmp/policy-model.json" focus on rollback) 2>"$tmp/herr")" ||
     fail "flags after --base were refused: $(cat "$tmp/herr")"
 grep -Fq 'command: copilot --model claude-opus-5-5 -p' <<<"$out" ||
@@ -1993,11 +2037,11 @@ for bad in "--finder copilot-alt" "--finder codex-adversarial --finder-registry 
 done
 # A missing value for a scope flag is still a usage error.
 rc=0
-(cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 ./scripts/finder-review.sh challenge copilot --base) >/dev/null 2>&1 || rc=$?
+(cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 "./$runner" challenge copilot --base) >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || fail "--base without a value exited $rc, want 2"
 # A projection that does not resolve this finder is refused before any call.
 rc=0
-(cd "$ework" && PATH="$ebin:$PATH" ./scripts/finder-review.sh review copilot --policy "$policy_json" --base main) >/dev/null 2>"$tmp/herr" || rc=$?
+(cd "$ework" && PATH="$ebin:$PATH" "./$runner" review copilot --policy "$policy_json" --base main) >/dev/null 2>"$tmp/herr" || rc=$?
 [ "$rc" -eq 2 ] && grep -Fq "resolves no review finder 'copilot-verification'" "$tmp/herr" ||
     fail "an unresolved finder was not refused (rc $rc): $(cat "$tmp/herr")"
 
@@ -2016,7 +2060,7 @@ echo "==> envelope: the diff and snapshot read the captured SHAs, not a base ref
 moved="$( (
     cd "$ework" || exit 1
     # shellcheck source=/dev/null
-    . ./scripts/lib/review-scope.sh
+    . "./$finder_assets/lib/review-scope.sh"
     envelope_head="$ehead"
     resolve_review_scope --base main >/dev/null 2>&1
     review_envelope_bind_scope
@@ -2145,7 +2189,7 @@ agent_run() {
     printf '{"run_id":"run-2298","initiated_by":"human"}\n' >"$arecord/run.json"
     [ -z "$agent_run_policy" ] || cp "$agent_run_policy" "$arecord/policy.json"
     rc=0
-    out="$(cd "$awork" && PATH="$agent_path" FOREMAN_DEVCONTAINER="$agent_profile" ./scripts/finder-review.sh challenge agent --finder "$slug" \
+    out="$(cd "$awork" && PATH="$agent_path" FOREMAN_DEVCONTAINER="$agent_profile" "./$runner" challenge agent --finder "$slug" \
         --policy "$tmp/agent-policy.json" --envelope --run-id run-2298 --head "$(git rev-parse HEAD)" --stage challenge --round 1 \
         --slot "$slug" --tier "${agent_tier:-$tier}" --record-dir "$arecord" --base main "$@" 2>"$tmp/aerr")" || rc=$?
     err="$(cat "$tmp/aerr")"
@@ -2411,7 +2455,7 @@ for args in '' '--base main' '--uncommitted' '--commit HEAD' 'some focus text'; 
     for dry in 0 1; do
         rc=0
         # shellcheck disable=SC2086 # deliberate word-splitting of each case
-        out="$(cd "$awork" && PATH="$agent_path" FOREMAN_DEVCONTAINER='' FINDER_REVIEW_DRY_RUN="$dry" ./scripts/finder-review.sh challenge agent \
+        out="$(cd "$awork" && PATH="$agent_path" FOREMAN_DEVCONTAINER='' FINDER_REVIEW_DRY_RUN="$dry" "./$runner" challenge agent \
             --finder gemini-a --policy "$tmp/agent-policy.json" $args 2>&1)" || rc=$?
         [ "$rc" -eq 2 ] && ! grep -Fq STARTED <<<"$out" && grep -Fq 'runs only with the envelope flags: --envelope --run-id' <<<"$out" ||
             fail "an agent finder without the envelope flags ('$args', dry run $dry) was not refused (rc $rc): $out"
@@ -2430,13 +2474,13 @@ dirty_case() { # LABEL PATH — the tree is dirty in PATH now
     git -C "$awork" reset -q --hard
     git -C "$awork" clean -qfd
 }
-printf 'edited\n' >>"$awork/scripts/finder-review.sh.note"
+printf 'edited\n' >>"$awork/$runner.note"
 dirty_case 'an untracked file' finder-review.sh.note
 git -C "$awork" config status.showUntrackedFiles no
 printf 'edited\n' >"$awork/untracked.txt"
 dirty_case 'an untracked file that the configuration hides' untracked.txt
 git -C "$awork" config --unset status.showUntrackedFiles
-printf '# edited\n' >>"$awork/scripts/lib/readonly-sandbox.sh"
+printf '# edited\n' >>"$awork/$finder_assets/lib/readonly-sandbox.sh"
 dirty_case 'an uncommitted edit of a library of the runner' readonly-sandbox.sh
 printf 'staged\n' >>"$awork/app.txt"
 git -C "$awork" add app.txt
@@ -2473,11 +2517,15 @@ for level in low high; do # high is what the policy resolves
 done
 
 echo "==> agent finders: a change to what governs the run makes the finder unavailable"
-mkdir -p "$awork/taskfiles"
-for governing in .devflow.toml agent-registry.json ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs \
-    Taskfile.yml taskfiles/review.yml scripts/stage-review.sh scripts/finder-review.sh scripts/lib/review-instructions/challenge.txt; do
+governed=(.devflow.toml agent-registry.json "$finder_assets/devflow-policy.mjs" Taskfile.yml taskfiles/review.yml
+    scripts/stage-review.sh scripts/finder-review.sh scripts/lib/review-instructions/challenge.txt)
+for root in ai/skills/universal .claude/skills .agents/skills; do
+    governed+=("$root/dev-flow-support/assets/"{stage-review.sh,finder-review.sh,lib/readonly-sandbox.sh,lib/review-instructions/challenge.txt})
+done
+for governing in "${governed[@]}"; do
+    mkdir -p "$awork/$(dirname "$governing")"
     printf '\n' >>"$awork/$governing"
-    git -C "$awork" add "$governing"
+    git -C "$awork" add -f "$governing"
     git -C "$awork" commit -qm "test: edit $governing"
     agent_run gemini-a
     [ "$rc" -eq 1 ] && [ -z "$out" ] && ! grep -Eq 'STARTED|role agents' <<<"$err" &&
@@ -2493,7 +2541,7 @@ agent_run copilot-adversarial
 agent_run gemini-a --finder-registry "$tmp/branch-registry.json"
 [ "$rc" -eq 2 ] && [ -z "$out" ] || fail "a caller's registry was accepted for an agent finder (rc $rc)"
 rc=0
-(cd "$awork" && PATH="$agent_path" ./scripts/finder-review.sh challenge agent --envelope --finder gemini-a --base main) >/dev/null 2>"$tmp/aerr" || rc=$?
+(cd "$awork" && PATH="$agent_path" "./$runner" challenge agent --envelope --finder gemini-a --base main) >/dev/null 2>"$tmp/aerr" || rc=$?
 [ "$rc" -eq 2 ] && grep -Fq 'needs --finder and --policy' "$tmp/aerr" || fail "an agent finder ran without a policy (rc $rc): $(cat "$tmp/aerr")"
 jq '(.finder_models.challenge[] | select(.finder == "gemini-a")) |= (.harness = "claude-code" | .family = "claude")' "$tmp/agent-policy.json" >"$tmp/agent-policy-bad.json"
 cp "$tmp/agent-policy-bad.json" "$tmp/agent-policy.json"
@@ -2546,7 +2594,7 @@ jq -cn --arg h "$head" --arg f "$finder" --arg s "$slot" --arg sub "$substituted
 STUB
 stand_in() { # SLOT
     rc=0
-    out="$(cd "$awork" && PATH="$agent_path" ./scripts/finder-review.sh challenge copilot --model m --envelope --run-id run-2298 --head "$(git rev-parse HEAD)" \
+    out="$(cd "$awork" && PATH="$agent_path" "./$runner" challenge copilot --model m --envelope --run-id run-2298 --head "$(git rev-parse HEAD)" \
         --stage challenge --round 1 --slot "$1" --tier frontier --record-dir "$arecord" --base main 2>"$tmp/aerr")" || rc=$?
     err="$(cat "$tmp/aerr")"
 }
