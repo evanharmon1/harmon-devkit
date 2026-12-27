@@ -449,7 +449,7 @@ limits is counted as well.
   `[gates]`, and, where the lighter gate stands in, code without a name that neither
   the last full gate nor the remote branch has. The line says that the target ended
   0. The broker cannot tell whether it tested the fix, or anything (it may be up to
-  date, or have no commands here), or that one such as `ci` holds most of the full gate.
+  date, or have no commands here), or that one such as `ci` holds the full gate.
 - That required CI will run the full gate on the head the pull request publishes
   and on each later push, and that the pull request says so stays with whoever pushes.
 - A merge base from before the gate runner has a broker that cannot count.

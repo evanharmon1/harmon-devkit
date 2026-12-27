@@ -1390,7 +1390,7 @@ start_light() {
 # nothing of the branch. An alias is refused too: it could be one of a gate.
 if [ "${#fix_tests[@]}" -gt 0 ]; then
     targets="$(task --list-all --json --no-status 2>/dev/null | jq '[.tasks[] | .task // .name]')" ||
-        refuse "the targets of the pushed tree could not be listed, so the names of --fix-test cannot be checked; the way out is a Taskfile, and a go-task, for which --list-all --json --no-status works"
+        refuse "the targets of the pushed tree could not be listed, so the names of --fix-test cannot be checked; the way out is a Taskfile, and a go-task, for which 'task --list-all --json --no-status' works: run it to see the cause"
     for name in "${fix_tests[@]}"; do
         jq -e --arg name "$name" 'index($name)' <<<"$targets" >/dev/null ||
             refuse "--fix-test '${name}' is no target of the pushed tree's Taskfile; name one that it has, or add one in the fix"
