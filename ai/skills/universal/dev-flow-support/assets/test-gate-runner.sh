@@ -1930,7 +1930,7 @@ ADMISSION_LOOKS="$tmp/lower-third.looks" AT_ADMISSION_DONE="$tmp" PATH="$tmp/at-
 third_gate=$launched
 wait_for "the third gate to be held by the ceiling of 2" said lower-third.err "the ceiling of slate one: 2 of 2 full gate(s) running"
 third_looked_again() {
-    [ "$(wc -l <"$tmp/lower-third.looks")" -ge "$1" ]
+    [ "$(wc -l <"$tmp/lower-third.looks")" -ge "$1" ] || [ -e "$(attempts 13)/1.start.json" ] || finished "$third_gate"
 }
 wait_for_third_runner() {
     local looks_before
@@ -2207,7 +2207,7 @@ wait_for "the slate's one gate to start" entered 1
     }
     failed='{"slots":{"held":[{"slate":"one"}]}}'
     for answer in '{"slots":{"held":[{"slate":"two"}]}}' '{"slots":{"held":[{}]}}' '{"slots":{"held":[{"slate":"one"},{}]}}' \
-        '{"slots":{"held":[]}}' '{"slots":[]}' '{}' 'invalid' "$failed $failed" "$failed"; do
+        '{"slots":{"held":[]}}' '{"slots":[]}' '{}' 'invalid' '{"slots":null} {"slots":null}' "$failed $failed" "$failed"; do
         : >"$tmp/status.reads"
         if (expect_slate_one 2) 2>"$tmp/slate.err"; then
             fail "accepted status: $answer"
