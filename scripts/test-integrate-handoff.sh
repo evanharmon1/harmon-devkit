@@ -11,14 +11,16 @@ set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 # Run each part in a new process group and private TMPDIR. Only the parent
 # prints output. The child merges stderr before it runs any of the cases.
-if [ "$#" -eq 0 ]; then
-    exec node --input-type=module - "$0" <<'SUPERVISOR'
+launch=(node)
+if [ "$#" -eq 0 ]; then launch=(exec node); fi
+"${launch[@]}" --input-type=module - "$0" "$@" <<'SUPERVISOR'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 
 const jobs = process.env.HANDOFF_TEST_JOBS ?? String(Math.min(4, availableParallelism()))
 if (!/^[1-4]$/.test(jobs)) {
@@ -67,29 +69,39 @@ const [a, b] = inventory
 for (const wrong of [[a], [a, a, b], [b, a]]) assert.throws(() => check([a, b], wrong))
 
 const names = Object.keys(parts)
+if (process.argv.length > 3) {
+  if (process.argv.length === 5 && process.argv[3] === '--worker' && names.includes(process.argv[4])) process.exit(0)
+  console.error('Expected --worker and a known handoff part')
+  process.exit(2)
+}
 const first = ['f', 'status', 'resume', 'exits']
 const queue = jobs === '1' ? names : [...first, ...names.filter(name => !first.includes(name))]
 const active = new Set()
 const completed = []
 let stopping
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
-  stopping = signal
   process.exitCode = 1
-  for (const pid of active) {
-    try { process.kill(-pid, signal) } catch (err) { if (err.code !== 'ESRCH') console.error(err) }
-  }
+  stopping ??= Promise.all([...active].map(async pid => {
+    try {
+      for (let i = 0; i < 15; i++) { // A driver can outlive its worker by up to cleanupLimitMs.
+        process.kill(-pid, signal)
+        await delay(1000)
+        process.kill(-pid, 0)
+      }
+    } catch (err) { if (err.code !== 'ESRCH') console.error(err) }
+  }))
 })
 
 const seconds = start => ((performance.now() - start) / 1000).toFixed(3) + 's'
 async function slot() {
   while (!stopping && queue.length) {
     const part = queue.shift()
-    const root = mkdtempSync(join(tmpdir(), 'handoff-' + part + '-'))
     const started = performance.now(), seen = [], output = []
-    let since = started
+    let root, since = started
     try {
+      root = mkdtempSync(join(tmpdir(), 'handoff-' + part + '-'))
       const child = spawn('bash', [process.argv[2], '--worker', part], {
-        detached: true, env: { ...process.env, TMPDIR: root }, stdio: ['ignore', 'pipe', 'inherit'],
+        detached: true, env: { ...process.env, TMPDIR: root, HANDOFF_SUPERVISED: '1' }, stdio: ['ignore', 'pipe', 'inherit'],
       })
       if (child.pid) active.add(child.pid)
       const closed = new Promise(resolve => {
@@ -110,25 +122,29 @@ async function slot() {
       check(parts[part], seen)
       completed.push(...seen)
     } catch (err) {
-      const id = parts[part][seen.length] ?? part
+      const id = parts[part].find((id, i) => seen[i] !== id) ?? seen[parts[part].length] ?? part
       output.push('FAIL: ' + id + ' (' + seconds(since) + ') ' + err.message)
       process.exitCode = 1
     } finally {
-      rmSync(root, { recursive: true, force: true })
       console.log(['PART ' + part + ' ' + seconds(started), ...output].join('\n'))
+      if (stopping) await stopping
+      try {
+        if (root) rmSync(root, { recursive: true, force: true, maxRetries: 3 })
+      } catch (err) {
+        console.error('Failed to remove ' + root + ': ' + err.message)
+        process.exitCode = 1
+      }
     }
   }
 }
 await Promise.all(Array.from({ length: Number(jobs) }, slot))
 if (!process.exitCode) check(inventory.sort(), completed.sort())
 SUPERVISOR
-fi
-[ "$#" -eq 2 ] && [ "$1" = --worker ] || exit 2
 exec 2>&1
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 test_tmp="$(mktemp -d "${TMPDIR:-/tmp}/integrate-handoff-test.XXXXXX")"
 test_tmp="$(cd "$test_tmp" && pwd -P)"
-trap 'rm -rf "$test_tmp"' EXIT
+[[ ${HANDOFF_SUPERVISED:-} == 1 ]] || trap 'rm -rf "$test_tmp"' EXIT
 # Wait for the foreground Node process to unwind before running EXIT.
 trap 'exit 1' INT TERM HUP
 mkdir -p "$test_tmp/bin"
