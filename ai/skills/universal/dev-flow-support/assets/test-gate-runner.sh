@@ -2768,9 +2768,10 @@ STARTS
 #   push-fix-round.sh         lists the targets of the merge base's Taskfile, and
 #                             two lines that hold the option --task-targets
 #   round-push.sh             a target that is not the full gate: the light gate
-#                             of a docs push, and the lighter gate after a spent
-#                             budget; the full gate goes through the runner. And
-#                             the option --task-targets
+#                             of a docs push, the lighter gate after a spent
+#                             budget, and the tests that a fix names; the full
+#                             gate goes through the runner. And the option
+#                             --task-targets
 #   triage-report.sh          the words `task triage` in the text of a report
 #   standardize-repo's references  no line of them starts a gate with task any
 #                             more. What is listed starts nothing: the listing

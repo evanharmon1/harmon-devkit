@@ -140,6 +140,11 @@ the gate runner, not with `task` directly), are in `dev-flow-support/SKILL.md`
 is a gap to report; outside a run, a first implementation then owes the repo's
 definition-of-done gate — `task verify` where it exists.
 
+In a fix round, name the narrowest Taskfile targets that show the fix, on a
+`Fix tests:` line of your report or as `fix_tests` in a typed result. On a push
+through `push-fix-round.sh` the broker runs them; whoever pushes by hand runs them
+before the push.
+
 Never `--no-verify`. Never weaken, skip, or disable a gate, hook, linter, or
 test to get the change through. If a gate is wrong, say so in the report and
 leave it failing: a green run bought by disabling the thing that was checking is
