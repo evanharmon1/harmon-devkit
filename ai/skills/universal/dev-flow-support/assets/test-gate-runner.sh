@@ -380,6 +380,21 @@ status_of() {
 status_json() {
     status_of --json
 }
+
+expect_slate_one() {
+    local limit=$1 read_no snapshot
+    for ((read_no = 1; read_no <= limit; read_no++)); do
+        snapshot="$(status_json 2>&1)" || fail "status failed: $snapshot"
+        if ! jq -se 'length == 1 and (.[0] | has("slots") and .slots == null)' <<<"$snapshot" >/dev/null; then
+            jq -se 'length == 1 and (.[0].slots.held | length == 1 and .[0].slate == "one")' <<<"$snapshot" >/dev/null ||
+                fail "status does not show the slate of the held slot: $snapshot"
+            return 0
+        fi
+        [ "$read_no" -lt "$limit" ] || fail "admission lock stayed taken for $limit status reads"
+        sleep 0.1
+    done
+}
+
 status_text() {
     status_of
 }
@@ -1914,19 +1929,23 @@ ADMISSION_LOOKS="$tmp/lower-third.looks" AT_ADMISSION_DONE="$tmp" PATH="$tmp/at-
     launch lower-third run verify --record "$third_record" --wait-max 3600 --poll 0.1
 third_gate=$launched
 wait_for "the third gate to be held by the ceiling of 2" said lower-third.err "the ceiling of slate one: 2 of 2 full gate(s) running"
+third_looked_again() {
+    [ "$(wc -l <"$tmp/lower-third.looks")" -ge "$1" ] || [ -e "$(attempts 13)/1.start.json" ] || finished "$third_gate"
+}
+wait_for_third_runner() {
+    local looks_before
+    looks_before="$(wc -l <"$tmp/lower-third.looks")"
+    (wait_for "the third runner to look twice more $1" third_looked_again "$((looks_before + 2))") ||
+        fail "third runner: $(cat "$tmp/lower-third.err")"
+}
+# The first look after publication may have read the old ceiling before
+# taking the admission lock. The second began with the new ceiling.
+# After one gate ends, two more looks prove the third still waits with one slot held.
 record run-low ceiling=1 issue=12 >/dev/null
+wait_for_third_runner "after the ceiling changed"
 kill -TERM "$first_gate"
 ended "$first_gate"
-# The runner says a wait line of one kind once a minute, so the case does not
-# wait for the line with the new numbers. It waits until the third runner has
-# looked twice more, which it does at its poll: the second of those looks
-# began after a whole look with one gate of the slate running. Under the
-# ceiling of 2 that look would have started the gate.
-looks_before="$(wc -l <"$tmp/lower-third.looks")"
-third_looked_again() {
-    [ "$(wc -l <"$tmp/lower-third.looks")" -ge "$((looks_before + 2))" ]
-}
-wait_for "the third runner to look twice more" third_looked_again
+wait_for_third_runner "after the first gate ended"
 entered 2 || fail "a gate started over the ceiling that joined the plan while it waited"
 [ ! -e "$(attempts 13)/1.start.json" ] || fail "the third gate started under the ceiling it was called with, not the slate's of that moment"
 issue_status "$third_record" | jq -e '.ceiling == 1' >/dev/null || fail "status does not show the lower ceiling that joined the plan: $(issue_status "$third_record")"
@@ -2155,6 +2174,51 @@ r="$(record run-a ceiling=1)"
 STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
 holder=$launched
 wait_for "the slate's one gate to start" entered 1
+(
+    export DEVFLOW_GATE_DIR="$gates"
+    exec 9<"$gates/admission.lock"
+    flock -n 9
+    status_json() {
+        status_of --json || return 1
+        echo read >>"$tmp/status.reads"
+        [ "$unlock" = no ] || flock -u 9
+    }
+    unlock=no
+    : >"$tmp/status.reads"
+    if (expect_slate_one 3) 2>"$tmp/locked.err"; then
+        fail "status succeeded with the admission lock held"
+    fi
+    said locked.err "admission lock stayed taken for 3 status reads" || fail "unexpected failure: $(<"$tmp/locked.err")"
+    reads="$(wc -l <"$tmp/status.reads")"
+    [ "$reads" -eq 3 ] || fail "expected 3 status reads with the lock held, got $reads"
+
+    # Unlock only after the first real status has observed contention.
+    unlock=yes
+    : >"$tmp/status.reads"
+    expect_slate_one 2
+    reads="$(wc -l <"$tmp/status.reads")"
+    [ "$reads" -eq 2 ] || fail "expected 2 status reads across the unlock, got $reads"
+)
+(
+    status_json() {
+        echo read >>"$tmp/status.reads"
+        echo "$answer"
+        [ "$answer" != "$failed" ]
+    }
+    failed='{"slots":{"held":[{"slate":"one"}]}}'
+    for answer in '{"slots":{"held":[{"slate":"two"}]}}' '{"slots":{"held":[{}]}}' '{"slots":{"held":[{"slate":"one"},{}]}}' \
+        '{"slots":{"held":[]}}' '{"slots":[]}' '{}' 'invalid' '{"slots":null} {"slots":null}' "$failed $failed" "$failed"; do
+        : >"$tmp/status.reads"
+        if (expect_slate_one 2) 2>"$tmp/slate.err"; then
+            fail "accepted status: $answer"
+        fi
+        reason="status does not show the slate of the held slot"
+        [ "$answer" != "$failed" ] || reason="status failed"
+        said slate.err "$reason: $answer" || fail "unexpected failure: $(<"$tmp/slate.err")"
+        [ "$(wc -l <"$tmp/status.reads")" -eq 1 ] || fail "asked again after status showed: $answer"
+    done
+)
+pass "only a null slots reading retries, until the admission lock clears or the limit is reached"
 DEVFLOW_GATE_DIR="$gates" launch held run verify --record "$(for_issue 8 "$r")" --wait-max 3600 --poll 0.1
 held=$launched
 wait_for "the second gate of the slate to be held" said held.err "waiting for room to run verify (heavy): the ceiling of slate one: 1 of 1 full gate(s) running"
@@ -2165,8 +2229,9 @@ cp "$hold" "$tmp/hold.first"
 issue_status "$(for_issue 8 "$r")" | jq -e --slurpfile hold "$hold" '.state == "available" and .hold.expired == false and .hold.deadline_at == $hold[0].deadline_at and
     (.reason | endswith("; attempt 1 is asked for, and its hold runs until " + $hold[0].deadline_at))' >/dev/null ||
     fail "status does not report the open hold with its deadline: $(issue_status "$(for_issue 8 "$r")")"
-# The machine's status names the gate that holds the slate's place.
-DEVFLOW_GATE_DIR="$gates" status_json | jq -e '.slots.held | length == 1 and .[0].slate == "one"' >/dev/null || fail "status does not show the slate of the held slot"
+# The waiting gate takes the admission lock at each poll. Status reports
+# null slots if it meets that lock while the gate is deciding.
+DEVFLOW_GATE_DIR="$gates" expect_slate_one 50
 # The waiting runner is stopped; a retry with a longer wait, on a new head,
 # reads the same deadline.
 kill -TERM "$held"

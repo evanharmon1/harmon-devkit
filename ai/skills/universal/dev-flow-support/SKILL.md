@@ -349,11 +349,13 @@ promotion.
 
 `/orchestrate` and `/implement` resolve the implementer tier from the issue,
 not only from `.devflow.toml`, and both follow this one procedure. The reader
-owns the order (operator tier instruction > pinned Tier > `rigor:*` and
-`tier:<role>:*` > derived Tier > `default_rigor`, ADR 2026-09-30 D5); the
-skill owns reading the issue and reconciling its labels, which
-`assets/tier-inputs.mjs` does so both skills do it identically. An
-unqualified `tier:<value>` label is not a role override: it is the issue's
+owns the order (operator tier instruction > pinned Tier >
+`tier:implementer:*` label > derived Tier > the resolved rigor's profile, ADR
+2026-09-30 D5 as amended by harmon-init's ADR 2026-12-26). Choosing a rigor
+never displaces the derived Tier; to set the implementer's tier, give a tier
+instruction or pin the Tier. The skill owns reading the issue and reconciling
+its labels, which `assets/tier-inputs.mjs` does so both skills do it
+identically. An unqualified `tier:<value>` label is not a role override: it is the issue's
 stored Tier, a cache of the derived Tier, or the pinned Tier when
 `tier:pinned` is also present. The Tier is a label on every owner type.
 
@@ -632,8 +634,8 @@ stored Tier, a cache of the derived Tier, or the pinned Tier when
    - `tier:pinned` with more than one unqualified `tier:<value>` is an
      ambiguous pin. No pinned Tier is passed, a `pin-ambiguous` warning names
      every value, and the pin rung is dropped: resolution continues through
-     the remaining rungs (a `tier:implementer:*` label or a chosen rigor can
-     still decide; otherwise the derived Tier, then the default).
+     the remaining rungs (a `tier:implementer:*` label can still decide;
+     otherwise the derived Tier, then the resolved rigor's profile).
    - Two `tier:<role>:*` values for one role resolve to the stronger on
      `tier_order`, and two `rigor:*` labels to the stronger on `rigor_order`;
      either conflict is disclosed.
@@ -662,8 +664,10 @@ stored Tier, a cache of the derived Tier, or the pinned Tier when
    so only the translation knows which it was. Use the same two fields for
    the profile announcement. Then: the implementer tier and its **source** (`pinned`, `rigor`,
    `derived`, `default`, or `operator`); every off-profile role tier; every
-   companion a pin leaves below the implementer, named a **pin-caused
-   invariant break** (disclosed, never corrected); every valid `tier:<role>:*`
+   companion left below the implementer, named a **pin-caused
+   invariant break** where a pin set the implementer, and an **invariant
+   break** with the implementer's source otherwise (disclosed, never
+   corrected); every valid `tier:<role>:*`
    label a stronger rung overrode; every one the reader rejected (a retired
    or off-ladder value), named once, as rejected, with the reader's reason;
    and every other warning. Carry those lines into
@@ -685,10 +689,7 @@ the resolution depends on which rung decides:
 - **When a stronger rung decides**, that rung applies and the reader exits 0,
   still reporting `issue_tier` indeterminate. Do not stop such a run.
 
-**This applies to harmon-devkit itself today**: its own `.devflow.toml` is
-the harmon-init `v4.45.0` template, which predates `[tier.matrix]`. A
-classified issue here takes the derived-rung exit 3 until a `copier update`
-to the harmon-init release carrying harmon-init#1475. A repository with **no** `.devflow.toml` at all takes the
+A repository with **no** `.devflow.toml` at all takes the
 built-in fallback. There the **derived** Tier is recorded but not applied
 (`issue_tier.status` is `inert`), while a pin, a `tier:<role>:*` label and an
 operator tier still apply. That is the conformance corpus's

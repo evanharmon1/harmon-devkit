@@ -6,7 +6,7 @@
 # The unit cases pin the translation rules (stored Tier vs pin, the ambiguous
 # pin, role-label conflicts, rigor/strategy label conflicts, Risk/Complexity
 # from labels or fields). The end-to-end cases feed the translation to the
-# vendored reader over the conformance corpus's base policy (which carries a
+# vendored reader over this repository's fixture base policy (which carries a
 # [tier.matrix]) and check the resolved implementer tier, its source, and the
 # PR-body disclosure lines — including the routed cases from the issue
 # comments: a pin beats a scoped label (and the label is disclosed as
@@ -25,7 +25,7 @@ repo_root="$(git -C "$asset_dir" rev-parse --show-toplevel 2>/dev/null || true)"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/tier-inputs.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 
-# The conformance corpus belongs to the source repository, not this package.
+# The policy fixtures belong to the source repository, not this package.
 # A consumer runs the independent cases with the built-in policy fallback.
 fixture_dir="${repo_root:-$scratch/no-repository}/ai/schemas/fixtures/devflow-conformance"
 fixtures_available=0
@@ -94,7 +94,7 @@ fixture_expect_warning() { if need_fixtures; then expect_warning "$@"; fi; }
 fixture_expect_source() { if need_fixtures; then expect_source "$@"; fi; }
 
 # translate JSON → prints the helper's JSON output. The policy defaults to
-# the corpus base policy; TRANSLATE_POLICY overrides it (an absent path is the
+# the fixture base policy; TRANSLATE_POLICY overrides it (an absent path is the
 # built-in fallback).
 translate() {
     printf '%s' "$1" | node "$helper" --policy "${TRANSLATE_POLICY:-$base_policy}"
@@ -408,10 +408,10 @@ rc=0
 node "$reader" detect --policy "$base_policy" --risk high >/dev/null 2>&1 || rc=$?
 if [ "$rc" -eq 2 ]; then ok; else fail "detect must refuse a resolve-only option (exit 2), got $rc"; fi
 
-# 27 corpus-policy resolution/disclosure assertions in this block, including
+# 36 fixture-policy resolution/disclosure assertions in this block, including
 # the named run-profile disclosure cases below.
-if need_fixtures 27; then
-    echo "==> tier-inputs.mjs + devflow-policy.mjs: end to end over the corpus base policy"
+if need_fixtures 36; then
+    echo "==> tier-inputs.mjs + devflow-policy.mjs: end to end over the fixture base policy"
     # e2e NAME INPUT IMPL_TIER IMPL_SOURCE [DISCLOSURE_SUBSTRING...]
     e2e() {
         local name="$1" input="$2" want_tier="$3" want_source="$4"
@@ -478,6 +478,45 @@ if need_fixtures 27; then
         '{"labels":["strategy:bogus"],"authorized_labels":["strategy:bogus"]}' standard rigor-profile \
         "warning [strategy-label-unknown]"
 
+    # harmon-devkit#2054: a chosen rigor selects the profile and never
+    # displaces the derived Tier, upwards or downwards.
+    e2e "an operator rigor leaves the derived Tier in charge" \
+        '{"owner_type":"User","labels":["risk:critical","complexity:xl"],"operator":{"rigor":"cursory"}}' apex derived \
+        "source: derived; profile economy" "off-profile: implementer tier apex"
+    e2e "a rigor label leaves the derived Tier in charge" \
+        '{"owner_type":"User","labels":["rigor:forensic","risk:low","complexity:xs"],"authorized_labels":["rigor:forensic"]}' local derived \
+        "source: derived; profile frontier" "off-profile: implementer tier local"
+    # A classification that yields no Tier: the chosen rigor's profile decides,
+    # and the resolution is determinate.
+    e2e "a chosen rigor decides where conflicting Risk labels yield no Tier" \
+        '{"owner_type":"User","labels":["risk:low","risk:high","complexity:m"],"operator":{"rigor":"deep"}}' frontier rigor-profile \
+        "source: rigor" "issue Tier: indeterminate"
+    rc=0
+    node "$reader" resolve --policy "$base_policy" --registry "$fixture_dir/agent-registry.json" \
+        --task-targets "$fixture_dir/task-targets.json" --json --rigor deep --risk=conflict --complexity=m \
+        >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then ok; else fail "a chosen rigor over a conflicting classification must exit 0, got $rc"; fi
+
+    echo "==> a record made under the old order still replays"
+    # Before harmon-devkit#2054 a chosen rigor's profile set the implementer
+    # beside a different derived Tier. Retained run policies hold that shape.
+    old_shape="$scratch/old-shape-policy.json"
+    node "$reader" resolve --policy "$base_policy" --registry "$fixture_dir/agent-registry.json" \
+        --task-targets "$fixture_dir/task-targets.json" --json --rigor deep --risk=high --complexity=s >"$old_shape"
+    if node --input-type=module - "$reader" "$old_shape" <<'JS'
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const { validateResolvedPolicy } = await import(process.argv[2]);
+const record = JSON.parse(readFileSync(process.argv[3], "utf8"));
+const implementer = record.roles.implementer;
+assert.notEqual(record.issue_tier.tier, implementer.profile_tier, "the case needs a Tier off the profile");
+implementer.tier = implementer.profile_tier;
+implementer.source = "rigor-profile";
+record.disclosures = record.disclosures.filter((entry) => entry.role !== "implementer" && entry.code !== "role-tier-floor");
+validateResolvedPolicy(record);
+JS
+    then ok; else fail "a retained record of the old shape must still validate"; fi
+
     echo "==> run-profile disclosure reads all axis choices from the reader"
     run_translation="$scratch/run-profile-translation.json"
     run_resolved="$scratch/run-profile-resolved.json"
@@ -503,7 +542,7 @@ if need_fixtures 27; then
         if grep -qF -- "$run_text" <<<"$run_lines"; then ok; else fail "run disclosure lacks \"$run_text\":"$'\n'"$run_lines"; fi
     done
 
-    echo "==> a run profile keeps the rigor implementer tier over issue classification"
+    echo "==> a run profile leaves the issue's derived implementer Tier in charge"
     run_risk_translation="$scratch/run-risk-translation.json"
     run_risk_resolved="$scratch/run-risk-resolved.json"
     run_rigor_translation="$scratch/run-rigor-translation.json"
@@ -525,14 +564,64 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 const [risk, standard] = process.argv.slice(2).map((file) => JSON.parse(readFileSync(file, "utf8")));
 assert.equal(risk.rigor.chosen_by, "operator");
-assert.equal(risk.roles.implementer.tier, standard.roles.implementer.tier);
-assert.equal(risk.roles.implementer.source, standard.roles.implementer.source);
-assert.equal(risk.roles.implementer.tier, "standard");
+assert.equal(standard.roles.implementer.tier, "standard");
+assert.equal(standard.roles.implementer.source, "rigor-profile");
+assert.equal(risk.roles.implementer.tier, "local");
+assert.equal(risk.roles.implementer.source, "derived");
+assert.equal(risk.roles.implementer.profile_tier, standard.roles.implementer.tier);
 JS
+    ok
+
+    echo "==> a run profile's tier decides where the issue's Tier cannot be computed"
+    run_conflict="$scratch/run-conflict.json"
+    rc=0
+    node "$reader" resolve --policy "$run_profile_policy" --registry "$fixture_dir/agent-registry.json" \
+        --task-targets "$fixture_dir/task-targets.json" --json --run standardize-repo \
+        --risk=conflict --complexity=m >"$run_conflict" 2>/dev/null || rc=$?
+    if [ "$rc" -eq 0 ] && node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+const i = r.roles.implementer;
+process.exit(r.issue_tier.status === "indeterminate" && i.tier === "standard" && i.source === "rigor-profile" ? 0 : 1);
+' "$run_conflict"; then ok; else fail "a run profile must decide an unknown Tier with exit 0, got $rc: $(head -c 300 "$run_conflict")"; fi
+
+    # The bottom rung's old name, `local`, still serves a `micro` request. The
+    # corpus case for it has no eligible family, so it passes without the alias
+    # (harmon-devkit#2054, challenge round 1). Here the one model that fits is
+    # an eligible family's and carries the old name, for both capability
+    # checks: an issue-derived tier and an authored role tier.
+    echo "==> an eligible model under the old tier name serves a micro request"
+    alias_registry="$scratch/alias-registry.json"
+    node -e '
+const fs = require("fs");
+const registry = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+for (const family of registry.families)
+  if (Array.isArray(family.models)) family.models = family.models.filter((m) => m.tier !== "micro" && m.tier !== "local");
+registry.families.find((f) => f.slug === "claude").models.push({ slug: "tiny", tier: "local" });
+fs.writeFileSync(process.argv[2], JSON.stringify(registry));
+' "$fixture_dir/agent-registry.json" "$alias_registry"
+    micro_policy="$scratch/micro-policy.toml"
+    sed 's/"local"/"micro"/g' "$base_policy" >"$micro_policy"
+    micro_authored="$scratch/micro-authored-policy.toml"
+    sed 's/^integrator_tier *= *"economy"/integrator_tier = "micro"/' "$micro_policy" >"$micro_authored"
+    # alias_case NAME POLICY ROLE ARG... — the role resolves micro with exit 0
+    # and no tier-unachievable, and the registry's old name is reported.
+    alias_case() {
+        local name="$1" policy="$2" role="$3" rc=0
+        shift 3
+        node "$reader" resolve --policy "$policy" --registry "$alias_registry" \
+            --task-targets "$fixture_dir/task-targets.json" --json "$@" >"$scratch/alias.json" 2>"$scratch/alias.err" || rc=$?
+        if [ "$rc" -eq 0 ] && node -e '
+const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+const w = r.warnings;
+process.exit(r.roles[process.argv[2]].tier === "micro" && w.some((x) => x.code === "tier-alias" && x.subject === "registry.claude/tiny") && !w.some((x) => x.code === "tier-unachievable") ? 0 : 1);
+' "$scratch/alias.json" "$role"; then ok; else fail "$name: expected a served micro $role (exit $rc): $(head -c 400 "$scratch/alias.json" "$scratch/alias.err")"; fi
+    }
+    alias_case "an issue-derived micro implementer" "$micro_policy" implementer --risk=trivial --complexity=xs
+    alias_case "an authored micro integrator" "$micro_authored" integrator
 
     echo "==> disclosure lines match what the reader resolved (integration remediation 2)"
     # disclose_lines INPUT — prints the PR-body disclosure lines for INPUT,
-    # resolved over the corpus base policy.
+    # resolved over the fixture base policy.
     disclose_lines() {
         local tr="$scratch/$RANDOM-dl-tr.json" res="$scratch/$RANDOM-dl-res.json"
         translate "$1" >"$tr"
@@ -684,7 +773,7 @@ echo "==> the documented resolve recipe exits 0 (integration remediation 1, thre
 # --taskfile-dir the gate-target check is indeterminate and resolve exits 3
 # whatever the issue says; the control below proves the flag is what clears it.
 # Extract the documented recipe rather than maintaining another copy. Only
-# policy/registry paths are replaced with corpus fixtures; the shell control
+# policy/registry paths are replaced with source-tree fixtures; the shell control
 # flow is run verbatim, with errexit disabled by the checked subshell below.
 recipe_cmd="$(awk '/3\. \*\*Translate/{seen=1} seen && /```sh/{grab=1; next} grab && /```/{exit} grab{sub(/^   /, ""); print}' "$dfs_md")"
 recipe_cmd="${recipe_cmd//--policy .devflow.toml/--policy \"$base_policy\"}"
@@ -746,7 +835,7 @@ if need_fixtures; then
 
 fi
 
-# Ten corpus-policy/registry/target assertions (4 classification, 5 rung,
+# Ten fixture-policy/registry/target assertions (4 classification, 5 rung,
 # and 1 no-matrix case); the independent recipe failures above still run.
 if need_fixtures 10; then
     echo "==> tier-inputs.mjs + devflow-policy.mjs: an ambiguous classification is indeterminate, never absent (review round 1, R1-1)"

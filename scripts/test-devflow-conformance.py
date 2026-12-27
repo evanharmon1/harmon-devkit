@@ -49,6 +49,14 @@ V2_CASE_KEYS = {
 }
 
 
+class _MissingKey:
+    def __repr__(self) -> str:
+        return "<missing>"
+
+
+_MISSING = _MissingKey()
+
+
 def fail(message: str) -> None:
     print(f"FAIL: {message}", file=sys.stderr)
 
@@ -127,7 +135,8 @@ def diagnostics_match(actual, expected, case: str, kind: str) -> list[str]:
 
 
 V2_ROLES = ("orchestrator", "implementer", "challenger", "reviewer", "integrator")
-V2_LADDER = ("local", "economy", "standard", "frontier", "apex")
+# The canonical ladder; "local" is the deprecated alias of "micro" (ADR 2026-12-20).
+V2_LADDER = ("micro", "economy", "standard", "frontier", "apex")
 # Reader role-tier sources that all mean "the resolved profile supplied it".
 V2_PROFILE_SOURCES = {"rigor-profile", "role-baseline", "builtin-default"}
 
@@ -271,7 +280,21 @@ def v2_normalize(resolved: dict, sources: dict, basis: str) -> dict:
             "cache": issue.get("cache"),
         },
         "pin": {"status": resolved["pin"]["status"]},
-        "rounds": {"min_rounds": resolved["rounds"].get("min_rounds")},
+        "rounds": {
+            "min_rounds": resolved["rounds"].get("min_rounds"),
+            "full_gate_runs": (
+                resolved["rounds"]["full_gate_runs"]
+                if "full_gate_runs" in resolved["rounds"]
+                else _MISSING
+            ),
+        },
+        "gates": {
+            "max_concurrent_full_gates": (
+                resolved["gates"]["max_concurrent_full_gates"]
+                if "max_concurrent_full_gates" in resolved["gates"]
+                else _MISSING
+            ),
+        },
         "stages": {
             stage: {
                 "finders": entry.get("finders"),
@@ -285,15 +308,37 @@ def v2_normalize(resolved: dict, sources: dict, basis: str) -> dict:
             }
             for stage, entry in resolved["stages"].items()
         },
+        "session_defaults": resolved["session_defaults"],
         "disclosures": sorted(
-            ({"code": item["code"], "role": item["role"]} for item in resolved["disclosures"]),
-            key=lambda item: (item["code"], V2_ROLES.index(item["role"])),
+            (
+                {"code": item["code"], "role": item["role"]}
+                if "role" in item
+                else {
+                    "code": item["code"],
+                    "setting": item["setting"],
+                    "value": item["value"],
+                    "baseline": item["baseline"],
+                    "source": item["source"],
+                }
+                for item in resolved["disclosures"]
+            ),
+            key=lambda item: (
+                (0, item["code"], V2_ROLES.index(item["role"]))
+                if "role" in item
+                else (1, item["code"], item.get("setting", ""))
+            ),
         ),
     }
 
 
-def run_v2(repo: Path, fixture: dict, config: Path) -> int:
-    """Run the v2 corpus against the shared JavaScript policy reader."""
+def run_v2(repo: Path, fixture: dict, config: Path, reader: Path | None = None) -> int:
+    """Run the v2 corpus against the shared JavaScript policy reader.
+
+    `reader` defaults to this repository's own reader; --reader points the
+    corpus at another copy (the one vendored at the skills pin), so both
+    readers are held to the same answers.
+    """
+    reader = reader or repo / "scripts" / "devflow-policy.mjs"
     source = config.read_text()
     failures: list[str] = []
     names: list[str] = []
@@ -375,7 +420,7 @@ def run_v2(repo: Path, fixture: dict, config: Path) -> int:
                     )
                 command = [
                     "node",
-                    str(repo / "scripts" / "devflow-policy.mjs"),
+                    str(reader),
                     "resolve",
                     "--policy",
                     str(policy),
@@ -458,12 +503,35 @@ def run_v2(repo: Path, fixture: dict, config: Path) -> int:
             or "migrate to schema_version" in result.stderr
         ):
             errors.append({"code": "migration_required", "subject": "schema_version"})
+        elif result.returncode == 1 and "policy's tier_order" in result.stderr and "must be exactly" in result.stderr:
+            # A ladder other than the canonical one or the previous one (local at
+            # the bottom), including one naming both bottom-rung spellings.
+            errors.append({"code": "invalid_tier_order", "subject": "tier_order"})
         elif "is retired (ADR 2026-09-30 D8)" in result.stderr and "operator tier instruction" in result.stderr:
             errors.append({"code": "tier_retired", "subject": "override"})
         elif result.returncode == 1 and (
-            invalid := re.search(r"devflow-policy: (\[[^\]\s]+\]\.[a-z_]+) must be one of \[", result.stderr)
+            invalid := re.search(
+                r"devflow-policy: (\[[^\]\s]+\]\.[a-z_]+) (?:must be one of \[|must be an integer between|must be a boolean|must be an array of strings|entries must be from|contains duplicate entry|cannot remove mandatory human approvals|cannot set branches = true)",
+                result.stderr,
+            )
         ):
             errors.append({"code": "invalid_value", "subject": invalid.group(1)})
+        elif result.returncode == 1 and (
+            bounded := re.search(
+                r'devflow-policy: (\[[^\]\s]+\]): "([a-z_]+)" must be an integer between \d+ and \d+',
+                result.stderr,
+            )
+        ):
+            errors.append({"code": "invalid_value", "subject": f"{bounded.group(1)}.{bounded.group(2)}"})
+        elif result.returncode == 1 and (
+            unknown := re.search(
+                r'devflow-policy: (\[[^\]\s]+\](?:\.[a-z_]+)?) contains unknown key\(s\): "([a-z0-9_]+)"',
+                result.stderr,
+            )
+        ):
+            errors.append(
+                {"code": "unsupported_key", "subject": f"{unknown.group(1)}.{unknown.group(2)}"}
+            )
         elif result.returncode == 1 and (
             unsupported := re.search(
                 r"devflow-policy: (\[[^\]\s]+\]) has invalid keys(?:; missing: [a-z_, ]+)?; unsupported: ([a-z_]+)(?: \(known: [a-z_, ]+\))?$",
@@ -502,6 +570,7 @@ def main() -> int:
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--reader", type=Path)
     args = parser.parse_args()
     repo = args.repo.resolve()
     fixture_path = args.fixture or repo / ".devflow-conformance-v2.json"
@@ -529,7 +598,8 @@ def main() -> int:
         if not isinstance(fixture.get("cases"), list) or not fixture["cases"]:
             fail("fixture cases must be a non-empty array")
             return 1
-        return run_v2(repo, fixture, config)
+        reader = args.reader.resolve() if args.reader else None
+        return run_v2(repo, fixture, config, reader)
     if (
         not isinstance(schema_version, int)
         or isinstance(schema_version, bool)
