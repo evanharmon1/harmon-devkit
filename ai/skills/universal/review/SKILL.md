@@ -876,7 +876,7 @@ the local record.
 Act only on the second returned outcome. `continue` dispatches the next pass
 when no confirmed remediation exists (including an empty or entirely
 declined/deferred round); otherwise it dispatches a fresh bounded implementer,
-whose brief names the targeted tests and no full gate (the gate of a fix round, `dev-flow-support/SKILL.md` § "Starting a gate"),
+whose brief names no full gate (the gate of a fix round, `dev-flow-support/SKILL.md` § "Starting a gate") and which names the targeted tests itself,
 commits the one fix round, and the run owner invokes
 `assets/push-fix-round.sh` to push through the merge-base `assets/round-push.sh` broker:
 
@@ -884,8 +884,15 @@ commits the one fix round, and the run owner invokes
 assets/push-fix-round.sh --run-id <run-id> --active-state <active-state-path> \
   --generation <generation> --event <unique-round-event> \
   --remote <writable-remote> --branch <feature-branch> --host <host> \
-  --repo <owner/repo> --against <trusted-target-ref> --scratch-dir <outside-worktree-dir>
+  --repo <owner/repo> --against <trusted-target-ref> --scratch-dir <outside-worktree-dir> \
+  --fix-test <target>
 ```
+
+`--fix-test`, once for each, passes on the Taskfile targets that the implementer
+named (`fix_tests` in its result, or the `Fix tests:` line of its report). The
+broker runs them after the gate and refuses the push when one fails, or when code
+over a spent full-gate budget has none. It cannot tell whether a target tests the
+fix: you check that. Copy its `ROUND-TESTS-<sha>` line into the pull request body.
 
 The owner supplies the real target ref, not branch-controlled configuration.
 The command materializes the merge-base closure outside the feature worktree,

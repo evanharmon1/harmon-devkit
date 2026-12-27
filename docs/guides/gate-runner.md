@@ -443,13 +443,22 @@ limits is counted as well.
   gate (`[gates].round_docs`) and the secret scan by itself, and says so in its
   evidence line. In every other case it refuses, runs nothing and names the way
   out: most often one more full gate on that commit, with the operator's word.
-- That the targeted tests ran, that required CI will run the full gate on the
-  head the pull request publishes and on each later push, and that the pull
-  request says so stays with whoever pushes.
+- After the gate it runs the tests that the fix names (`--fix-test <target>`),
+  prints them as `ROUND-TESTS-<sha>`, and refuses the push when one fails. Before
+  any gate it refuses a name that is no target of the pushed tree or is one of the
+  `[gates]`, and, where the lighter gate stands in, code without a name that neither
+  the last full gate nor the remote branch has. The line says that the target ended
+  0. The broker cannot tell whether it tested the fix, or anything (it may be up to
+  date, or have no commands here), or that one such as `ci` holds the full gate.
+- That required CI will run the full gate on the head the pull request publishes
+  and on each later push, and that the pull request says so stays with whoever pushes.
 - A merge base from before the gate runner has a broker that cannot count.
   `push-fix-round.sh` then refuses a run that has a budget or a ceiling, and
   says that the branch has to be brought up to date with the default branch
   first. A run without a limit pushes as before, with a warning.
+- With a merge base whose broker does not know `--fix-test`, `push-fix-round.sh`
+  refuses the option before it reserves anything: bring the branch up to date, or
+  run the tests yourself and start again without it.
 
 With a budget of 1, the lane's own green gate spends the attempt, and every
 later broker push, of that very commit too, runs the lighter gate.
