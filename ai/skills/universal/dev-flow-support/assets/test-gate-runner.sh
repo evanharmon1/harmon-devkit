@@ -2178,19 +2178,26 @@ wait_for "the slate's one gate to start" entered 1
     export DEVFLOW_GATE_DIR="$gates"
     exec 9<"$gates/admission.lock"
     flock -n 9
+    status_json() {
+        status_of --json || return 1
+        echo read >>"$tmp/status.reads"
+        [ "$unlock" = no ] || flock -u 9
+    }
+    unlock=no
+    : >"$tmp/status.reads"
     if (expect_slate_one 3) 2>"$tmp/locked.err"; then
         fail "status succeeded with the admission lock held"
     fi
     said locked.err "admission lock stayed taken for 3 status reads" || fail "unexpected failure: $(<"$tmp/locked.err")"
+    reads="$(wc -l <"$tmp/status.reads")"
+    [ "$reads" -eq 3 ] || fail "expected 3 status reads with the lock held, got $reads"
 
     # Unlock only after the first real status has observed contention.
-    status_json() {
-        status_of --json || return 1
-        echo read >>"$tmp/status.reads"
-        flock -u 9
-    }
+    unlock=yes
+    : >"$tmp/status.reads"
     expect_slate_one 2
-    [ "$(wc -l <"$tmp/status.reads")" -eq 2 ] || fail "status did not retry after the lock was released"
+    reads="$(wc -l <"$tmp/status.reads")"
+    [ "$reads" -eq 2 ] || fail "expected 2 status reads across the unlock, got $reads"
 )
 (
     status_json() {
@@ -2199,7 +2206,8 @@ wait_for "the slate's one gate to start" entered 1
         [ "$answer" != "$failed" ]
     }
     failed='{"slots":{"held":[{"slate":"one"}]}}'
-    for answer in '{"slots":{"held":[{"slate":"two"}]}}' '{"slots":{"held":[{}]}}' '{"slots":[]}' '{}' 'invalid' "$failed"; do
+    for answer in '{"slots":{"held":[{"slate":"two"}]}}' '{"slots":{"held":[{}]}}' '{"slots":{"held":[{"slate":"one"},{}]}}' \
+        '{"slots":{"held":[]}}' '{"slots":[]}' '{}' 'invalid' "$failed $failed" "$failed"; do
         : >"$tmp/status.reads"
         if (expect_slate_one 2) 2>"$tmp/slate.err"; then
             fail "accepted status: $answer"
