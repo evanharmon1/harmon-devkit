@@ -1289,8 +1289,14 @@ const local = offline()
 assert.ok(local.watcher.argv.includes(`local-agent:935-plan:a1:bound/delivery:${facts.report_path}:planning`))
 assert.equal(local.watcher.argv[local.watcher.argv.indexOf('--pane') + 1], 'planning=w23:pQ')
 assert.equal(local.watcher.argv[local.watcher.argv.indexOf('--pr') + 1], 'planning=123')
+const prRows = join(root, 'slates', planDoc.slate_id, 'lane-watch.state')
+save(prRows, `PR\tlocal-agent\t#123 OPEN head=${head}\t\nPR\tplanning\t#123 OPEN head=${'b'.repeat(40)}\t\n`)
+const latest = offline().lanes[0].facts.newest_known_head
+rmSync(prRows)
+save(surfaceFile, { ...launch, repo: 'Bound/Delivery' })
+assert.deepEqual([latest.head, latest.named_by?.includes('watcher'), offline().lanes[0].pane_watch.mode], [head, true, 'local'])
 for (const [key, value] of Object.entries({ slate: 'other', run_id: 'earlier', nonce: 'a0', lane: 'Planning',
-  branch: '935-Plan', repo: 'Bound/delivery', agent: 'bad:name', pane: 'w23:pQ\n', workspace: null, tab: [] })) {
+  branch: '935-Plan', repo: 'bound/other', agent: 'bad:name', pane: 'w23:pQ\n', workspace: null, tab: [] })) {
   save(surfaceFile, { ...launch, [key]: value })
   expectCloud()
 }

@@ -1043,17 +1043,126 @@ assert.match(afterWait.board, /watcher healthy .*pane not watched: lane-712\n/)
 const knownState = readFileSync(stateFile, 'utf8')
 const [stalledAgent, promptAgent, pausedAgent] = agents
 const pausedSurface = surface('paused')
+const regressions = []
+const checkPane = (name, run) => {
+  save(stateFile, knownState)
+  try { run() } catch (error) { regressions.push(name + ': ' + error.message) }
+}
+const currentRows = () => readFileSync(stateFile, 'utf8')
+const paneRows = text => text.split('\n').filter(line => /^(ATTEMPT|AGENT|USAGE|PROMPT|PROGRESS|METADATA|SENTINEL-PANE)\t/.test(line)).sort()
+checkPane('reconstruction failed before and after reading the lane', () => {
+  const broken = structuredClone(afterWait.projection)
+  const quiet = broken.lanes.find(item => item.lane === 'lane-712')
+  delete quiet.pane_watch
+  broken.blockers = [{ ...quiet, reason: 'brief unavailable' }, { lane: 'lane-900', run_id: 'lost', reason: 'run unavailable' }]
+  assert.match(renderBoardFromProjection(broken), /pane not watched: lane-712, lane-900/)
+})
+checkPane('manual watcher beside a launch record', () => {
+  save(stateFile, knownState.replace(/\tw1:p\w+$/gm, ''))
+  assert.deepEqual(cardsAt(atMinute(12)).kinds, afterWait.kinds)
+})
+checkPane('repository case in ATTEMPT', () => {
+  save(stateFile, knownState.replaceAll('acme/cards:', 'Acme/Cards:'))
+  assert.deepEqual(cardsAt(atMinute(12)).kinds, afterWait.kinds)
+})
+for (const value of ['no-such-label=w1:p1', 'lane-712=w1:p1', 'lane-701=malformed']) {
+  checkPane('reject --pane ' + value, () => {
+    const { executable, argv } = initial.watcher
+    const result = spawnSync('bash', [executable, '--iterations', '1', '--pane', value, ...argv],
+      { cwd: tools, encoding: 'utf8', env: { ...process.env, PATH: cardBin + ':' + process.env.PATH } })
+    assert.equal(result.status, 2)
+    assert.ok(result.stderr.includes(value), result.stderr)
+  })
+}
+checkPane('one failed list, backoff, then recovery', () => {
+  const failed = printedPoll(12, null)
+  assert.deepEqual(paneRows(currentRows()), paneRows(knownState))
+  assert.deepEqual(failed.kinds, afterWait.kinds)
+  assert.doesNotMatch(failed.events, /^(AGENT|STALL|PROMPT|USAGE-PAUSED) /m)
+  assert.equal(failed.calls, 'agent list\n')
+  const skipped = printedPoll(12, agents)
+  assert.equal(skipped.calls, '')
+  assert.deepEqual(paneRows(currentRows()), paneRows(knownState))
+  assert.deepEqual(printedPoll(13, agents).kinds, afterWait.kinds)
+  assert.deepEqual(paneRows(currentRows()), paneRows(knownState))
+})
+checkPane('window expires once and listing recovers in the same watcher', () => {
+  const { executable: file, argv } = initial.watcher
+  const stamp = minute => Date.parse(atMinute(minute)) / 1000
+  save(join(cardPanes, 'clock'), String(stamp(12)))
+  save(join(cardPanes, 'list'), { result: { agents } })
+  save(join(cardPanes, 'failed'), '')
+  save(herdrCalls, '')
+  executable('sleep', `cd '${cardPanes}'
+now=$(cat clock)
+cp '${stateFile}' "state-$now"
+case "$now" in
+  ${stamp(12)}) echo ${stamp(23)} > clock ;;
+  ${stamp(23)}) echo ${stamp(23) + 1} > clock ;;
+  ${stamp(23) + 1}) echo ${stamp(24)} > clock ;;
+  ${stamp(24)}) rm failed; echo ${stamp(25)} > clock ;;
+esac`)
+  save(join(cardPanes, agentOf('asking')), 'working')
+  const run = spawnSync('bash', [file, '--iterations', '6', ...argv, specOf('asking')],
+    { cwd: tools, encoding: 'utf8', env: { ...process.env, PATH: cardBin + ':' + process.env.PATH } })
+  executable('sleep', `cp '${stateFile}' '${cardPanes}/running'`)
+  assert.equal(run.status, 0, run.stderr)
+  assert.match(run.stderr, /lane-watch: Herdr agent list observation failed/)
+  assert.equal(readFileSync(herdrCalls, 'utf8').split('\n').filter(line => line.startsWith('agent read herdr-asking ')).length, 1)
+  assert.equal((run.stdout.match(/pane not watched: herdr-stalled/g) ?? []).length, 1)
+  const snapshot = minute => readFileSync(join(cardPanes, 'state-' + stamp(minute)), 'utf8')
+  save(stateFile, snapshot(23))
+  assert.doesNotMatch(currentRows(), /^ATTEMPT/m)
+  assert.match(cardsAt(atMinute(23)).board, /pane not watched: lane-701, lane-702, lane-707, lane-712/)
+  save(stateFile, snapshot(25))
+  assert.match(currentRows(), /^ATTEMPT\therdr-stalled\t.*w1:p701$/m)
+  assert.match(cardsAt(atMinute(25)).board, /pane not watched: lane-712\n/)
+  assert.equal(readFileSync(herdrCalls, 'utf8').split('\n').filter(line => line === 'agent list').length, 5)
+})
+for (const entries of [[pausedAgent, { ...pausedAgent, pane_id: 'w1:pY' }], [{ ...pausedAgent, pane_id: undefined }],
+  [{ ...pausedAgent, pane_id: 'bad' }], [{ ...pausedAgent, agent_status: null }], [{ ...pausedAgent, pane_id: 'w1:pY', agent_status: 'bad status' }]]) {
+  checkPane('unknown entry ' + JSON.stringify(entries), () => {
+    const poll = printedPoll(12, [stalledAgent, promptAgent, ...entries])
+    assert.deepEqual(poll.kinds, afterWait.kinds)
+    assert.doesNotMatch(poll.calls, /agent (?:read|explain) (?:herdr-paused|w1:p707|w1:pY)/)
+    assert.match(poll.calls, /agent read w1:p701 /)
+    assert.doesNotMatch(poll.events, /AGENT herdr-paused:/)
+  })
+}
+checkPane('replacement clears inherited pane episodes before first read', () => {
+  const next = 'w1:pZ'
+  save(surfacePath('paused'), { ...pausedSurface, pane: next })
+  save(join(cardPanes, next), 'Usage limit reached')
+  save(stateFile, knownState + 'SENTINEL-PANE\therdr-paused\tBLOCKED-lane-707-a1\t\n' +
+    'DEGRADE\therdr-paused:HERDR-VISIBLE\t1797764400\t1\t1:2000000000\n')
+  const replaced = printedPoll(12, [stalledAgent, promptAgent, { ...pausedAgent, pane_id: next }])
+  assert.match(replaced.events, /AGENT herdr-paused: init -> working/)
+  assert.match(replaced.events, /USAGE-PAUSED herdr-paused/)
+  assert.doesNotMatch(currentRows(), /SENTINEL-PANE\therdr-paused|herdr-paused:HERDR-VISIBLE/)
+  assert.equal(paneOf(replaced.projection, 'paused').changed_at, atMinute(12))
+})
+checkPane('a re-opened prompt belongs to the replacement pane', () => {
+  const pane = 'w1:pB'
+  save(surfacePath('prompted'), { ...surface('prompted'), pane })
+  save(join(cardPanes, pane), 'Do you want to proceed?')
+  save(surfacePath('paused'), pausedSurface)
+  const poll = printedPoll(12, [stalledAgent, { ...promptAgent, pane_id: pane }, pausedAgent])
+  assert.match(poll.events, /PROMPT herdr-prompted:/)
+  assert.equal(paneOf(poll.projection, 'prompted').prompt_since, atMinute(12))
+})
+save(surfacePath('prompted'), surface('prompted'))
+save(stateFile, knownState)
 planCards(['stalled', 'paused', 'quiet'])
 // A replacement under the same name cannot inherit the old card, even before the next poll.
 save(surfacePath('paused'), { ...pausedSurface, pane: 'w1:pX' })
 assert.deepEqual(cardsAt(atMinute(12)).kinds, ['stalled lane-701'])
 save(surfacePath('paused'), pausedSurface)
-for (const invalid of [[], [{ ...pausedAgent, pane_id: 'w1:pX' }], [{ ...pausedAgent, name: 'other' }],
-  [pausedAgent, { ...pausedAgent, pane_id: 'w1:pY' }], [{ ...pausedAgent, pane_id: undefined }]]) {
+for (const invalid of [[], [{ ...pausedAgent, pane_id: 'w1:pX' }], [{ ...pausedAgent, name: 'other' }]]) {
   save(stateFile, knownState)
   const poll = printedPoll(12, [stalledAgent, ...invalid])
   assert.deepEqual(poll.kinds, ['stalled lane-701'])
   assert.match(poll.calls, /agent read w1:p701 /)
+  assert.match(poll.events, /AGENT herdr-paused: working -> absent/)
   assert.doesNotMatch(poll.calls, /agent (?:read|explain) (?!w1:p701 )/)
   assert.match(poll.board, /watcher healthy .*pane not watched: lane-707, lane-712\n/)
   assert.match(readFileSync(githubCalls, 'utf8'), /--head feat\/707/)
@@ -1062,14 +1171,14 @@ console.log('Mixed slate board\n' + cardsAt(atMinute(12)).board)
 // A failed shared listing confirms no pane. Both local lanes and the cloud neighbour keep GitHub coverage.
 save(stateFile, knownState)
 const failedList = printedPoll(12, null)
-assert.deepEqual(failedList.kinds, [])
+checkPane('failed listing preserves cards', () => assert.deepEqual(failedList.kinds, ['stalled lane-701', 'usage-paused lane-707']))
 assert.doesNotMatch(failedList.calls, /agent (?:read|explain)/)
 for (const number of [701, 707, 712]) assert.match(readFileSync(githubCalls, 'utf8'), new RegExp('--head feat/' + number))
 // Even a complete-looking listing is unusable if the command failed.
 save(stateFile, knownState)
 save(join(cardPanes, 'failed'), '')
 const failedCommand = printedPoll(12, agents)
-assert.deepEqual(failedCommand.kinds, [])
+checkPane('failed command preserves cards', () => assert.deepEqual(failedCommand.kinds, ['stalled lane-701', 'usage-paused lane-707']))
 assert.doesNotMatch(failedCommand.calls, /agent (?:read|explain)/)
 rmSync(join(cardPanes, 'failed'))
 // Reject cross-lane, prior attempt and other slate records, including each half of a collision.
@@ -1088,6 +1197,7 @@ for (const change of [{ lane: 'lane-702' }, { nonce: 'previous' }, { slate: 'els
   assert.doesNotMatch(poll.calls, /agent (?:read|explain) (?:herdr-paused|w1:p707) /)
 }
 for (const name of launchNames) rmSync(surfacePath(name))
+assert.deepEqual(regressions, [])
 executable('gh', previousGh)
 pass('resume arms the real watcher for recorded panes only and preserves its neighbours')
 // An ended pull request leaves one thing to do, and Next says it.

@@ -274,7 +274,7 @@ function launchSurface(root, expected, report) {
   try {
     if (!lstatSync(file).isFile() || realpathSync(file) !== file) return { reason: 'linked or non-file surface' }
     const record = readJson(file, file)
-    if (Object.entries(expected).some(([key, value]) => record[key] !== value)) return { reason: 'surface belongs to another attempt' }
+    if (Object.entries(expected).some(([key, value]) => key === 'repo' ? record.repo.toLowerCase() !== value.toLowerCase() : record[key] !== value)) return { reason: 'surface belongs to another attempt' }
     const { agent, pane, workspace, tab } = record
     if (![agent, pane, workspace, tab].every(value => typeof value === 'string') ||
         !/^[a-z][a-z0-9_-]{0,31}$/.test(agent) || !/^w[A-Za-z0-9]+$/.test(workspace) ||
@@ -291,12 +291,12 @@ function launchSurface(root, expected, report) {
 // pane that last changed before the run started was read for an earlier run under the same names.
 function paneState({ rows, health, identity, nonce, startedAt, surface }) {
   if (health.state !== 'healthy') throw new Error(`the watcher is not known to run: ${health.reason ?? health.state}`)
-  const agents = [...rows()].filter(([key, [value, owner]]) => key.startsWith('ATTEMPT ') && value === nonce && owner === identity)
+  const normalize = key => key?.replace(/^[^:]+/, repo => repo.toLowerCase())
+  const agents = [...rows()].filter(([key, [value, owner]]) => key.startsWith('ATTEMPT ') && value === nonce && normalize(owner) === normalize(identity))
   if (agents.length !== 1) throw new Error(`the watcher observes ${agents.length} panes for this attempt`)
   const [[name, [, , threshold, pane]]] = agents
   const agent = name.slice('ATTEMPT '.length)
-  // A hand-armed legacy watcher has neither a surface record nor a pane ID.
-  if (!(surface.absent && pane === undefined) && (surface.reason || surface.agent !== agent || surface.pane !== pane)) {
+  if (pane !== undefined && (surface.reason || surface.agent !== agent || surface.pane !== pane)) {
     throw new Error('watcher does not match the recorded surface')
   }
   if (rows().get(`AGENT ${agent}`)?.[0] === 'absent') throw new Error(`agent ${agent} is gone`)
@@ -497,7 +497,7 @@ function laneFacts({ plan, lane, retained, runDir, repoRoot, planPr, rows, issue
   const cycles = fact(CYCLES_SOURCE, () => codexCycles({ evidence, common, cap: caps.integration }))
   const atCap = stage => (stage === 'integration' ? cycles.at_cap : stageBudget(evidence().run, runDir, stage, caps[stage]).exhausted) ?? null
   const heads = fact('local branch, promotion, latest receipted pass, checker state and watcher rows; not a live read',
-    () => newestKnownHead({ evidence, clone, branch: lane.branch, label: lane.lane, rows, pr: boundPr(), checkerStates }))
+    () => newestKnownHead({ evidence, clone, branch: lane.branch, label: lane.agent ?? lane.lane, rows, pr: boundPr(), checkerStates }))
   // A pass does not name its pull request: while the bindings differ, its results are those of neither.
   const differ = () => { if (bindings(evidence().run.pr, planPr).length > 1) throw new Error(DIFFER) }
   const resultOf = value => () => { differ(); const pass = latestIntegration(evidence); return atNewestHead(heads, pass, () => value(pass)) }
@@ -884,7 +884,8 @@ function main() {
       // A lane refused below still states the facts that can be read, but only of a run proved to be its own.
       let ours = false
       try { ours = ownsRun(slate, lane, runDir) } catch { /* asked again below, once the run record itself is validated */ }
-      if (ours) factsByRun.set(runId, laneFacts({ plan, lane, retained: retainedEntries.get(runId), runDir, repoRoot, planPr, rows, issue: issueMeta }))
+      const readFacts = agent => laneFacts({ plan, lane: { ...lane, agent }, retained: retainedEntries.get(runId), runDir, repoRoot, planPr, rows, issue: issueMeta })
+      if (ours) factsByRun.set(runId, readFacts())
       validateFile('run', runFile, runFile)
       const run = readJson(runFile, runFile)
       if (!ownsRun(slate, lane, runDir)) throw new Error('run belongs to another slate')
@@ -970,7 +971,7 @@ function main() {
       if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || !/^[A-Za-z0-9_-]+$/.test(lane.lane) ||
           !/^[A-Za-z0-9_-]+$/.test(nonce) || lane.branch.includes(':')) throw new Error('lane cannot be represented by watcher spec')
       const surface = launchSurface(root, { slate, run_id: runId, nonce, lane: lane.lane, branch: lane.branch, repo }, facts.report_path)
-      launches.push({ summary, surface, repo, nonce, report: facts.report_path, index: specs.length })
+      launches.push({ summary, surface, repo, nonce, report: facts.report_path, index: specs.length, readFacts })
       specs.push(`${lane.lane}:${lane.branch}:${nonce}:${repo}:cloud`)
       statusArgs.push('--status-file', `${lane.lane}=${statusFile}`)
       statusArgs.push('--status-root', `${lane.lane}=${resolve(facts.worktree_path)}`)
@@ -990,6 +991,7 @@ function main() {
     if (agent && (launches.some(other => other !== launch && (other.surface.agent === agent || other.surface.pane === pane)) ||
         planned.some(other => other.lane !== lane && other.lane === agent))) surface = { reason: 'shared agent or pane' }
     if (!surface.reason) {
+      if (agent !== lane && (summary.pr || summary.plan_pr) && summary.facts) Object.assign(summary.facts, launch.readFacts(agent))
       specs[index] = `${agent}:${branch}:${nonce}:${repo}:${report}:${lane}`
       statusArgs.push('--pane', `${lane}=${pane}`)
     }

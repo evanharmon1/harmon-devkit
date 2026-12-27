@@ -41,11 +41,7 @@
 # episodes (timed lanes: 5s/15s/45s backoff, then process-local retirement at
 # --degrade-window-seconds; PR-only specs keep polling temporary failures).
 # Re-arms retry timed specs; an exhausted lone timed spec still exits 1.
-# An exhausted shared Herdr list episode retires local specs for this process;
-# cloud and PR-only specs remain active. Failed Herdr reads are indeterminate.
-# Lane signals are never filtered by idle or handed-off state. No mute option
-# is offered. An exhausted shared Herdr list episode may still retire local
-# specs for the rest of this process, as described above.
+# Only unbound local specs retire on list exhaustion. Bound lanes retry. No lane signals are muted.
 # This watcher never writes through gh or herdr.
 #
 # Reader contract of --state-file, for readers such as resume-slate.mjs. One row
@@ -152,7 +148,6 @@ while [ "$#" -gt 0 ]; do
         --status-file) status_files+=("$2") ;;
         --status-root) status_roots+=("$2") ;;
         --pane)
-            [[ "$2" =~ ^[A-Za-z0-9_-]+=w[A-Za-z0-9]+:p[A-Za-z0-9]+$ ]] || exit 2
             bound_panes+=("$2")
             ;;
         --pr) bound_prs+=("$2") ;;
@@ -632,6 +627,7 @@ observation_record_failure() {
         return $?
     fi
     if [ $((now - first_failure)) -ge "$degrade_window_seconds" ]; then
+        [[ "$key" != run:HERDR-LIST || ${#bound_panes[@]} -eq 0 ]] || local now=$((now + 45))
         state_set DEGRADE "$key" "$first_failure" "$notified" "$attempt:$now"
         persist_state
         return 1
@@ -785,6 +781,7 @@ parse_spec() {
     esac
 }
 
+local_labels=' '
 for spec in "${specs[@]}"; do
     if ! parse_spec "$spec" || [ -z "$lane" ] || [ -z "$branch" ] ||
         [ -z "$nonce" ] || [ -z "$repo" ]; then
@@ -817,6 +814,12 @@ for spec in "${specs[@]}"; do
         exit 2
         ;;
     esac
+    [ -n "$extra" ] || local_labels+="$lane_label "
+done
+for binding in "${bound_panes[@]+"${bound_panes[@]}"}"; do
+    [[ "$binding" =~ ^[A-Za-z0-9_-]+=w[A-Za-z0-9]+:p[A-Za-z0-9]+$ && "$local_labels" == *" ${binding%%=*} "* ]] && continue
+    echo "lane-watch: invalid --pane or no matching local lane: $binding" >&2
+    exit 2
 done
 
 # Brief facts are validated before any path is consumed. The status path is
@@ -978,9 +981,16 @@ fallback_approval_request() {
 # The attempt that this agent's pane rows belong to (see the reader contract).
 # A new attempt replaces the row, and with it the threshold of the old one.
 bind_attempt() {
-    local identity="$repo:$branch:$lane_label" detail
+    local identity="$repo:$branch:$lane_label" detail row
     detail="$(state_get ATTEMPT "$lane" detail || true)"
     if [[ "$detail" == *$'\t'* ]]; then detail=${detail#*$'\t'}; else detail=; fi
+    if [ -n "$pane_id" ] && [ "$detail" != "$pane_id" ]; then
+        for ((row = state_count - 1; row >= 0; row--)); do
+            case "${state_kinds[$row]}:${state_keys[$row]}" in
+            AGENT:"$lane" | USAGE:"$lane" | PROMPT:"$progress_key" | PROGRESS:"$progress_key" | METADATA:"$progress_key" | SENTINEL-PANE:"$lane":* | DEGRADE:"$lane":HERDR-*) state_delete "${state_kinds[$row]}" "${state_keys[$row]}" ;;
+            esac
+        done
+    fi
     if [ "$(state_get ATTEMPT "$lane" || true)" != "$nonce" ] ||
         [ "$(state_get ATTEMPT "$lane" extra || true)" != "$identity" ] ||
         [ "$detail" != "$pane_id" ]; then
@@ -1495,7 +1505,7 @@ while true; do
     extra=
     list_available=0
     agents=
-    if [ "$local_lanes" -eq 1 ] && { [ "$retained_local" -eq 1 ] || [ "$now" -lt "$deadline" ]; } && [ "$herdr_list_retired" -eq 0 ]; then
+    if [ "$local_lanes" -eq 1 ] && { [ "$retained_local" -eq 1 ] || [ "$now" -lt "$deadline" ]; }; then
         now="$(date -u +%s)"
         if observation_ready 'run:HERDR-LIST'; then
             # Only the list's shape is shared. Entries are validated per owned
@@ -1561,7 +1571,6 @@ while true; do
             fallback=0
             explain_available=0
             listed_state=
-            previous="$(state_get AGENT "$lane" || printf unknown)"
             agents_available=$list_available
             entry_malformed=0
             if [ "$agents_available" -eq 1 ]; then
@@ -1571,10 +1580,10 @@ while true; do
                 # is malformed, never a pick.
                 if listed_state="$(jq -er --arg lane "$lane" --arg pane "$pane_id" '
                       [.result.agents[] | select(.name == $lane)]
-                      | if length == 0 or ($pane != "" and (length != 1 or .[0].pane_id != $pane)) then ""
+                      | if length == 0 then ""
                         elif length == 1 and (.[0].agent_status | type == "string" and test("\\A[A-Za-z0-9_-]+\\z"))
-                        then .[0].agent_status
-                        elif $pane != "" then ""
+                          and ($pane == "" or (.[0].pane_id | type == "string" and test("\\Aw[A-Za-z0-9]+:p[A-Za-z0-9]+\\z")))
+                        then if $pane == "" or .[0].pane_id == $pane then .[0].agent_status else "" end
                         else error("malformed") end
                     ' <<<"$agents" 2>/dev/null)"; then
                     herdr_episode_recover "$lane:HERDR-ENTRY" read-succeeded
@@ -1585,7 +1594,7 @@ while true; do
                     listed_state=
                     entry_malformed=1
                     observation_record_failure "$lane:HERDR-ENTRY" "$lane" \
-                        "Herdr agent list entry for lane $lane is malformed" ||
+                        "Herdr agent list entry for lane $lane is malformed" || [ -n "$pane_id" ] ||
                         {
                             observation_failed "Herdr agent list entry for lane $lane is malformed"
                             active_specs=$((active_specs - 1))
@@ -1593,10 +1602,13 @@ while true; do
                         }
                 fi
             fi
-            # Unconfirmed bindings follow the absent path, even during list backoff.
             if [ -n "$pane_id" ] && [ "$agents_available" -eq 0 ]; then
-                agents_available=1
-                listed_state=
+                entry_malformed=1
+                since="$(state_get DEGRADE "$lane:HERDR-ENTRY" || state_get DEGRADE run:HERDR-LIST)"
+                if [[ "$since" =~ ^[0-9]+$ ]] && [ $((now - since)) -ge "$degrade_window_seconds" ] && state_get ATTEMPT "$lane" >/dev/null; then
+                    state_delete ATTEMPT "$lane"
+                    echo "pane not watched: $lane"
+                fi
             fi
             if [ "$agents_available" -eq 1 ]; then
                 if [ -z "$listed_state" ]; then
@@ -1606,6 +1618,8 @@ while true; do
                     agent_state=absent
                     prompt_observed=1
                 else
+                    [ -z "$pane_id" ] || bind_attempt
+                    previous="$(state_get AGENT "$lane" || printf unknown)"
                     agent_state=$previous
                 fi
             fi
@@ -1775,8 +1789,7 @@ while true; do
                 fi
                 pane_terminal="$(terminal_sentinel "$lane_label" "$nonce" <<<"$pane_visible")"
                 now="$(date -u +%s)"
-                [ -z "$pane_id" ] || bind_attempt
-                observe_pane_progress "$progress_key" "$pane_visible" "$metadata$pane_suffix" "${sentinel:-$pane_terminal}"
+                observe_pane_progress "$progress_key" "$pane_visible" "$metadata" "${sentinel:-$pane_terminal}"
                 if tail -n 8 <<<"$pane_visible" | grep -F 'Usage limit reached' >/dev/null; then
                     if [ "$(state_get USAGE "$lane" || printf 0)" -eq 0 ]; then
                         state_set USAGE "$lane" 1

@@ -895,9 +895,7 @@ the reason, and takes no other fact with it:
   after the promotion: it waits for a live check, not for a merge.
 - `pane`: stalls, approval prompts and usage limits for this attempt (see
   `assets/lane-watch.sh`). Each poll checks the exact agent name and bound pane ID.
-  Without a unique match the agent counts as absent. A healthy watcher's line
-  names lanes without pane observations. For bound panes even an exhausted list
-  read leaves PR and status checks running. Manual specs keep their old behaviour.
+  A missing name or changed ID means gone. Failed, skipped, malformed or duplicate listings preserve pane facts until the degrade window ends.
 
 The rollup states `watcher_health`: `healthy` with a heartbeat newer than twice
 the watcher's own interval (at least two minutes), else `stale`; `unknown` when
@@ -1810,9 +1808,9 @@ for workspace, tab, pane, and agent primitives:
    `<git-common-dir>/dev-flow-v2/slates/<slate-id>/orchestrator/<run-id>/<attempt-nonce>/`,
    confirm prompt delivery (`--wait --until working`), and begin supervision
    (`assets/lane-watch.sh` / `assets/settle-wait.sh`).
-   At each launch or relaunch, before supervision, write `surface.json` there with
+   Before watching any launch or relaunch, including foreign repos, write `surface.json` there in the conductor with
    `slate`, `run_id`, `nonce`, `lane`, `branch`, `repo` (owner/repo) and the actual
-   Herdr `agent` name and `workspace`, `tab`, `pane` IDs from `herdr agent list`.
+   `agent` from `.name` and `workspace`, `tab`, `pane` IDs from `herdr agent list`.
 2. **Tabs, panes, and limits:** One named Herdr tab per local PR-owning lane
    is the default; use a pane split for side-by-side helper jobs or
    operator-requested layout overrides, and never create a persistent tab for a
@@ -1913,7 +1911,7 @@ lane is planned, fenced and claimed like any other.
 
 ## Persistent supervision
 
-Watching is the standing mode, not a one-shot step.
+Arm the watcher with the command `resume` prints. Only unbound local specs retire on shared list exhaustion.
 Consume the watcher's output unfiltered; never hide events for a lane still in
 the current plan, including an idle handed-off lane. No noise reduction is
 shipped.
