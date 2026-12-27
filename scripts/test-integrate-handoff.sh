@@ -9,10 +9,148 @@
 # GitHub is the same whether the process died or the step returned non-zero.
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+# Run each part in a new process group and private TMPDIR. Only the parent
+# prints output. The child merges stderr before it runs any of the cases.
+launch=(node)
+if [ "$#" -eq 0 ]; then launch=(exec node); fi
+"${launch[@]}" --input-type=module - "$0" "$@" <<'SUPERVISOR'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { availableParallelism, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
+
+const jobs = process.env.HANDOFF_TEST_JOBS ?? String(Math.min(4, availableParallelism()))
+if (!/^[1-4]$/.test(jobs)) {
+  console.error('HANDOFF_TEST_JOBS must be 1, 2, 3 or 4')
+  process.exit(2)
+}
+
+// IDs are the first six words of the original PASS lines. Insertion order
+// is serial order. Keep the interleaved disclosure cases with the f chain.
+const parts = {
+  cycle: ['a result with a real recorded'],
+  status: ['a declared status rewrite holds through'],
+  f: ['command timeouts retry without recording progress;', 'timeout kills a sleep grandchild and',
+    'interrupts sent to the driver PID', 'the watchdog kills gated writers after', 'the driver stops the reported group',
+    'a successful command retires a gated', 'an interrupted bound command exits by', 'an escaped stdout holder cannot extend',
+    'untimed results match spawnSync for stdio,', 'EPERM from a group probe or',
+    'a pending, retry, stop, blocked, collection-less', 'a stale head (under a pending', 'a clean result is receipted and',
+    'a clean result whose findings carry', 'the readiness gate passes a clean', 'the driver publishes the policy disclosure',
+    'a duplicate wakeup hands off nothing;'],
+  g: ['an interruption before or after the', 'a recorded receipt, adjudication or evidence'],
+  restart: ['a failed read or a death', 'kill-during-render restart adopts only the matching',
+    'a legacy reservation survives a failed', 'a restart never adopts a body'],
+  evidence: ['a credential-shaped string in a finding', 'a restart adopts only the exact',
+    'an incomplete collection never reaches progress,', 'a review, a foreign body edit',
+    'a hand-written section and an invalid', 'usage errors exit 2 without an'],
+  promotion: ['original reviewed head promotes via promote.sh', 'behind queue head with byte-identical diff',
+    'the checker-only path holds a body', 'non-identical catch-up (carry 17) and carry=fresh'],
+  guard: ['Ruling 2 catch-up request guard never'],
+  exits: ['interruptions before/after ready and every promote.sh'],
+  rb: ['Finding 1 per-command timeouts override default', 'Finding 5 wrong checked-out branch refuses',
+    'Finding 2 base retarget between gate'],
+  resume: ['Finding 3 landed catch-up resumes across'],
+  repair: ['Finding 4 writeless update-branch refusals allow', 'Finding 6 failed carry authority capture',
+    'Finding 7 non-required CI failure on'],
+  timeout: ['Finding 8 promote.sh timeout maps to', 'Finding 9 finder_selection cycle states are'],
+  carry: ['R2 Finding 1 external carry captures', 'R2 Finding 2 --retry-catchup retries unresolved', 'R2 Finding 3 final checker check'],
+  sync: ['R2 Findings 4 and 5 sync', 'R2 Finding 6 checks-pending reports waiting'],
+  final: ['R3 Finding 1 requires adjudication and', 'R3 Finding 3 never records or',
+    'R3 Finding 6 preserves unresolved catch-up', '#1405 noncanonical owned current and retained'],
+}
+const inventory = Object.values(parts).flat()
+assert.equal(inventory.length, 55)
+assert.equal(new Set(inventory).size, inventory.length)
+const check = (expected, actual) => assert.deepEqual(actual, expected)
+const [a, b] = inventory
+for (const wrong of [[a], [a, a, b], [b, a]]) assert.throws(() => check([a, b], wrong))
+
+const names = Object.keys(parts)
+if (process.argv.length > 3) {
+  if (process.argv.length === 5 && process.argv[3] === '--worker' && names.includes(process.argv[4])) process.exit(0)
+  console.error('Expected --worker and a known handoff part')
+  process.exit(2)
+}
+const first = ['f', 'status', 'resume', 'exits']
+const queue = jobs === '1' ? names : [...first, ...names.filter(name => !first.includes(name))]
+const active = new Set()
+const completed = []
+// An interruption stops scheduling, fails the run and stops worker groups within
+// seconds. We remove their folders once writers stop. Detached probes run to
+// their own limits and can still write after the group is gone.
+let stopping
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
+  process.exitCode = 1
+  stopping ??= Promise.all([...active].map(async pid => {
+    try {
+      for (let i = 0; i < 5; i++) {
+        process.kill(-pid, signal)
+        await delay(1000)
+        process.kill(-pid, 0)
+      }
+      process.kill(-pid, 'SIGKILL')
+    } catch (err) { if (err.code !== 'ESRCH') console.error(err) }
+  }))
+})
+
+const seconds = start => ((performance.now() - start) / 1000).toFixed(3) + 's'
+async function slot() {
+  while (!stopping && queue.length) {
+    const part = queue.shift()
+    const started = performance.now(), seen = [], output = []
+    let root, since = started
+    try {
+      root = mkdtempSync(join(tmpdir(), 'handoff-' + part + '-'))
+      const child = spawn('bash', [process.argv[2], '--worker', part], {
+        detached: true, env: { ...process.env, TMPDIR: root, HANDOFF_SUPERVISED: '1' }, stdio: ['ignore', 'pipe', 'inherit'],
+      })
+      if (child.pid) active.add(child.pid)
+      const closed = new Promise(resolve => {
+        child.on('error', err => resolve('with error: ' + err.message))
+        child.on('close', () => active.delete(child.pid))
+        child.on('close', (code, signal) => resolve(signal ?? code))
+      })
+      for await (const line of createInterface({ input: child.stdout })) {
+        if (line.startsWith('PASS: ')) {
+          seen.push(line.slice(6).split(' ').slice(0, 6).join(' '))
+          output.push('TIME ' + seconds(since) + ' ' + line.slice(6))
+          since = performance.now()
+        }
+        output.push(line)
+      }
+      const status = await closed
+      if (status !== 0) throw Error('worker exited ' + status)
+      check(parts[part], seen)
+      completed.push(...seen)
+    } catch (err) {
+      const id = parts[part].find((id, i) => seen[i] !== id) ?? seen[parts[part].length] ?? part
+      output.push('FAIL: ' + id + ' (' + seconds(since) + ') ' + err.message)
+      process.exitCode = 1
+    } finally {
+      console.log(['PART ' + part + ' ' + seconds(started), ...output].join('\n'))
+      if (stopping) await stopping
+      try {
+        if (root) rmSync(root, { recursive: true, force: true, maxRetries: 3 })
+      } catch (err) {
+        console.error('Failed to remove ' + root + ': ' + err.message)
+        process.exitCode = 1
+      }
+    }
+  }
+}
+await Promise.all(Array.from({ length: Number(jobs) }, slot))
+if (!process.exitCode) check(inventory.sort(), completed.sort())
+SUPERVISOR
+exec 2>&1
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 test_tmp="$(mktemp -d "${TMPDIR:-/tmp}/integrate-handoff-test.XXXXXX")"
 test_tmp="$(cd "$test_tmp" && pwd -P)"
-trap 'rm -rf "$test_tmp"' EXIT
+[[ ${HANDOFF_SUPERVISED:-} == 1 ]] || trap 'rm -rf "$test_tmp"' EXIT
+# Wait for the foreground Node process to unwind before running EXIT.
+trap 'exit 1' INT TERM HUP
 mkdir -p "$test_tmp/bin"
 
 # A fake GitHub over one JSON file. STUB_GH_FAIL=before:<op> fails a write
@@ -314,7 +452,7 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
 }
 SHIM
 
-node --input-type=module - "$repo_root" "$test_tmp" <<'JS'
+node --input-type=module - "$repo_root" "$test_tmp" "$2" <<'JS'
 import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync, mkdirSync, cpSync, renameSync, existsSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -323,6 +461,7 @@ import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 const [source, tmp] = process.argv.slice(2)
+const part = process.argv[4]
 const read = (p) => JSON.parse(readFileSync(p, 'utf8'))
 const put = (p, v) => writeFileSync(p, `${JSON.stringify(v, null, 2)}\n`)
 const ACTOR = 12345
@@ -539,11 +678,137 @@ const expect = (r, code, outcome, label) => {
 const refs = (r, kind) => r.outcome.evidence.filter((item) => item.kind === kind).map((item) => item.ref)
 const NONE = { receipts: 0, adjudications: 0, comments: 0, markers: 0, edits: 0 }
 
+const checker = join(integrate, 'check-codex-cloud-review.sh')
+// Give ordinary subprocesses room on loaded runners. The finite stubs outlast
+// the driver's bound, but still exit on their own if a test removes the bound.
+const hangTimeoutMs = 10_000
+const stubExitMs = 2 * hangTimeoutMs
+// Keep the test processes finite even if the driver's cleanup regresses.
+// Readiness markers prove the subprocesses were running before an interrupt.
+const treeBin = join(tmp, 'tree-bin')
+mkdirSync(treeBin)
+writeFileSync(join(treeBin, 'git'), `#!/usr/bin/env bash
+exec node "$HANDOFF_TREE" "$HANDOFF_PROBE_KIND" "$HANDOFF_PROBE_FILE" "$HANDOFF_PROBE_MS"
+`, { mode: 0o755 })
+const tree = join(tmp, 'command-tree.cjs')
+writeFileSync(tree, `
+const fs = require('node:fs')
+const { spawn } = require('node:child_process')
+const [kind, file, lifetime] = process.argv.slice(2)
+const due = Date.now() + Number(lifetime)
+const mark = (path, data) => {
+  fs.writeFileSync(path + '.tmp', JSON.stringify(data))
+  fs.renameSync(path + '.tmp', path)
+}
+if (kind === 'interrupt' || kind === 'leaf') {
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(signal, () => {
+      fs.appendFileSync(file + '.signals', kind + ' ' + signal + '\\n')
+      if (kind !== 'leaf' || process.env.HANDOFF_IGNORE !== signal) process.exit(0)
+    })
+  }
+}
+if (kind === 'leaf') {
+  if (process.env.HANDOFF_WAIT_RELEASE) {
+    const timer = setInterval(() => {
+      if (!fs.existsSync(file + '.release')) return
+      mark(file + '.late', {})
+      process.exit(0)
+    }, 25)
+    setTimeout(() => clearInterval(timer), Number(lifetime))
+  } else setTimeout(() => mark(file + '.late', {}), Number(lifetime))
+  mark(file + '.leaf', { pid: process.pid })
+} else if (kind === 'completed') {
+  mark(file, { pid: process.pid })
+  setTimeout(() => process.exit(91), Number(lifetime))
+} else {
+  const gated = kind === 'interrupt' || kind === 'retire'
+  const child = gated
+    ? spawn(process.execPath, [__filename, 'leaf', file, lifetime], { stdio: 'ignore' })
+    : spawn('sleep', [String(Number(lifetime) / 1000)], {
+      detached: kind === 'escape', stdio: ['ignore', kind === 'escape' ? 'inherit' : 'ignore', 'ignore'],
+    })
+  const arm = () => {
+    if (gated && !fs.existsSync(file + '.leaf')) setTimeout(arm, 25)
+    else {
+      mark(file, { pid: process.pid, child: child.pid, watchdog: process.ppid, due })
+      if (kind === 'retire') process.exit(0)
+    }
+  }
+  arm()
+  if (kind === 'sleep') child.on('exit', (code) => { if (code === 0) mark(file + '.late', {}) })
+  else setTimeout(() => {}, Number(lifetime))
+}
+`)
+const running = (pid) => {
+  const result = spawnSync('ps', ['-o', 'state=', '-p', String(pid)], { encoding: 'utf8' })
+  assert.ifError(result.error)
+  assert.equal(result.stderr, '')
+  const state = result.stdout.trim()
+  return Boolean(state && !state.startsWith('Z'))
+}
+const cleanup = (pid) => {
+  if (!pid || !running(pid)) return
+  try { process.kill(pid, 'SIGKILL') } catch (error) { if (error.code !== 'ESRCH') throw error }
+}
+const cleanupLimitMs = 15_000
+const waitFor = async (test, reason, deadline = performance.now() + 60_000) => {
+  while (performance.now() < deadline) {
+    if (test()) {
+      assert.ok(performance.now() <= deadline, reason)
+      return
+    }
+    await delay(25)
+  }
+  assert.fail(reason)
+}
+async function probeDriver(target, result, file, stubs, verify, { extra = [], commandTimeout = hangTimeoutMs } = {}) {
+  const [program, args, options] = target.driverArgs(result, [...extra, '--command-timeout-ms', String(commandTimeout)], stubs, { timeout: 60_000 })
+  const driver = spawn(program, args, { ...options, detached: true })
+  // Detached drivers don't receive the worker group's signal.
+  const forward = signal => driver.kill(signal)
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, forward)
+  let stdout = '', stderr = ''
+  driver.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk })
+  driver.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk })
+  driver.stdin.end()
+  const exitedAt = new Promise((resolve) => driver.once('exit', () => resolve(performance.now())))
+  const exited = new Promise((resolve) => driver.on('close', (status, signal) => resolve({ status, signal, stdout, stderr })))
+  let ready
+  try {
+    const limit = Date.now() + 30_000
+    while (!existsSync(file) && driver.exitCode === null && driver.signalCode === null && Date.now() < limit) await delay(25)
+    assert.ok(existsSync(file), `probe did not arm: ${file}\n${stderr}`)
+    ready = read(file)
+    return await verify({ ready, driver, exited, exitedAt })
+  } finally {
+    cleanup(ready?.child)
+    cleanup(ready?.pid)
+    if (driver.exitCode === null && driver.signalCode === null) cleanup(driver.pid)
+    await exited
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.off(signal, forward)
+  }
+}
+
+function killAtPublishedRead(target, result, extra, stubs = {}) {
+  const file = join(tmp, `post-publish-${target.n}`)
+  return probeDriver(target, result, file, {
+    ...stubs, STUB_GH_FAIL: 'after-publish:kill', HANDOFF_PROBE_FILE: file, HANDOFF_PROBE_MS: '60000',
+  }, async ({ ready, driver, exited }) => {
+    process.kill(driver.pid, 'SIGKILL')
+    const reply = await exited
+    await waitFor(() => !running(ready.pid), 'the post-publish read stopped')
+    return reply
+  }, { extra, commandTimeout: 60_000 })
+}
+const handAdded = '- [ ] added by hand after the interrupted publish'
+const realBash = execFileSync('sh', ['-c', 'command -v bash'], { env: baseEnv, encoding: 'utf8' }).trim()
+
+if (part === 'cycle') {
 // 0. A result that carries a real recorded Codex cycle: the shipped policy
 // (integration cap above 0), the real checker's reservation, the owner's
 // reserve and attach captures, then the handoff with --codex-state.
 const y = fixture({ policy: readFileSync(join(source, '.devflow.toml'), 'utf8') })
-const checker = join(integrate, 'check-codex-cloud-review.sh')
 const codexState = join(git(y.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'), 'integrate-codex/example/repo', `${y.PR}.json`)
 mkdirSync(join(codexState, '..'), { recursive: true })
 const stamp = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
@@ -566,7 +831,9 @@ const receiptedCycle = expect(y.drive(cycled, ['--codex-state', codexState, '--c
 assert.deepEqual([refs(receiptedCycle, 'record'), refs(receiptedCycle, 'review'), refs(receiptedCycle, 'receipt')], [['integrator-pass 1'], ['codex-cloud cycle 1'], ['integration-r1-integrator']])
 assert.deepEqual(y.effects(), { ...NONE, receipts: 1, edits: 1 })
 console.log('PASS: a result with a real recorded Codex cycle is receipted through --codex-state and reaches progress')
+}
 
+if (part === 'status') {
 // 0b. harmon-devkit#1787: declared bot status spans. Real versions of the
 // comment on harmon-devkit#2621; v8 -> v9 is the rewrite `gh pr ready` caused.
 {
@@ -634,14 +901,12 @@ console.log('PASS: a result with a real recorded Codex cycle is receipted throug
   }
 }
 console.log('PASS: a declared status rewrite holds through gate, driver and promotion; review content still counts; undeclared is unchanged')
+}
 
+if (part === 'f') {
 // 1. Stops that write nothing. Each row is one result or one live condition.
 const f = fixture()
 const stalled = f.result('collection-clean-stable-head')
-// Give ordinary subprocesses room on loaded runners. The finite stubs outlast
-// the driver's bound, but still exit on their own if a test removes the bound.
-const hangTimeoutMs = 10_000
-const stubExitMs = 2 * hangTimeoutMs
 const hungGitBin = join(tmp, 'hung-git')
 mkdirSync(hungGitBin)
 writeFileSync(join(hungGitBin, 'git'), `#!/usr/bin/env bash
@@ -733,113 +998,10 @@ for (const [label, stubs, expected, bound = true, target = f] of [
 }
 console.log('PASS: command timeouts retry without recording progress; a stalled publish names the stale lock')
 
-// Keep the test processes finite even if the driver's cleanup regresses.
-// Readiness markers prove the subprocesses were running before an interrupt.
-const treeBin = join(tmp, 'tree-bin')
-mkdirSync(treeBin)
-writeFileSync(join(treeBin, 'git'), `#!/usr/bin/env bash
-exec node "$HANDOFF_TREE" "$HANDOFF_PROBE_KIND" "$HANDOFF_PROBE_FILE" "$HANDOFF_PROBE_MS"
-`, { mode: 0o755 })
-const tree = join(tmp, 'command-tree.cjs')
-writeFileSync(tree, `
-const fs = require('node:fs')
-const { spawn } = require('node:child_process')
-const [kind, file, lifetime] = process.argv.slice(2)
-const due = Date.now() + Number(lifetime)
-const mark = (path, data) => {
-  fs.writeFileSync(path + '.tmp', JSON.stringify(data))
-  fs.renameSync(path + '.tmp', path)
-}
-if (kind === 'interrupt' || kind === 'leaf') {
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
-    process.on(signal, () => {
-      fs.appendFileSync(file + '.signals', kind + ' ' + signal + '\\n')
-      if (kind !== 'leaf' || process.env.HANDOFF_IGNORE !== signal) process.exit(0)
-    })
-  }
-}
-if (kind === 'leaf') {
-  if (process.env.HANDOFF_WAIT_RELEASE) {
-    const timer = setInterval(() => {
-      if (!fs.existsSync(file + '.release')) return
-      mark(file + '.late', {})
-      process.exit(0)
-    }, 25)
-    setTimeout(() => clearInterval(timer), Number(lifetime))
-  } else setTimeout(() => mark(file + '.late', {}), Number(lifetime))
-  mark(file + '.leaf', { pid: process.pid })
-} else if (kind === 'completed') {
-  mark(file, { pid: process.pid })
-  setTimeout(() => process.exit(91), Number(lifetime))
-} else {
-  const gated = kind === 'interrupt' || kind === 'retire'
-  const child = gated
-    ? spawn(process.execPath, [__filename, 'leaf', file, lifetime], { stdio: 'ignore' })
-    : spawn('sleep', [String(Number(lifetime) / 1000)], {
-      detached: kind === 'escape', stdio: ['ignore', kind === 'escape' ? 'inherit' : 'ignore', 'ignore'],
-    })
-  const arm = () => {
-    if (gated && !fs.existsSync(file + '.leaf')) setTimeout(arm, 25)
-    else {
-      mark(file, { pid: process.pid, child: child.pid, watchdog: process.ppid, due })
-      if (kind === 'retire') process.exit(0)
-    }
-  }
-  arm()
-  if (kind === 'sleep') child.on('exit', (code) => { if (code === 0) mark(file + '.late', {}) })
-  else setTimeout(() => {}, Number(lifetime))
-}
-`)
 const probeStubs = (kind, file, extra = {}) => ({
   PATH: `${treeBin}:${f.env.PATH}`, HANDOFF_TREE: tree, HANDOFF_PROBE_KIND: kind, HANDOFF_PROBE_FILE: file,
   HANDOFF_PROBE_MS: String(stubExitMs), ...extra,
 })
-const running = (pid) => {
-  const result = spawnSync('ps', ['-o', 'state=', '-p', String(pid)], { encoding: 'utf8' })
-  assert.ifError(result.error)
-  assert.equal(result.stderr, '')
-  const state = result.stdout.trim()
-  return Boolean(state && !state.startsWith('Z'))
-}
-const cleanup = (pid) => {
-  if (!pid || !running(pid)) return
-  try { process.kill(pid, 'SIGKILL') } catch (error) { if (error.code !== 'ESRCH') throw error }
-}
-const cleanupLimitMs = 15_000
-const waitFor = async (test, reason, deadline = performance.now() + 60_000) => {
-  while (performance.now() < deadline) {
-    if (test()) {
-      assert.ok(performance.now() <= deadline, reason)
-      return
-    }
-    await delay(25)
-  }
-  assert.fail(reason)
-}
-async function probeDriver(target, result, file, stubs, verify, { extra = [], commandTimeout = hangTimeoutMs } = {}) {
-  const [program, args, options] = target.driverArgs(result, [...extra, '--command-timeout-ms', String(commandTimeout)], stubs, { timeout: 60_000 })
-  const driver = spawn(program, args, { ...options, detached: true })
-  let stdout = '', stderr = ''
-  driver.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk })
-  driver.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk })
-  driver.stdin.end()
-  const exitedAt = new Promise((resolve) => driver.once('exit', () => resolve(performance.now())))
-  const exited = new Promise((resolve) => driver.on('close', (status, signal) => resolve({ status, signal, stdout, stderr })))
-  let ready
-  try {
-    const limit = Date.now() + 30_000
-    while (!existsSync(file) && driver.exitCode === null && driver.signalCode === null && Date.now() < limit) await delay(25)
-    assert.ok(existsSync(file), `probe did not arm: ${file}\n${stderr}`)
-    ready = read(file)
-    return await verify({ ready, driver, exited, exitedAt })
-  } finally {
-    cleanup(ready?.child)
-    cleanup(ready?.pid)
-    if (driver.exitCode === null && driver.signalCode === null) cleanup(driver.pid)
-    await exited
-  }
-}
-
 const pausedWatchdog = join(tmp, 'pause-watchdog-timers.mjs')
 writeFileSync(pausedWatchdog, `import { mock } from 'node:test'
 import { writeFileSync } from 'node:fs'
@@ -857,17 +1019,6 @@ if (process.argv[2] === '--watchdog') {
 `)
 const pauseWatchdogTimers = `--import=${pathToFileURL(pausedWatchdog).href}`
 
-function killAtPublishedRead(target, result, extra, stubs = {}) {
-  const file = join(tmp, `post-publish-${target.n}`)
-  return probeDriver(target, result, file, {
-    ...stubs, STUB_GH_FAIL: 'after-publish:kill', HANDOFF_PROBE_FILE: file, HANDOFF_PROBE_MS: '60000',
-  }, async ({ ready, driver, exited }) => {
-    process.kill(driver.pid, 'SIGKILL')
-    const reply = await exited
-    await waitFor(() => !running(ready.pid), 'the post-publish read stopped')
-    return reply
-  }, { extra, commandTimeout: 60_000 })
-}
 
 const delayedPublish = fixture()
 const lateResult = delayedPublish.result('collection-clean-stable-head')
@@ -1058,10 +1209,16 @@ const processRows = [
     }
   }],
 ]
+// Let direct superviseCommand probes retire their detached children, too.
+let interrupted
+const stop = signal => { interrupted = signal }
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, stop)
 for (const [label, verify] of processRows) {
   await verify()
+  if (interrupted) throw Error(interrupted)
   console.log(`PASS: ${label}`)
 }
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.off(signal, stop)
 
 const entryCalls = f.calls().length
 const pending = (predicate, change) => (r) => {
@@ -1248,7 +1405,9 @@ const replay = f.result('collection-clean-stable-head', { round: 2, patch: (r) =
 expect(f.drive(replay), 13, 'terminal-blocker', 'duplicate wakeup')
 assert.equal(f.effects().receipts, 2, 'a duplicate wakeup adds no pass')
 console.log('PASS: a duplicate wakeup hands off nothing; a later pass waits for the earlier adjudication; changed review activity is a blocker, never progress')
+}
 
+if (part === 'g') {
 // 3. Findings, with an interruption before and after each write. Every row
 // stops; the next row is the restart and must adopt what already landed.
 const g = fixture()
@@ -1307,7 +1466,9 @@ for (const [what, remove, restore] of [
 }
 expect(g.drive(findings), 0, 'progress', 'the record restored')
 console.log('PASS: a recorded receipt, adjudication or evidence comment that the live state no longer shows stops the handoff and redoes nothing')
+}
 
+if (part === 'restart') {
 // The published body is recorded the moment render publish reports it, before
 // any further read. A failed read right after the publish, or the driver dying
 // there, leaves an effect the restart adopts: progress, with one evidence
@@ -1332,10 +1493,8 @@ for (const how of ['fail', 'kill']) {
 }
 console.log('PASS: a failed read or a death right after a successful publish is adopted on restart, with one evidence comment and one body edit')
 
-const handAdded = '- [ ] added by hand after the interrupted publish'
 // Hold the publish command after the real renderer has finished, so SIGKILL
 // prevents the driver from recording success while preserving the completion.
-const realBash = execFileSync('sh', ['-c', 'command -v bash'], { env: baseEnv, encoding: 'utf8' }).trim()
 const renderBin = join(tmp, 'render-bin')
 mkdirSync(renderBin)
 writeFileSync(join(renderBin, 'bash'), `#!/bin/sh
@@ -1493,7 +1652,9 @@ for (const how of ['fail', 'kill']) {
   assert.equal(u.effects().edits, 1, `${how}: no second edit`)
 }
 console.log('PASS: a restart never adopts a body the publish merged over a foreign edit outside the managed sections')
+}
 
+if (part === 'evidence') {
 // A credential-shaped string quoted in a finding and in its adjudication is
 // redacted in the evidence comment, the JSON as well as the table, so the
 // publication scanner does not refuse the round.
@@ -1628,6 +1789,7 @@ console.log('PASS: a hand-written section and an invalid record stop before the 
 const usage = spawnSync('bash', [command], { encoding: 'utf8' })
 assert.equal(usage.status, 2); assert.equal(usage.stdout, ''); assert.match(usage.stderr, /usage: /)
 console.log('PASS: usage errors exit 2 without an outcome')
+}
 
 // ---------------------------------------------------------------------------
 // #1921: readiness, server-side catch-up, carry and promotion via promote.sh
@@ -1702,6 +1864,7 @@ const addBehindCatchup = (fx, { touch = 'other.txt', content = 'base update\n', 
   return { baseTip, catchupSha }
 }
 
+if (part === 'promotion') {
 // 4. Original reviewed head: readiness-gate -> promote.sh -> exit 20 (handoff-complete),
 // plus Ruling 3 check and AC1 head-mismatch refusal.
 {
@@ -1792,7 +1955,9 @@ for (const [label, policyText, opts] of [
   assert.match(resC.outcome.detail, /cycle/i)
 }
 console.log('PASS: non-identical catch-up (carry 17) and carry=fresh owe a cycle and never call promote.sh')
+}
 
+if (part === 'guard') {
 // 7. Ruling 1 & Ruling 2: never request a catch-up twice; foreign/unreadable state stops blocked.
 {
   // Ruling 1: configured PR-side finder state with a foreign run_id (or unreadable) stops blocked without update-branch.
@@ -1849,7 +2014,9 @@ console.log('PASS: non-identical catch-up (carry 17) and carry=fresh owe a cycle
   expect(r2b.drive(h2Clean, ['--promote']), 20, 'handoff-complete', 'new level head H2 is not blocked by unresolved catchup record on old head')
 }
 console.log('PASS: Ruling 2 catch-up request guard never requests update-branch twice on unmoved or moved head')
+}
 
+if (part === 'exits') {
 // 8. Interruptions before and after the ready mutation + promote.sh exit-code mapping (AC3 & AC4).
 {
   // Pre-ready refusal (claim:gemini on issue -> promote.sh exit 16 -> terminal-blocker, PR stays draft; then fixed -> exit 20).
@@ -1910,7 +2077,9 @@ exec "${realBash}" "$@"
   }
 }
 console.log('PASS: interruptions before/after ready and every promote.sh exit code (0, 10..17) map cleanly through stage-outcome')
+}
 
+if (part === 'rb') {
 // ---------------------------------------------------------------------------
 // #1921 challenge round 1 findings 1..9
 // ---------------------------------------------------------------------------
@@ -1964,7 +2133,9 @@ exec "${join(tmp, 'bin/gh')}" "$@"
   assert.equal(existsSync(join(rb.dir, 'drive-handoff.json')), false, 'nothing recorded when base retargeted after gate')
 }
 console.log('PASS: Finding 2 base retarget between gate and catch-up stops stale before recording or sending')
+}
 
+if (part === 'resume') {
 // 11. Finding 3: landed catch-up resumes after CI waiting (exit 11) and after crash before local fast-forward, on both checker-only and --result paths.
 {
   // 11a: checker-only path exits 11 while CI is pending on catchupSha, then identical re-run promotes after CI completes.
@@ -2033,7 +2204,9 @@ console.log('PASS: Finding 2 base retarget between gate and catch-up stops stale
   assert.equal(read(rrState).carry.attests_head, rrCatchup, 'carry completed on resumed --result path')
 }
 console.log('PASS: Finding 3 landed catch-up resumes across CI waiting, pre-ff crash, and --result re-run')
+}
 
+if (part === 'repair') {
 // 12. Finding 4: writeless update-branch refusals (e.g., exit 17) do not wedge subsequent re-runs.
 {
   const wl = fixture({ policy: shipToml })
@@ -2091,7 +2264,9 @@ console.log('PASS: Finding 6 failed carry authority capture repairs on re-run an
   assert.equal(ow.writeCount('ready'), 1)
 }
 console.log('PASS: Finding 7 non-required CI failure on catch-up head passes readiness gate and promotes')
+}
 
+if (part === 'timeout') {
 // 16. Finding 8: promote.sh timeout/signal reports exit 14 terminal-blocker (remote state unknown), never exit 12 retryable.
 {
   const stubTimeoutPromoteBin = join(tmp, 'stub-timeout-promote-bin')
@@ -2134,7 +2309,9 @@ console.log('PASS: Finding 8 promote.sh timeout maps to exit 14 terminal-blocker
   assert.equal(fsel.calls().filter((line) => line.includes('update-branch')).length, 0, 'no PUT sent when finder_selection state is unsettled')
 }
 console.log('PASS: Finding 9 finder_selection cycle states are passed to update-branch.sh')
+}
 
+if (part === 'carry') {
 // ---------------------------------------------------------------------------
 // #1921 challenge round 2 findings 1..6
 // ---------------------------------------------------------------------------
@@ -2197,7 +2374,9 @@ console.log('PASS: R2 Finding 2 --retry-catchup retries unresolved same-head req
   assert.match(preRes.outcome.next_action.reason, /findings|10/, 'stop reason names checker answer')
 }
 console.log('PASS: R2 Finding 3 final checker check stops on late finding with nothing recorded or sent')
+}
 
+if (part === 'sync') {
 // 21. R2 Finding 4 & 5 (Property D): separate --codex-repo-dir clone syncs even when lane.head === targetHead, and fetches refs/heads/<branch> despite a matching tag.
 {
   const sc = fixture({ policy: shipToml })
@@ -2261,7 +2440,9 @@ console.log('PASS: R2 Findings 4 and 5 sync checkouts idempotently and fetch ref
   expect(pg.drive(pgClean, ['--promote']), 2, 'terminal-blocker', 'failed required check at gate keeps stopping (2)')
 }
 console.log('PASS: R2 Finding 6 checks-pending reports waiting (11) while failed checks still stop (2)')
+}
 
+if (part === 'final') {
 // ---------------------------------------------------------------------------
 // #1921 challenge round 3 findings 1, 3, and 6
 // ---------------------------------------------------------------------------
@@ -2406,4 +2587,5 @@ console.log('PASS: R3 Finding 6 preserves unresolved catch-up across writeless -
   assert.equal(existsSync(join(ncStale.dir, 'drive-handoff.json')), false, 'unbound/stale run writes no handoff state')
 }
 console.log('PASS: #1405 noncanonical owned current and retained lanes publish and replay through drive-handoff; wrong destination and stale/unbound runs fail with zero side effects')
+}
 JS
