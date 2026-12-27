@@ -514,6 +514,67 @@ tasks:
       - test:lane-launch-and-waits
       - test:integrate-handoff
 
+  # CI only (#2601). Keep local scheduling flat above. test:verify-ci-parity
+  # checks that the three runners together cover each local dependency once.
+  test:project:skills:tooling:
+    deps:
+      - test:skills
+
+  # Start the four longest remaining groups together on a fresh runner.
+  test:project:skills:records:
+    deps:
+      - test:run-record
+      - test:integrate-handoff
+      - test:post-evidence
+      - test:record-pass
+
+  test:project:skills:support:
+    deps:
+      - test:ensure-missing-labels
+      - test:serverless-functions
+      - test:agents
+      - test:hygiene
+      - test:archive-hook
+      - test:triage-skill
+      - test:shared-issue-assets
+      - test:skill-index-lifecycle
+      - test:independence
+      - test:render-bundle
+      - test:confirm-answers
+      - test:fleet-report
+      - test:fleet-run
+      - test:verify-applied
+      - test:migrate-label-family
+      - test:integrator-receipt-auth
+      - test:dev-flow-exit
+      - test:directives
+      - test:inline-record
+      - test:plan-revise
+      - test:gate-runner
+      - test:slate-input
+      - test:status-board
+      - test:overlap-preview
+      - test:glyph-legend
+      - test:event-banner
+      - test:intake
+      - test:session-preflight
+      - test:devflow-conformance
+      - test:devflow-finders
+      - test:devflow-finder-models
+      - test:dev-flow-monitor
+      - test:provision-lane
+      - test:advance-to-integration
+      - test:render-dev-flow
+      - test:gate-guard
+      - test:retro-run-report
+      - test:lane-brief-template
+      - test:lane-brief-p3
+      - test:lane-fences
+      - test:lint-shell-robustness
+      - test:lane-watch
+      - test:settle-wait
+      - test:lane-launch-and-waits
+
   test:gate-guard:
     desc: Fixture corpus for the gate-weakening detector (offline)
     cmds:
