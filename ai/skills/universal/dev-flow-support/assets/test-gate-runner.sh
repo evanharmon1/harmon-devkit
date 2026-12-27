@@ -1814,6 +1814,8 @@ const write = fs.writeFileSync;
 fs.writeFileSync = (file, data, ...args) => {
   if (process.env.FAIL_WRITE && typeof data === "string" && data.includes('"peak_kb"')) {
     write(file, "{", ...args);
+    const path = typeof file === "number" ? fs.readlinkSync("/proc/self/fd/" + file) : file;
+    if (path.endsWith(".json")) throw new Error("partial write used the final name");
     throw new Error("short write");
   }
   return write(file, data, ...args);
@@ -1928,10 +1930,10 @@ pass "kills without readings preserve the reservation"
 machine 40000 0 65536 16
 history="$(cost_history partial)"
 measure_gate 0 run partial
-before="$(ls "$history")"
+before="$(ls -A "$history")"
 FAIL_WRITE=1 measure_gate 0 run partial
-said err "cost history unavailable" || fail "no failed-write warning"
-[ "$(ls "$history")" = "$before" ] || fail "failed write left a partial file"
+said err "cost history unavailable for partial: short write" || fail "failed write was not private: $(<"$tmp/err")"
+[ "$(ls -A "$history")" = "$before" ] || fail "failed write left a partial file"
 measure_gate 0 run partial
 jq -se 'length == 2 and all(.[]; .green)' "$history"/*.json >/dev/null || fail "failed write damaged good files"
 pass "partial write between two good readings leaves only good files"

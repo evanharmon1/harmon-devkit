@@ -31,7 +31,7 @@
 //   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot it runs in,
 //                            or `none`. A runner started inside does not wait.
 //   DEVFLOW_GATE_PROBE_ROOT  Tests only: the root that /proc and /sys are under.
-import { accessSync, closeSync, constants as fsConstants, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, homedir } from "node:os";
@@ -48,12 +48,12 @@ const USAGE =
   "       gate-runner.mjs reopen --record DIR";
 // The slot record is a contract between releases: runners of other
 // repositories, at other versions, share the directory. It states what the
-// gate's class needs, and every reader counts that against its own machine.
+// gate reserves, and every reader counts that against its own machine.
 // Decisions read `cores` and `memory_mb` only, and unknown keys are ignored.
 const FORMAT = 1;
 // The runner looks at, and deletes, nothing in `slots` but files named so.
 const SLOT_RE = /^[0-9a-f-]{36}\.slot\.json$/;
-// First estimates (spec § "Machine capacity").
+// First estimates (spec § "Machine capacity"). Measured cost is harmon-devkit#2315.
 const CLASSES = Object.freeze({
   light: Object.freeze({ cores: 1, memory_mb: 1024 }),
   medium: Object.freeze({ cores: 2, memory_mb: 3072 }),
@@ -168,9 +168,8 @@ function costRuns() {
   return Number(raw);
 }
 
-// Field 2 (comm) can contain spaces and parentheses. The remaining fields
-// start at 3 (state), followed by parent, group and session. 16/17 count
-// waited-for children, including the commands that task itself waited for.
+// Field 2 (comm) can contain spaces and parentheses. Start at field 3 (state).
+// Fields 16 and 17 include CPU ticks of children waited for by task.
 const fields = (text) => text.slice(text.lastIndexOf(")") + 2).split(" ");
 function memorySample(proc, leader) {
   const children = new Map(), members = new Set();
@@ -232,8 +231,7 @@ function gateCosts(gate, estimate, threshold) {
           && Number.isSafeInteger(run.samples) && run.samples >= 2 && typeof run.green === "boolean") runs.push(run);
       }
       const greens = runs.filter(run => run.green);
-      const ready = greens.length >= threshold;
-      const oldest = greens[Math.max(8, threshold) - 1];
+      const ready = greens.length >= threshold, oldest = greens[Math.max(8, threshold) - 1];
       const window = oldest ? runs.slice(0, runs.indexOf(oldest) + 1) : runs;
       const peak = Math.max(0, ...window.map(run => run.peak_kb));
       const memory_mb = Math.max(1024, ready ? estimate / 2 : estimate, Math.ceil(1.2 * peak / 1024));
@@ -270,10 +268,10 @@ function gateCosts(gate, estimate, threshold) {
       if (!reading || (signal && signal !== "SIGKILL") || stopSent || end?.outcome === "unknown") return;
       say(`${gate} peak ${reading.peak_kb} KiB, CPU ${reading.cpu_ms} ms over ${reading.samples} samples`);
       const time = Math.max(Date.now(), Number(basename(files()[0] ?? "0").slice(0, 13)) + 1);
-      const file = join(dir, `${time}-${randomUUID()}.json`);
-      const fd = openSync(file, "wx", 0o600);
-      try { writeFileSync(fd, JSON.stringify({ ...reading, green: exit === 0 })); }
-      catch (e) { remove(file); throw e; }
+      const file = join(dir, `${time}-${randomUUID()}.json`), temp = file + ".tmp";
+      const fd = openSync(temp, "wx", 0o600);
+      try { writeFileSync(fd, JSON.stringify({ ...reading, green: exit === 0 })); renameSync(temp, file); }
+      catch (e) { remove(temp); throw e; }
       finally { closeSync(fd); }
       files().slice(32).forEach(remove);
     } catch (e) { warn(e); }
@@ -430,14 +428,14 @@ function refusal(need, machine, ledger, first) {
   if (ledger.blocked.length > 0) return ["record", `a held slot record cannot be read: ${ledger.blocked.join(", ")}`];
   const held = (key) => ledger.held.reduce((sum, slot) => sum + slot[key], 0);
   // The ledger: the held slots plus this gate fit inside this machine. A
-  // dimension the class fills is taken whole, so such a gate runs alone.
+  // dimension the gate fills is taken whole, so such a gate runs alone.
   for (const [key, unit] of [["cores", "core(s)"], ["memory_mb", "MB"]]) {
     if (capacity[key] !== null && held(key) + Math.min(need[key], capacity[key]) > capacity[key]) {
       return ["slots", `${ledger.held.length} held slot(s) take ${held(key)} of ${capacity[key]} ${unit}`];
     }
   }
   // The live readings, which see work that took no slot. Each asks for what
-  // the class needs, but never for more than half of the machine: no machine
+  // the gate reserves, but never for more than half of the machine: no machine
   // is ever found all free. Every gate also takes off what all held slots
   // reserve, since gates that start together have not used that yet. A gate
   // that already uses what it reserved is counted twice then, on the safe side.
