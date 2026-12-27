@@ -592,8 +592,8 @@ on with the inline procedure.
 
    For an agent, apply the changed-path rule in `review/SKILL.md` to `base` and
    `head` before dispatch. Carry `support_dir`, `head` and `default` into the
-   dispatch shell. The reviewed checkout's own
-   `dev-flow-support/assets/stage-review.sh` starts `dev-flow-support/assets/finder-review.sh`
+   dispatch shell. Where the finder's runner publishes in envelope mode, run the reviewed
+   checkout's `dev-flow-support/assets/stage-review.sh`. It starts `dev-flow-support/assets/finder-review.sh`
    for local non-Codex finders. Set `stage` and `round` to the current pass,
    `finder` and `slot` to the selected and requested slugs, and `tier` as below.
 
@@ -605,15 +605,14 @@ on with the inline procedure.
 
    For a CLI finder use its role tier and pass `--model <model>` before
    `--envelope` when `policy.json` names no model for it or to override one.
-   For an agent use
-   the tier that `policy.json` resolves for it in `finder_models`. It
+   For an agent use the tier that `policy.json` resolves in `finder_models`. It
    runs only with the envelope flags. Its harness and prompt file come from the
    registry at the merge base, its model from that policy file. The agent runner
    prints the path under `<record>/candidates/` for the receipt. A line starting
    with `unavailable:` means no review ran.
-   Codex's envelope mode fails closed today (harmon-devkit#1365), so for every
-   Codex finder run the direct command without envelope flags, or use the
-   stage's task where it dispatches finders. In either case name the
+   For CLI finders that do not publish envelopes, including CodeRabbit and Codex
+   (harmon-devkit#1365), omit the envelope flags. Run the direct command or use
+   the stage's task where it dispatches finders. In either case name the
    finder and the run's policy: `task challenge -- --finder <finder> --policy
    <record>/policy.json` or `task review -- --finder <finder> --policy
    <record>/policy.json`. The bare task runs every finder of the stage, at the

@@ -40,6 +40,12 @@ tree and in a consumer's flattened `.claude/skills/` one:
   `validate-result-schemas.mjs`, `render-dev-flow.{sh,mjs}`,
   `dev-flow-exit.{sh,mjs}`) lives in `dev-flow-support/assets/`.
 
+  **Runner exception.** `dev-flow-support/assets/stage-review.sh` and
+  `dev-flow-support/assets/finder-review.sh` review their own checkout. Start the copy
+  in the checkout under review and run dispatch Git commands there. For these runners
+  only, set `support_dir` to that checkout's `dev-flow-support/assets` under whichever of
+  `ai/skills/universal/`, `.claude/skills/` or `.agents/skills/` holds the package.
+
 A missing sibling package is a blocker, not a fallback: vendor the `universal`
 category as a unit rather than resolving a runtime path some other way.
 
@@ -351,12 +357,9 @@ There is no retry for such a change. The runner refuses it too, but by then
 the changed runner decides. This comparison covers commits. The runner itself
 refuses a checkout off the captured head or with uncommitted or untracked files.
 
-**An `agent` finder always runs through its runner.** For this dispatch only,
-set `support_dir` to the same `dev-flow-support/assets` path under the root of the
-checkout under review. `dev-flow-support/assets/stage-review.sh` reviews its own checkout.
-Use the captured `head` and `default`, the run's `run_id` and `record_directory`,
-the current `stage` and `round`, and the policy's `tier`. Set `finder` to the
-selected slug and `slot` to the requested slug.
+**An `agent` finder always runs through its runner.** Use the captured `head` and
+`default`, the run's `run_id` and `record_directory`, the current `stage` and `round`,
+and the policy's `tier`. Set `finder` to the selected slug and `slot` to the requested slug.
 
 ```bash
 "$support_dir/stage-review.sh" "$stage" --finder "$finder" --policy "$record_directory/policy.json" \
