@@ -592,7 +592,7 @@ on with the inline procedure.
 
    For an agent, apply the changed-path rule in `review/SKILL.md` to `base` and
    `head` before dispatch. Carry `support_dir`, `head` and `default` into the
-   dispatch shell. The vendored
+   dispatch shell. The reviewed checkout's own
    `dev-flow-support/assets/stage-review.sh` starts `dev-flow-support/assets/finder-review.sh`
    for local non-Codex finders. Set `stage` and `round` to the current pass,
    `finder` and `slot` to the selected and requested slugs, and `tier` as below.

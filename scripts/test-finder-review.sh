@@ -1930,6 +1930,14 @@ envelope_finder() {
 epass="$erecord/passes/challenge-r1-copilot-adversarial.json"
 
 envelope_stub
+for required in validate-result-schemas.mjs schemas/result.challenger.schema.json; do
+    mv "$ework/$finder_assets/$required" "$tmp/missing"
+    rc=0
+    envelope_finder env >/dev/null 2>"$tmp/eerr" || rc=$?
+    mv "$tmp/missing" "$ework/$finder_assets/$required"
+    [ "$rc" -eq 2 ] && grep -Fq 'envelope mode needs the dev-flow-support package' "$tmp/eerr" &&
+        ! grep -Fq 'STUB-ARGV:' "$tmp/eerr" || fail "missing $required did not stop dispatch (rc $rc)"
+done
 out="$(envelope_finder env 2>"$tmp/eerr")" || fail "valid finder envelope failed: $(cat "$tmp/eerr")"
 [ "$out" = "$epass" ] || fail "stdout is not exactly the published path: $out"
 jq -e '.role == "challenger" and

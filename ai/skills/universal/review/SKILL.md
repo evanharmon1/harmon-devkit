@@ -344,19 +344,19 @@ Before starting any task or runner for an `agent` finder, look at the changed
 paths with `git diff --name-only <base>...<head>` using the captured commits.
 If the change touches `.devflow.toml`, `agent-registry.json`, `Taskfile.yml`, `taskfiles/`,
 the legacy paths `scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/`,
-or anything under `ai/skills/universal/dev-flow-support/`,
-`.claude/skills/dev-flow-support/` or `.agents/skills/dev-flow-support/`,
+or the support package (contents, directory or a link in its place) at
+`ai/skills/universal/dev-flow-support/`, `.claude/skills/dev-flow-support/` or `.agents/skills/dev-flow-support/`,
 the finder counts as unavailable, and the fallback rules above decide.
 There is no retry for such a change. The runner refuses it too, but by then
 the changed runner decides. This comparison covers commits. The runner itself
 refuses a checkout off the captured head or with uncommitted or untracked files.
 
-**An `agent` finder always runs through its runner.** After the check passes,
-invoke `dev-flow-support/assets/stage-review.sh` using the physical sibling
-path above. Carry `support_dir`, `head` and `default` into the dispatch shell.
-Bind `run_id` and `record_directory` from the run identity,
-`stage` and `round` from the active round, `finder` and `slot` to the selected
-and requested slugs respectively, and `tier` from policy.
+**An `agent` finder always runs through its runner.** For this dispatch only,
+set `support_dir` to the same `dev-flow-support/assets` path under the root of the
+checkout under review. `dev-flow-support/assets/stage-review.sh` reviews its own checkout.
+Use the captured `head` and `default`, the run's `run_id` and `record_directory`,
+the current `stage` and `round`, and the policy's `tier`. Set `finder` to the
+selected slug and `slot` to the requested slug.
 
 ```bash
 "$support_dir/stage-review.sh" "$stage" --finder "$finder" --policy "$record_directory/policy.json" \
