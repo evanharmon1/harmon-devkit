@@ -163,15 +163,18 @@ skills_aggregate() (
         "$@" bash -eo pipefail -c "$command" >/dev/null 2>&1
 )
 skills_aggregate success "$trusted" || fail 'trusted aggregate rejected successful jobs'
+skills_aggregate skipped "$inline" || fail 'fork aggregate rejected deliberate skips'
 for variable in TEST_SKILLS_RESULT TEST_SKILLS_RECORDS_RESULT TEST_SKILLS_SUPPORT_RESULT; do
     for result in failure cancelled skipped ''; do
         if skills_aggregate success "$trusted" "$variable=$result"; then
             fail "trusted aggregate accepted $variable=$result"
         fi
     done
-    if skills_aggregate skipped "$inline" "$variable=success"; then
-        fail "fork aggregate accepted $variable=success"
-    fi
+    for result in success failure cancelled ''; do
+        if skills_aggregate skipped "$inline" "$variable=$result"; then
+            fail "fork aggregate accepted $variable=$result"
+        fi
+    done
 done
 
 if fork_aggregate failure; then

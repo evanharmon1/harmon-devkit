@@ -88,6 +88,7 @@ class WorkflowWiring(unittest.TestCase):
         for name, part in PARTS.items():
             job = jobs[name]
             self.assertNotIn(name, trusted["env"]["DOCS_ONLY_JOBS"].split())
+            self.assertEqual(job, {**jobs["test-skills"], "steps": job["steps"]})
             self.assertEqual(job["steps"][:-1], jobs["test-skills"]["steps"][:-1])
             self.assertFalse({"needs", "strategy", "continue-on-error"}.intersection(job))
             self.assertEqual(job["if"], jobs["check"]["if"])
