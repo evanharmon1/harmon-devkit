@@ -337,7 +337,7 @@ implement_flat="$(tr '\n' ' ' <ai/skills/universal/implement/SKILL.md | tr -s '[
 for text in 'role agents assemble the pass for every `labelled-text` finder' \
     '`task challenge -- --finder <finder> --policy <record>/policy.json` or `task review -- --finder <finder> --policy <record>/policy.json`' \
     'It runs only with the envelope flags.' 'run the preflight in `review/SKILL.md` before starting any task or runner' \
-    'take the one line that names a file under `<record>/candidates/`, or call `"$support_dir/stage-review.sh"` directly, which prints only the path' \
+    'The agent runner prints the path under `<record>/candidates/` for the receipt.' \
     "name the finder and the run's policy: \`task challenge -- --finder <finder> --policy <record>/policy.json\` or \`task review -- --finder <finder> --policy <record>/policy.json\`. The bare task" \
     'a lane never receipts or adjudicates its own'; do
     case "$implement_flat" in
@@ -353,7 +353,11 @@ grep -q 'git .*diff' "$tmp/preflight" || fail 'missing pre-dispatch comparison'
     cd "$tmp/subject"
     git config user.email fixture@example.invalid
     git config user.name Fixture
-    git commit -qm base --allow-empty
+    export support_dir="$PWD/.claude/skills/dev-flow-support/assets"
+    mkdir -p "$support_dir" "$tmp/outside/review" "$tmp/outside/dev-flow-support/assets"
+    ln -s "$tmp/outside/review" "$PWD/.claude/skills/review"
+    git add -f .claude/skills/review
+    git commit -qm base
     base="$(git rev-parse HEAD)"
     for path in unrelated scripts/{stage,finder}-review.sh scripts/lib/finder-policy.sh \
         {ai/skills/universal,.claude/skills,.agents/skills}/dev-flow-support/assets/{stage-review.sh,finder-review.sh,lib/review-scope.sh}; do
@@ -373,8 +377,12 @@ grep -q 'git .*diff' "$tmp/preflight" || fail 'missing pre-dispatch comparison'
         fi
         base="$head"
     done
+    redirected="$(cd .claude/skills/review && pwd -P)/../dev-flow-support/assets"
+    if support_dir="$redirected" base="$base" head="$head" bash -u "$tmp/preflight"; then
+        fail 'preflight trusted a skill link to a different package'
+    fi
     touch dirty
-    if base="$base" head="$head" bash "$tmp/preflight"; then fail 'dirty subject passed preflight'; fi
+    if base="$base" head="$head" bash -u "$tmp/preflight"; then fail 'dirty subject passed preflight'; fi
 )
 for doc in "$skill" ai/skills/universal/implement/SKILL.md; do
     for phrase in 'dev-flow-support/assets/finder-review.sh' 'dev-flow-support/assets/stage-review.sh' \
@@ -382,9 +390,21 @@ for doc in "$skill" ai/skills/universal/implement/SKILL.md; do
         grep -qF "$phrase" "$doc" || fail "$doc lacks $phrase"
     done
 done
-rc=0
-git -C "$source_root" grep -nE 'scripts/(stage|finder)-review\.sh' -- 'ai/skills/**/SKILL.md' 'ai/agents/*.md' || rc=$?
-[ "$rc" -eq 1 ] || fail 'could not rule out obsolete runner paths in skills or agents'
+# The protected Codex instructions describe the old pair in one line of
+# prose. Its exact twin is data, and test-finder-review checks its bytes.
+check_runner_docs() {
+    local hits rc=0
+    hits="$(git -C "$1" grep -E 'scripts/(stage|finder)-review\.sh' -- \
+        ':(glob)ai/skills/**/*.md' ':(glob)ai/agents/**/*.md')" || rc=$?
+    [ "$rc" -eq 1 ] || {
+        [ "$rc" -eq 0 ] && [ "$hits" = 'ai/skills/universal/dev-flow-support/assets/lib/review-instructions/README.md:`scripts/codex-review.sh` and `scripts/finder-review.sh` — and the severity' ]
+    }
+}
+check_runner_docs "$source_root" || fail 'could not rule out obsolete runner paths in skills or agents'
+mkdir -p "$tmp/subject/ai/skills/example/assets"
+printf 'Run `scripts/stage-review.sh`.\n' >"$tmp/subject/ai/skills/example/assets/brief.md"
+git -C "$tmp/subject" add -f ai/skills/example/assets/brief.md
+if check_runner_docs "$tmp/subject"; then fail 'obsolete path in brief escaped detection'; fi
 dev_flow_support_skill="ai/skills/universal/dev-flow-support/SKILL.md"
 grep -Fq 'Resolving the assets from an agent file' "$dev_flow_support_skill" ||
     fail "dev-flow-support skill is missing the agent-file asset resolution section"

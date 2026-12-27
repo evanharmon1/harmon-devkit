@@ -19,7 +19,8 @@ tree and in a consumer's flattened `.claude/skills/` one:
 
 - `assets/<name>` — this skill's own asset, i.e. `${CLAUDE_SKILL_DIR}/assets/<name>`.
 - `<package>/assets/<name>` — a sibling package's asset. **Resolve
-  `${CLAUDE_SKILL_DIR}` physically first**, then append:
+  `${CLAUDE_SKILL_DIR}` physically first** (set it to the installed review
+  directory on other harnesses), then append:
 
   ```sh
   skill_dir="$(cd "${CLAUDE_SKILL_DIR}" && pwd -P)"
@@ -336,8 +337,12 @@ harmon-devkit#1365 delivers a schema-enforcing, approval-never path.
 runner. Before starting any task or runner for it, use the trusted skill's
 instructions from the repository root. Compare the captured merge base and
 head, including the whole `dev-flow-support` package at every supported root,
-the legacy runners and their libraries. In this check, `base` and `head` are
-the captured commit IDs. Require a clean checkout of that head.
+the legacy runners and their libraries. Set `default` to the verified default
+branch ref. Capture both commits once per round and verify them against the run.
+
+```bash
+head="$(git rev-parse --verify HEAD)" && base="$(git --no-replace-objects merge-base "$default" "$head")" || exit 2
+```
 
 ```bash
 # Agent finder preflight
@@ -346,7 +351,12 @@ test "$(git rev-parse --verify HEAD)" = "$head" &&
   test -z "$changes" &&
   git --no-replace-objects diff --quiet --no-ext-diff --no-renames --ignore-submodules=none "$base" "$head" -- \
     .devflow.toml agent-registry.json Taskfile.yml taskfiles scripts/lib scripts/{stage,finder}-review.sh \
-    ai/skills/universal/dev-flow-support .claude/skills/dev-flow-support .agents/skills/dev-flow-support
+    ai/skills/universal/dev-flow-support .claude/skills/dev-flow-support .agents/skills/dev-flow-support &&
+  root="$(git rev-parse --show-toplevel)" && support_dir="$(cd "$support_dir" && pwd -P)" &&
+  case "$support_dir" in
+    "$root/ai/skills/universal/dev-flow-support/assets"|"$root/.claude/skills/dev-flow-support/assets"|"$root/.agents/skills/dev-flow-support/assets") true ;;
+    *) false ;;
+  esac
 ```
 
 If the check fails or cannot complete, the finder counts as unavailable,
@@ -357,14 +367,17 @@ untracked files.
 
 **An `agent` finder always runs through its runner.** After the check passes,
 invoke `dev-flow-support/assets/stage-review.sh` using the physical sibling
-path above. This also works in a consumer without stage tasks. For a CLI
-finder use the same command with its own flags.
+path above. Bind `run_id` and `record_directory` from the run identity,
+`stage` and `round` from the active round, `finder` and `slot` to the selected
+and requested slugs respectively, and `tier` from policy.
 
 ```bash
-"$support_dir/stage-review.sh" "$stage" --finder "$slug" --policy "$record/policy.json" "${envelope_flags[@]}"
+"$support_dir/stage-review.sh" "$stage" --finder "$finder" --policy "$record_directory/policy.json" \
+  --envelope --run-id "$run_id" --head "$head" --stage "$stage" --round "$round" \
+  --slot "$slot" --tier "$tier" --record-dir "$record_directory" --base "$default"
 ```
 
-For an agent, supply all the envelope flags above. Its `--tier` is the tier that `policy.json`
+Its `--tier` is the tier that `policy.json`
 `finder_models` resolves for that finder, which may be below the role's. It
 runs only with the envelope flags. The runner takes the finder's harness,
 family and prompt file from the registry at the merge base, never from the

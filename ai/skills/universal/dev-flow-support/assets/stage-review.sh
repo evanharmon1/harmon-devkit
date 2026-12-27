@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# stage-review.sh — run a confidence stage's finders: what `task challenge`
-# and `task review` do (harmon-devkit#942, specs/dev-flow-v3.md § "Finders").
+# Run the challenge or review finders (harmon-devkit#942, specs/dev-flow-v3.md § "Finders").
 #
 # Usage:
 #   stage-review.sh <challenge|review> [--finder <slug>]... [--focus <text>]
@@ -145,12 +144,13 @@ done
 # has no preview at all, so under this dispatcher it would either report a
 # review that never happened or run one that was asked not to. Refuse both.
 if [ "${FINDER_REVIEW_DRY_RUN:-}" = 1 ]; then
-    die "FINDER_REVIEW_DRY_RUN=1 asks for a preview, which is not a review: nothing ran. Preview one finder with its own task (e.g. FINDER_REVIEW_DRY_RUN=1 task ${MODE}:copilot)"
+    die "FINDER_REVIEW_DRY_RUN=1 asks for a preview, which is not a review: nothing ran. For a Copilot preview, run finder-review.sh ${MODE} copilot directly with that setting."
 fi
 command -v jq >/dev/null 2>&1 || die "jq is required"
 
 # Git runs against the reviewed checkout: --repo-root's, else this one.
 code_root="$(git -C "$script_dir" rev-parse --show-toplevel)" || die "the stage runner must be installed in a Git worktree"
+code_root="$(cd "$code_root" && pwd -P)" || die "cannot resolve the stage runner's worktree"
 codex_runner="$code_root/scripts/codex-review.sh"
 repo="${repo_root:-$code_root}"
 repo="$(cd "$repo" && pwd -P)" || die "--repo-root is not a directory: $repo_root"
@@ -238,7 +238,7 @@ if [ -z "$policy_file" ]; then
     elif ! show_at .devflow.toml "$scratch/devflow.toml"; then
         no_policy "no .devflow.toml at $short"
     elif ! command -v node >/dev/null 2>&1; then
-        die "node is required to resolve the ${MODE} finders from .devflow.toml (or run the finder's own task, e.g. task ${MODE}:codex)"
+        die "node is required to resolve the ${MODE} finders from .devflow.toml"
     else
         mkdir -p "$scratch/reader/lib"
         for candidate in scripts/devflow-policy.mjs \

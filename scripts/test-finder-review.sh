@@ -47,11 +47,20 @@ install_finder() {
 python3 - scripts/lib "$finder_assets/lib" "$tmp" <<'PY'
 from pathlib import Path
 from shlex import quote
+import re
 import shutil
 import sys
 
 source, package, tmp = map(Path, sys.argv[1:])
-libraries = {"review-scope.sh", "finder-policy.sh", "readonly-sandbox.sh"}
+runners = [source.parent / "codex-review.sh", package.parent / "stage-review.sh", package.parent / "finder-review.sh"]
+imports = re.compile(r'^\s*(?:\.|source)\s+"\$script_dir/lib/([^"]+\.sh)"', re.M)
+
+
+def dependencies(paths):
+    return {name for path in paths for name in imports.findall(path.read_text())}
+
+
+libraries = dependencies(runners)
 
 
 def files(root):
@@ -69,7 +78,8 @@ def differences(left, right):
             if not a.exists() and name not in libraries:
                 repair = f"git rm -- {quote(str(b))}"
             else:
-                repair = f"cp -p {quote(str(a))} {quote(str(b))}"
+                src, dst = (a, b) if a.exists() else (b, a)
+                repair = f"cp -p {quote(str(src))} {quote(str(dst))}"
             yield f"Review library mismatch: {name}. Refresh with {repair}"
 
 
@@ -81,6 +91,10 @@ fixture = tmp / "twins"
 shutil.copytree(package / "review-instructions", fixture / "review-instructions")
 for name in libraries:
     shutil.copy2(package / name, fixture / name)
+extra = tmp / "extra-runner.sh"
+extra.write_text('. "$script_dir/lib/fourth.sh"\n')
+(fixture / "fourth.sh").touch()
+libraries = dependencies([*runners, extra])
 (fixture / "review-scope.sh").write_bytes(b"changed")
 (fixture / "review-instructions/review.txt").unlink()
 (fixture / "review-instructions/extra.txt").touch()
@@ -88,7 +102,7 @@ sandbox = fixture / "readonly-sandbox.sh"
 sandbox.chmod(sandbox.stat().st_mode ^ 0o100)
 for left, right in [(source, fixture), (fixture, source)]:
     found = list(differences(left, right))
-    for name in ["review-scope.sh", "review-instructions/review.txt", "review-instructions/extra.txt", "readonly-sandbox.sh"]:
+    for name in ["fourth.sh", "review-scope.sh", "review-instructions/review.txt", "review-instructions/extra.txt", "readonly-sandbox.sh"]:
         if not any(f"mismatch: {name}. Refresh with " in error for error in found):
             sys.exit(f"Missed review library drift in {name}")
 PY

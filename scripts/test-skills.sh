@@ -9970,11 +9970,23 @@ done
         --rigor deep --add-finder challenge:gemini-low --json >"$record/policy.json" || [ "$?" -eq 3 ]
     "$support/stage-review.sh" challenge --finder copilot-adversarial --base main >"$record/copilot.out"
     grep -qx synced-copilot "$record/copilot.out"
-    candidate="$("$support/stage-review.sh" challenge --finder gemini-low --policy "$record/policy.json" \
-        --envelope --run-id run-2607 --head "$head" --stage challenge --round 1 --slot gemini-low \
-        --tier standard --record-dir "$record" --base main)"
-    [ "$(dirname "$candidate")" = "$record/candidates" ]
-    jq -e --arg head "$head" '.payload.reviewed_head == $head and .payload.finder == "gemini-low"' "$candidate" >/dev/null
+    # Run each published command literally, including its physical sibling
+    # lookup and commit capture. Both skills use the review preflight.
+    for name in review implement; do
+        doc="$AC5_SKILLS/$name/SKILL.md"
+        script="$TMPROOT/$name-dispatch"
+        {
+            sed -n '/^ *skill_dir="$(cd "${CLAUDE_SKILL_DIR}"/p; /^ *support_dir="\$skill_dir\/\.\.\/dev-flow-support\/assets"/p; /^ *head="$(git rev-parse --verify HEAD)/p' "$doc"
+            sed -n '/^# Agent finder preflight$/,/^```$/p' "$AC5_SKILLS/review/SKILL.md" | sed '$d'
+            printf 'test "$base" = "$(git rev-parse main)"\n'
+            sed -n '/^ *"\$support_dir\/stage-review.sh" "\$stage"/,/^ *```$/p' "$doc" | sed '$d'
+        } >"$script"
+        candidate="$(CLAUDE_SKILL_DIR="$AC5_SKILLS/$name" default=main stage=challenge round=1 \
+            finder=gemini-low slot=gemini-low tier=standard run_id=run-2607 record_directory="$record" \
+            bash -eu "$script")"
+        [ "$(dirname "$candidate")" = "$record/candidates" ]
+        jq -e --arg head "$head" '.payload.reviewed_head == $head and .payload.finder == "gemini-low"' "$candidate" >/dev/null
+    done
 )
 ok "synced stage and finder runners produce CLI output and an agent candidate without root scripts"
 

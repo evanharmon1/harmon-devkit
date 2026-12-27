@@ -580,35 +580,35 @@ on with the inline procedure.
    each with `--exit` naming how the stage being left ended (the claim, the
    commit, `VERIFY-EXIT=0`). Their `entered_at` is the time of this write,
    not of the work; the exits carry the facts.
-3. **One pass per configured finder slot, per round.** Capture the head first.
-   For a finder of kind `agent`, run the preflight in `review/SKILL.md` before
-   starting any task or runner. If it makes the finder unavailable, go straight
-   to the fallback rules there. Resolve this skill's directory physically with
-   `skill_dir="$(cd "${CLAUDE_SKILL_DIR}" && pwd -P)"` (substitute the installed
-   implement directory on other harnesses), then set
-   `support_dir="$skill_dir/../dev-flow-support/assets"`. Use the vendored
-   `dev-flow-support/assets/stage-review.sh` directly where tasks do not dispatch
-   finders. It starts `dev-flow-support/assets/finder-review.sh` for non-Codex
-   local finders. For example, to publish a CLI or agent envelope, run
+3. **One pass per configured finder slot, per round.** Use step 3's `default`
+   and the reservation's `run_id` and `record_directory`. Set `CLAUDE_SKILL_DIR`
+   to the installed implement directory on other harnesses. Capture once per round.
 
    ```sh
-   "$support_dir/stage-review.sh" "$stage" --finder "$finder" --policy "$record/policy.json" \
+   skill_dir="$(cd "${CLAUDE_SKILL_DIR}" && pwd -P)"
+   support_dir="$skill_dir/../dev-flow-support/assets"
+   head="$(git rev-parse --verify HEAD)" && base="$(git --no-replace-objects merge-base "$default" "$head")" || exit 2
+   ```
+
+   For an agent, run the preflight in `review/SKILL.md` before starting any task
+   or runner. On refusal follow its fallback rules. The vendored
+   `dev-flow-support/assets/stage-review.sh` starts `dev-flow-support/assets/finder-review.sh`
+   for local non-Codex finders. Set `stage` and `round` to the current pass,
+   `finder` and `slot` to the selected and requested slugs, and `tier` as below.
+
+   ```sh
+   "$support_dir/stage-review.sh" "$stage" --finder "$finder" --policy "$record_directory/policy.json" \
      --envelope --run-id "$run_id" --head "$head" --stage "$stage" --round "$round" \
-     --slot "$slot" --tier "$tier" --record-dir "$record" --base "$default_branch"
+     --slot "$slot" --tier "$tier" --record-dir "$record_directory" --base "$default"
    ```
 
    For a CLI finder use its role tier and pass the resolved `--model <model>`
    before `--envelope` when overriding the projection. For an agent use
    the tier that `policy.json` resolves for it in `finder_models`. It
    runs only with the envelope flags. Its harness and prompt file come from the
-   registry at the merge base, its model from that policy file. It prints a file
-   under `<record>/candidates/`, which the receipt publishes, so a refused one
-   does not occupy the slot; the other runners still write into `passes/`
-   directly. The task command prints Task's own lines and the runner's messages
-   around that path: take the one line that names a file under
-   `<record>/candidates/`, or call `"$support_dir/stage-review.sh"` directly, which
-   prints only the path. A line that starts with `unavailable:` means that no
-   review ran.
+   registry at the merge base, its model from that policy file. The agent runner
+   prints the path under `<record>/candidates/` for the receipt. A line starting
+   with `unavailable:` means no review ran.
    Codex's envelope mode fails closed today (harmon-devkit#1365), so for every
    Codex finder run the direct command without envelope flags, or use the
    stage's task where it dispatches finders. In either case name the

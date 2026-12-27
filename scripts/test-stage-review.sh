@@ -462,6 +462,22 @@ for mode in review challenge; do
     done
 done
 
+# Exercise the logical spelling even on Git versions that canonicalize it.
+ln -s "$work" "$tmp/linked"
+mkdir "$tmp/logical-bin"
+cat >"$tmp/logical-bin/git" <<'GIT'
+#!/usr/bin/env bash
+if [ "$1" = -C ] && [ "${3:-} ${4:-}" = 'rev-parse --show-toplevel' ]; then
+    echo "$LINKED_ROOT"
+    exit 0
+fi
+exec "$REAL_GIT" "$@"
+GIT
+chmod +x "$tmp/logical-bin/git"
+real_git="$(command -v git)"
+REAL_GIT="$real_git" LINKED_ROOT="$tmp/linked" PATH="$tmp/logical-bin:$PATH" dispatch "$tmp/linked" challenge
+[ "$rc" = 0 ] && grep -qF -- '[--finder-registry]' "$log" || fail "linked DevKit lost registry binding: $out"
+
 echo "==> a flattened installation speaks the template Codex interface"
 consumer="$tmp/consumer with spaces"
 make_fixture "$consumer"
