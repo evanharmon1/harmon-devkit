@@ -3216,7 +3216,7 @@ fi
 sd_mbrepo="$scratch/sd-mbrepo"
 rm -rf "$sd_mbrepo"
 make_repo "$sd_mbrepo" "$support/devflow-policy.mjs"
-cp "$support"/lib/* "$sd_mbrepo/scripts/lib/"
+cp -R "$support"/lib/* "$sd_mbrepo/scripts/lib/"
 (
     export GIT_CONFIG_GLOBAL="$scratch/gitconfig" GIT_CONFIG_NOSYSTEM=1
     cd "$sd_mbrepo"
