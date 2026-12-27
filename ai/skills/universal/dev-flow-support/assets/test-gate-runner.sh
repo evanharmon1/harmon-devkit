@@ -380,6 +380,21 @@ status_of() {
 status_json() {
     status_of --json
 }
+
+expect_slate_one() {
+    local limit=$1 read_no snapshot
+    for ((read_no = 1; read_no <= limit; read_no++)); do
+        snapshot="$(status_json 2>&1)" || fail "status failed: $snapshot"
+        if ! jq -se 'length == 1 and (.[0] | has("slots") and .slots == null)' <<<"$snapshot" >/dev/null; then
+            jq -se 'length == 1 and (.[0].slots.held | length == 1 and .[0].slate == "one")' <<<"$snapshot" >/dev/null ||
+                fail "status does not show the slate of the held slot: $snapshot"
+            return 0
+        fi
+        [ "$read_no" -lt "$limit" ] || fail "admission lock stayed taken for $limit status reads"
+        sleep 0.1
+    done
+}
+
 status_text() {
     status_of
 }
@@ -2155,6 +2170,43 @@ r="$(record run-a ceiling=1)"
 STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch holder run verify --record "$r" --poll 0.1
 holder=$launched
 wait_for "the slate's one gate to start" entered 1
+(
+    export DEVFLOW_GATE_DIR="$gates"
+    exec 9<"$gates/admission.lock"
+    flock -n 9
+    if (expect_slate_one 3) 2>"$tmp/locked.err"; then
+        fail "status succeeded with the admission lock held"
+    fi
+    said locked.err "admission lock stayed taken for 3 status reads" || fail "unexpected failure: $(<"$tmp/locked.err")"
+
+    # Unlock only after the first real status has observed contention.
+    status_json() {
+        status_of --json || return 1
+        echo read >>"$tmp/status.reads"
+        flock -u 9
+    }
+    expect_slate_one 2
+    [ "$(wc -l <"$tmp/status.reads")" -eq 2 ] || fail "status did not retry after the lock was released"
+)
+(
+    status_json() {
+        echo read >>"$tmp/status.reads"
+        echo "$answer"
+        [ "$answer" != "$failed" ]
+    }
+    failed='{"slots":{"held":[{"slate":"one"}]}}'
+    for answer in '{"slots":{"held":[{"slate":"two"}]}}' '{"slots":{"held":[{}]}}' '{"slots":[]}' '{}' 'invalid' "$failed"; do
+        : >"$tmp/status.reads"
+        if (expect_slate_one 2) 2>"$tmp/slate.err"; then
+            fail "accepted status: $answer"
+        fi
+        reason="status does not show the slate of the held slot"
+        [ "$answer" != "$failed" ] || reason="status failed"
+        said slate.err "$reason: $answer" || fail "unexpected failure: $(<"$tmp/slate.err")"
+        [ "$(wc -l <"$tmp/status.reads")" -eq 1 ] || fail "asked again after status showed: $answer"
+    done
+)
+pass "only a null slots reading retries, until the admission lock clears or the limit is reached"
 DEVFLOW_GATE_DIR="$gates" launch held run verify --record "$(for_issue 8 "$r")" --wait-max 3600 --poll 0.1
 held=$launched
 wait_for "the second gate of the slate to be held" said held.err "waiting for room to run verify (heavy): the ceiling of slate one: 1 of 1 full gate(s) running"
@@ -2165,8 +2217,9 @@ cp "$hold" "$tmp/hold.first"
 issue_status "$(for_issue 8 "$r")" | jq -e --slurpfile hold "$hold" '.state == "available" and .hold.expired == false and .hold.deadline_at == $hold[0].deadline_at and
     (.reason | endswith("; attempt 1 is asked for, and its hold runs until " + $hold[0].deadline_at))' >/dev/null ||
     fail "status does not report the open hold with its deadline: $(issue_status "$(for_issue 8 "$r")")"
-# The machine's status names the gate that holds the slate's place.
-DEVFLOW_GATE_DIR="$gates" status_json | jq -e '.slots.held | length == 1 and .[0].slate == "one"' >/dev/null || fail "status does not show the slate of the held slot"
+# The waiting gate takes the admission lock at each poll. Status reports
+# null slots if it meets that lock while the gate is deciding.
+DEVFLOW_GATE_DIR="$gates" expect_slate_one 50
 # The waiting runner is stopped; a retry with a longer wait, on a new head,
 # reads the same deadline.
 kill -TERM "$held"
