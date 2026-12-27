@@ -1635,7 +1635,7 @@ while true; do
                         pane_available=1
                     else
                         observation_record_failure "$lane:HERDR-VISIBLE" "$lane" \
-                            "Herdr visible-pane observation failed for lane $lane" ||
+                            "Herdr visible-pane observation failed for lane $lane" || [ -n "$pane_id" ] ||
                             {
                                 observation_failed "Herdr visible-pane observation failed for lane $lane"
                                 active_specs=$((active_specs - 1))
@@ -1675,7 +1675,7 @@ while true; do
                         fi
                     else
                         observation_record_failure "$lane:HERDR-EXPLAIN" "$lane" \
-                            "Herdr agent-state explanation failed for lane $lane" ||
+                            "Herdr agent-state explanation failed for lane $lane" || [ -n "$pane_id" ] ||
                             {
                                 observation_failed "Herdr agent-state explanation failed for lane $lane"
                                 active_specs=$((active_specs - 1))
@@ -1745,7 +1745,7 @@ while true; do
                         [ -z "$sentinel" ] || pane_only=1
                     else
                         observation_record_failure "$lane:HERDR-RECENT" "$lane" \
-                            "Herdr recent-pane observation failed for lane $lane" ||
+                            "Herdr recent-pane observation failed for lane $lane" || [ -n "$pane_id" ] ||
                             {
                                 observation_failed "Herdr recent-pane observation failed for lane $lane"
                                 active_specs=$((active_specs - 1))

@@ -1161,6 +1161,48 @@ checkPane('one failed list, backoff, then recovery', () => {
 })
 const stamp = minute => Date.parse(atMinute(minute)) / 1000
 const snapshot = minute => readFileSync(join(cardPanes, 'state-' + stamp(minute)), 'utf8')
+// Keep a blocked lane's PR under observation through each kind of Herdr read failure.
+const savedHerdr = readFileSync(join(cardBin, 'herdr'), 'utf8')
+const savedGh = readFileSync(join(cardBin, 'gh'), 'utf8')
+const nextHead = 'b'.repeat(40)
+for (const [endpoint, operation] of [['VISIBLE', 'visible'], ['EXPLAIN', 'explain'], ['RECENT', 'recent-unwrapped']]) {
+  checkPane('bound lane survives ' + endpoint + ' failure', () => {
+    save(join(cardPanes, 'clock'), String(stamp(12)))
+    save(join(cardPanes, 'list'), { result: { agents: [promptAgent] } })
+    save(join(cardPanes, 'draft'), 'true')
+    executable('herdr', `if [ "\${5:-$2}" = '${operation}' ] && [ "$(cat '${cardPanes}/clock')" -lt ${stamp(24)} ]; then exit 1; fi
+${savedHerdr}`)
+    executable('gh', `if [ "$(cat '${cardPanes}/clock')" = ${stamp(12)} ]; then
+${previousGh}
+else
+${previousGh.replaceAll(cardRepo.baseHead, nextHead)}
+fi`)
+    executable('sleep', `cd '${cardPanes}'
+if [ "$(cat clock)" = ${stamp(12)} ]; then
+  echo ${stamp(23)} > clock
+else
+  cp '${stateFile}' state-${stamp(23)}
+  echo ${stamp(24)} > clock
+fi`)
+    const run = spawnSync('bash', [initial.watcher.executable, '--iterations', '3', '--state-file', stateFile,
+      '--registry', join(cardRepo.repo, 'agent-registry.json'), '--pane', 'lane-702=w1:p702', '--pr', 'lane-702=809',
+      '2099-01-01T00:00:00Z', specOf('prompted')],
+      { cwd: tools, encoding: 'utf8', env: { ...process.env, PATH: cardBin + ':' + process.env.PATH } })
+    assert.equal(run.status, 0, run.stderr + run.stdout)
+    assert.ok(run.stdout.includes('PR-WATCHING herdr-prompted: acme/cards#809 head=' + cardRepo.baseHead.slice(0, 8)))
+    assert.equal(run.stdout.match(/^OBSERVATION-DEGRADED herdr-prompted: Herdr /gm)?.length, 1)
+    assert.match(run.stdout, /PR-WATCHING herdr-prompted: acme\/cards#809 head=bbbbbbbb draft=true/)
+    const expired = snapshot(23)
+    const episode = 'DEGRADE\therdr-prompted:HERDR-' + endpoint + '\t'
+    assert.ok(expired.includes(episode))
+    assert.match(expired, /^ATTEMPT\therdr-prompted\t.*\tw1:p702$/m)
+    assert.ok(expired.includes('WATCHING\tacme/cards#809\t' + nextHead + ':true'))
+    assert.ok(!currentRows().includes(episode))
+  })
+}
+executable('herdr', savedHerdr)
+executable('gh', savedGh)
+executable('sleep', `cp '${stateFile}' '${cardPanes}/running'`)
 let outageEvents
 checkPane('window expires once and listing recovers in the same watcher', () => {
   const { executable: file, argv } = initial.watcher
