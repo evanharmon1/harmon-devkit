@@ -2783,6 +2783,13 @@ for text in skills/universal/implement/SKILL.md skills/universal/integrate/SKILL
     # and that can cost an issue its only attempt.
     if grep -qE '(^|[^A-Za-z])nohup ' "$repo_root/ai/$text"; then fail "$text starts a gate with nohup"; fi
 done
+# So is the gate of a fix round (harmon-devkit#1067): the others point to it.
+grep -qF '**The gate of a fix round** is stated here and nowhere else.' <<<"$starting" || fail "the section on starting a gate does not state the gate of a fix round"
+for text in skills/universal/implement/SKILL.md skills/universal/integrate/SKILL.md skills/universal/orchestrate/SKILL.md \
+    skills/universal/review/SKILL.md skills/universal/implement/assets/implementer-brief.md \
+    skills/universal/orchestrate/assets/lane-brief.md agents/implementer.md; do
+    grep -qiF 'the gate of a fix round' <(tr '\n' ' ' <"$repo_root/ai/$text" | tr -s ' ') || fail "$text does not point to the gate of a fix round"
+done
 for text in "$support_skill" "$repo_root/ai/skills/universal/orchestrate/SKILL.md" "$repo_root/ai/skills/universal/review/SKILL.md" \
     "$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md"; do
     if grep -qE -- '--budget|--slate-file|--ceiling|--gate-slate|DEVFLOW_GATE_POLICY|(gate-runner\.mjs|push-fix-round\.sh)[^|]*--issue|--issue <n> --record' "$text"; then

@@ -156,7 +156,7 @@ again at any time.** Read those, not the number alone:
 | 124, with a `gate-runner:` line | The hold ran out before the gate was admitted. The gate did not start, and no attempt is spent. | Reports BLOCKED with that line. |
 | 125, with a `gate-runner:` line that says the attempt is unknown | The gate ran and ended 0, but its attempt does not read as green: a file was written or a commit was made while the gate ran, a stop signal was sent on, or the result could not be written down. The attempt is spent. | Reports BLOCKED with that line. Whether a further gate may start is in the row of the refusals, "125, with any other `gate-runner:` line". |
 | 125, with a `gate-runner:` line that says an attempt is running | The gate did not start, and nothing was spent: one issue has one full gate at a time. | Does not report BLOCKED for this. A lane that was resumed while its own gate still runs polls `status` until that attempt has ended, and reads how it ended. |
-| 125, with any other `gate-runner:` line | The gate did not start: the budget is spent, another runner took the attempt, the checkout is not on the run's branch, the tree is not clean, the checkout changed while the gate waited, an attempt file is damaged, or the command is wrong. The line says which. A gate that is refused for its checkout spends nothing: commit, leave the tree alone, and start it again. It keeps the deadline of its hold, if it had one, so start it again soon. | Reports BLOCKED with that line, unless the line says that nothing was spent and the cause is the lane's own to put right. After a spent budget with a green last gate, the repository's rule for a spent budget applies instead (`AGENTS.md` § "Policy invariants"). After a spent budget with a red or unknown last gate, only the operator's word gives one more attempt. |
+| 125, with any other `gate-runner:` line | The gate did not start: the budget is spent, another runner took the attempt, the checkout is not on the run's branch, the tree is not clean, the checkout changed while the gate waited, an attempt file is damaged, or the command is wrong. The line says which. A gate that is refused for its checkout spends nothing: commit, leave the tree alone, and start it again. It keeps the deadline of its hold, if it had one, so start it again soon. | Reports BLOCKED with that line, unless the line says that nothing was spent and the cause is the lane's own to put right. After a spent budget with a green last gate, the gate of a fix round, below, applies instead. After a spent budget with a red or unknown last gate, only the operator's word gives one more attempt. |
 
 **The way out of a spent budget is the operator's word for one more attempt.**
 No record is edited and no command raises a budget. When the orchestrator
@@ -183,12 +183,14 @@ The orchestrator has two commands, and neither starts a gate:
 
 **The gate of a fix round** is stated here and nowhere else. It is what a code
 push owes when the full gate has run before, beside the secret scan that every
-push owes, and on a clean tree:
+push owes, and on a clean tree. (A change that is documentation as a whole owes
+`[gates].round_docs`, whatever the budget.)
 
 - While full-gate budget is left, or none is set: the full gate, as above.
 - Once the budget is spent and the last full gate was green on a commit of this
   change: `[gates].round_docs` and the targeted tests of the fix. This holds only
-  where `round_docs` names another target than `round_code`, the push adds no merge,
+  where `round_docs` names another target than `round_code`, the push carries no
+  merge made after that full gate (one the remote branch has does not count),
   required CI will run the full gate on the pull request's head (not on a fork
   whose jobs are skipped), and the pull request body names the commit of the last
   full gate and what changed since.

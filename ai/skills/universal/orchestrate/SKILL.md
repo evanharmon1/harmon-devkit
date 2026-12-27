@@ -1306,7 +1306,7 @@ table before their intended sections.
 | `{{deadline}}` | Active `run.json.started_at` plus `wall_clock_min` |
 | `{{full-gate-budget}}` | Resolved `[rounds.*].full_gate_runs` per-issue full-gate ceiling (or `unbounded`) |
 | `{{full-gate-command}}` | The command the lane starts its own full gate with, built by `lane-brief-values.mjs`: the gate runner of the checkout that provisions the lane and the record directory of the run, complete as printed; a profile that names no full gate gets a sentence that says so |
-| `{{post-budget-fix-gate}}` | Lighter fix-round gate used where the repository or operator permits it once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
+| `{{post-budget-fix-gate}}` | Lighter gate of a fix round after a green full gate, once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
 | `{{max-agent-runs}}` | Selected breadth envelope |
 | `{{max-parallel-agents}}` | Selected breadth envelope |
 | `{{max-in-flight}}` | Selected breadth max_in_flight, defaulting to max_parallel_agents for older profiles |
@@ -2301,9 +2301,7 @@ slate. The orchestrator reads the state of a run's issue with
 operator's decision sets an expired hold aside with
 `gate-runner.mjs reopen --record <record directory>`.
 `review/assets/push-fix-round.sh` passes the run's record to its broker by
-itself, which runs the lighter gate over a spent budget after a green full gate;
-that the targeted tests ran, that required CI will run the full gate on the head the pull request
-publishes and on each later push, and that the pull request says so stays with whoever pushes. Its `--spent-budget-permission`
+itself and follows the gate of a fix round (same section). Its `--spent-budget-permission`
 is only for a merge base whose broker still asks for the operator's words. When the operator
 allows one more full gate over a spent budget, the orchestrator passes those
 words on to the lane, which starts the gate with them. A spent budget is a ceiling on work and never a verdict: if the full gate last ran red or

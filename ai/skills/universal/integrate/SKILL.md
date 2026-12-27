@@ -2189,9 +2189,9 @@ noise behind the reviewer:
   (or the run URL from `gh pr checks`) — then
   `gh run view <run-id> --repo "$repo" --log-failed`; without an explicit
   ID, `gh run view` opens an interactive selector and may show an
-  unrelated run. Reproduce locally where the repo mirrors CI (here,
-  `task ci` runs the same targets; it contains a full `verify`, so start it
-  through the gate runner, without `--record`). If there is a reasonable fix — a real lint/test/build issue,
+  unrelated run. Reproduce the failed target alone where the repo mirrors CI
+  (`task <target>`, a heavy one through the gate runner) rather than the whole
+  `task ci`: it contains a full `verify` that nobody counts. If there is a reasonable fix — a real lint/test/build issue,
   a missing wiring step, a broken workflow file — fix it in this round.
 - Distinguish unfixable failures: external-service quotas, runner or
   infra outages, and permissions/secrets only the maintainer controls are
@@ -2554,10 +2554,8 @@ is optional in addition, never a substitute for per-thread replies.
   off a reader's exit — `tail`, `head`, `cat`, and `grep` succeed by
   *printing* whatever they found, so `tail -1 verify.out && git push`
   pushes on a marker that says FAILED (observed: the marker was written
-  correctly, displayed, and never parsed). It is not a mandatory
-  pre-push step to also re-run the full local
-  CI mirror (`task ci`, where the repo has one) — that stays available on
-  demand to reproduce a red CI run. Where the full gate is owed in the rare repo
+  correctly, displayed, and never parsed). The full local CI mirror (`task ci`,
+  where the repo has one) is no pre-push step. Where the full gate is owed in the rare repo
   without a `task verify`, run the repo's own full definition-of-done gate under whatever
   name it uses (`make test`, `npm test`, …) — the complete equivalent, not
   a lesser fast lint/build substitute — and say so; that is the floor,

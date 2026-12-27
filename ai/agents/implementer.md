@@ -60,8 +60,8 @@ it says the work should reach a PR, and your caller is the one who takes it
 there.
 
 Then, if the repo vendors the shared dev-workflow skills, read
-`.agents/skills/implement/SKILL.md` and follow its inner-loop and
-definition-of-done sections. **Read the file; do not invoke it.** You are a
+`.agents/skills/implement/SKILL.md` and follow its inner-loop section, and for a
+first implementation its definition-of-done section. **Read the file; do not invoke it.** You are a
 subagent with no Skill tool and no slash commands, whatever that skill's own
 model-invocation setting allows a session to do. If that
 path does not exist, try `.claude/skills/implement/SKILL.md`, then glob once for
@@ -134,8 +134,8 @@ the change you were asked to make.
 ## 5. Exit gate
 
 Before reporting, run the gate your brief names and read the exit code. "Should
-pass" is not a result. A fix round has a gate of its own, and the full gate starts
-through the gate runner, not with `task` directly: `dev-flow-support/SKILL.md`
+pass" is not a result. The gate of a fix round, and how a full gate starts (through
+the gate runner, not with `task` directly), are in `dev-flow-support/SKILL.md`
 § "Starting a gate", where it is vendored. A brief for work inside a run that names no gate
 is a gap to report; outside a run, a first implementation then owes the repo's
 definition-of-done gate — `task verify` where it exists.

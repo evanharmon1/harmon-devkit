@@ -2061,7 +2061,7 @@ if command -v flock >/dev/null 2>&1; then
     printf '%s' "$err" | grep -F "whether the last full gate saw this change could not be told (git ended 128)" >/dev/null || fail "an error of the base check opened the lighter gate: $err"
     push_counted "$fixed_sha" 0123456789012345678901234567890123456789 --run-record "$(run_record run-15 1 "" "" 15)"
     assert_rc 3
-    printf '%s' "$err" | grep -F "the way out is to fetch the remote branch and push again" >/dev/null || fail "commits that cannot be listed were not refused with the way out: $err"
+    printf '%s' "$err" | grep -F "the way out is to fetch it and bring them into this branch, then push" >/dev/null || fail "commits that cannot be listed were not refused with the way out: $err"
     # A damaged attempt file refuses the push.
     mkdir -p "$(attempts_of 11)"
     printf 'a note\n' >"$(attempts_of 11)/notes.txt"
