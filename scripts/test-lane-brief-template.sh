@@ -1619,18 +1619,18 @@ if grep -Fq -- 'Copy the Resolved policy disclosure block above verbatim into th
 fi
 echo 'PASS: lane-brief requires rendered policy-disclosure publication and check'
 
-# harmon-devkit#2502 and #2541: lane-brief.md carries the per-issue full-gate
-# budget, the post-budget fix-round gate and the spent-budget-red rule, and it
-# gives the lane the command for its own full gate. The command is a value of
-# the brief, on a line of its own in a code block; who runs it and that no
-# token is needed are said beside it.
+# harmon-devkit#2502, #2541 and #1067: lane-brief.md carries the per-issue
+# full-gate budget and the post-budget fix-round gate, points to the gate of a
+# fix round and says when the lane stops, and it gives the lane the command for
+# its own full gate. The command is a value of the brief, on a line of its own in
+# a code block; who runs it and that no token is needed are said beside it.
 for required in \
     'Full-gate budget:' \
-    'post-budget fix-round gate (the gate a fix round uses where the repository or the operator permits it once the budget is spent):' \
+    'post-budget fix-round gate (after a green full gate, once the budget is spent):' \
     'You start your own full gate, with exactly this command' \
     'No step of it needs the slate owner'\''s token' \
     'dev-flow-support/SKILL.md` § "Starting a gate"' \
-    'stop and escalate unless the repository'\''s agent instructions or an attributable operator instruction for this run permit substituting' \
+    'What a push after your full gate owes is the gate of a fix round (`dev-flow-support/SKILL.md` § "Starting a gate"). Where that rule says to ask the operator, stop and report BLOCKED.' \
     'never report a red gate as passing'; do
     grep -Fq -- "$required" <(tr '\n' ' ' <"$rendered_file" | tr -s '[:space:]' ' ') ||
         fail "lane-brief omits full-gate budget contract: $required"

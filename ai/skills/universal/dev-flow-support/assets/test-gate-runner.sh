@@ -2676,7 +2676,6 @@ text skills/repo/standardize-repo/references/mode-adopt-existing.md|2
 text skills/repo/standardize-repo/references/mode-audit.md|2
 text skills/repo/standardize-repo/references/mode-update-handoff.md|1
 text skills/repo/standardize-repo/references/post-generation-checklist.md|2
-text skills/universal/integrate/SKILL.md|2
 STARTS
 # Why each is right:
 #   cross-model-adversarial-review.sh  a permission named "task" in another
@@ -2717,8 +2716,6 @@ STARTS
 #                             a line that says "verify" as a verb
 #                             (post-generation-checklist.md), and a table row
 #                             that holds both words (mode-update-handoff.md)
-#   integrate/SKILL.md        its two recipes start verify through the runner and
-#                             the secret scan with task, on one line
 possible_starts "$repo_root/ai" >"$tmp/starts.found"
 diff "$tmp/starts.expected" "$tmp/starts.found" >"$tmp/starts.diff" ||
     fail "a skill, brief or agent file has a line that could start a heavy gate with task, and the list has no reason for it (< expected, > found): $(cat "$tmp/starts.diff")"
@@ -2785,6 +2782,13 @@ for text in skills/universal/implement/SKILL.md skills/universal/integrate/SKILL
     # A gate that is started with nohup still gets a hangup from the runner,
     # and that can cost an issue its only attempt.
     if grep -qE '(^|[^A-Za-z])nohup ' "$repo_root/ai/$text"; then fail "$text starts a gate with nohup"; fi
+done
+# So is the gate of a fix round (harmon-devkit#1067): the others point to it.
+grep -qF '**The gate of a fix round** is stated here and nowhere else.' <<<"$starting" || fail "the section on starting a gate does not state the gate of a fix round"
+for text in skills/universal/implement/SKILL.md skills/universal/integrate/SKILL.md skills/universal/orchestrate/SKILL.md \
+    skills/universal/review/SKILL.md skills/universal/implement/assets/implementer-brief.md \
+    skills/universal/orchestrate/assets/lane-brief.md agents/implementer.md; do
+    grep -qiF 'the gate of a fix round' <(tr '\n' ' ' <"$repo_root/ai/$text" | tr -s ' ') || fail "$text does not point to the gate of a fix round"
 done
 for text in "$support_skill" "$repo_root/ai/skills/universal/orchestrate/SKILL.md" "$repo_root/ai/skills/universal/review/SKILL.md" \
     "$repo_root/ai/skills/universal/orchestrate/assets/lane-brief.md"; do
