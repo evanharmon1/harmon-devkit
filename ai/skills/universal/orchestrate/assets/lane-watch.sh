@@ -997,7 +997,7 @@ bind_attempt() {
         [ "$(state_get ATTEMPT "$lane" extra || true)" != "$identity" ] ||
         [ "$(state_get PROGRESS "$progress_key" detail || true)" != 1 ]; then
         threshold=
-    elif [ -z "$threshold" ]; then
+    elif [ -z "$threshold" ] && [ "${1:-}" = observed ]; then
         changed="$(state_get PROGRESS "$progress_key" extra)"
         [ $((now - changed)) -lt $((stall_minutes * 60)) ] || threshold=$stall_minutes
     fi
@@ -1049,7 +1049,7 @@ observe_pane_progress() {
         persist_state
     fi
     state_set PROGRESS "$key" "$fingerprint" "$changed" "$stalled"
-    bind_attempt
+    bind_attempt observed
 }
 
 observe_prompt() {

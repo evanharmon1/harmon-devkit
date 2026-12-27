@@ -1101,6 +1101,21 @@ for (const first of [true, false]) for (const second of [true, false]) {
     assertStall(reached, second, 30)
   })
 }
+checkPane('an unreadable pane cannot supply a missing stall threshold', () => {
+  save(stateFile, knownState.replace('\t10\tw1:p701\n', '\t\tw1:p701\n'))
+  const pane = join(cardPanes, stalledAgent.pane_id)
+  rmSync(pane)
+  try {
+    const failed = armStall(12, true, 10)
+    assert.match(failed.calls, /agent read w1:p701 /)
+    assert.match(currentRows(), /^PROGRESS\therdr-stalled:a1\t.*\t1$/m)
+    assert.match(currentRows(), /^ATTEMPT\therdr-stalled\t.*\t\tw1:p701$/m)
+    assert.ok(!failed.kinds.includes('stalled lane-701'))
+  } finally {
+    save(pane, 'working')
+  }
+  assertStall(armStall(13, true, 10), true, 10)
+})
 checkPane('gone for one poll then back with identical text on new panes', () => {
   const gone = printedPoll(12, [stalledAgent])
   assert.equal(gone.events.match(/^AGENT herdr-(paused|prompted): .* -> absent$/gm)?.length, 2)
