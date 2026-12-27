@@ -1232,7 +1232,7 @@ const bound = number => record('bind-pr', '--run-id', `run-${number}`, '--number
 for (const { lane, issue: number } of builtLanes) {
   const profile = builtPolicy(lane === 'l4' ? { challenge: 1 } : {})
   const full = resolvePolicy(parseToml(readFileSync(join(tools, '.devflow.toml'), 'utf8')), { rigor: 'deep' })
-  Object.assign(full, { rigor: { ...full.rigor, level: profile.rigor, source: profile.rigor_source }, rounds: { ...full.rounds, ...profile.caps, integration_exempt: profile.caps.integration }, breadth: { ...full.breadth, ...profile.breadth } })
+  Object.assign(full, { rigor: { ...full.rigor, level: profile.rigor, source: profile.rigor_source }, rounds: { ...full.rounds, full_gate_runs: null, ...profile.caps, integration_exempt: profile.caps.integration }, breadth: { ...full.breadth, ...profile.breadth } })
   full.strategy.name = profile.strategy
   for (const [role, tier] of Object.entries(profile.role_tiers)) full.roles[role].tier = tier
   save(join(stubs, `policy-${number}.json`), full)

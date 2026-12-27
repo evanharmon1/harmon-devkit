@@ -876,7 +876,7 @@ the local record.
 Act only on the second returned outcome. `continue` dispatches the next pass
 when no confirmed remediation exists (including an empty or entirely
 declined/deferred round); otherwise it dispatches a fresh bounded implementer,
-whose brief carries the run's command for the full gate,
+whose brief names the targeted tests and no full gate (the gate of a fix round, `dev-flow-support/SKILL.md` § "Starting a gate"),
 commits the one fix round, and the run owner invokes
 `assets/push-fix-round.sh` to push through the merge-base `assets/round-push.sh` broker:
 

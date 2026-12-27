@@ -198,7 +198,7 @@ function fixture(maxInFlight, parallel = 4, conductor, extraFence = [], original
     const profile = plan.lane_profiles?.find((entry) => entry.lane === name)?.policy ?? plan.policy
     const full = structuredClone(resolvedPolicy)
     full.rigor = { ...full.rigor, level: profile.rigor, source: 'operator' }
-    full.rounds = { ...full.rounds, ...profile.caps }
+    full.rounds = { ...full.rounds, full_gate_runs: null, ...profile.caps }
     full.breadth = { ...full.breadth, ...profile.breadth, max_in_flight: profile.breadth.max_in_flight ?? profile.breadth.max_parallel_agents }
     full.strategy.name = profile.strategy
     for (const [role, tier] of Object.entries(profile.role_tiers)) full.roles[role].tier = tier

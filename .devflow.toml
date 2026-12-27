@@ -199,10 +199,9 @@ description       = "Rigor: maximum scrutiny at every role — irreversible fail
 # wall_clock_min: elapsed-time ceiling for the whole run; at it, stop and
 # post a blocker report — never trim an unfinished stage to fit.
 # full_gate_runs (optional, integer 1..100): per-issue ceiling on full
-# definition-of-done gate runs ([gates].round_code). Absent (the shipped
-# default) = unbounded. A spent budget is a ceiling on work and never a
-# verdict: a gate that last ran red or indeterminate stays red. Add to a
-# [rounds.*] table to cap full gate runs (e.g. `full_gate_runs = 1`); requires
+# definition-of-done gate runs ([gates].round_code). Absent = unbounded; every
+# table below sets 1. A spent budget is a ceiling on work and never a
+# verdict: a gate that last ran red or indeterminate stays red. The key requires
 # harmon-devkit v0.84.0 or later (older policy readers silently ignore it).
 # A fully-disabled custom policy (all caps 0) remains schema-valid for repos
 # that want zero AI review at a level; no shipped level uses one.
@@ -219,6 +218,7 @@ integration    = 1
 remediation    = 2
 min_rounds     = 1
 wall_clock_min = 180
+full_gate_runs = 1
 
 [rounds.light]
 challenge      = 2
@@ -227,6 +227,7 @@ integration    = 3
 remediation    = 3
 min_rounds     = 1
 wall_clock_min = 360
+full_gate_runs = 1
 
 [rounds.standard]
 challenge      = 3
@@ -235,6 +236,7 @@ integration    = 4
 remediation    = 4
 min_rounds     = 1
 wall_clock_min = 720
+full_gate_runs = 1
 
 [rounds.thorough]
 challenge      = 4
@@ -243,6 +245,7 @@ integration    = 5
 remediation    = 5
 min_rounds     = 1
 wall_clock_min = 1440
+full_gate_runs = 1
 
 [rounds.deep]
 challenge      = 5
@@ -251,6 +254,7 @@ integration    = 6
 remediation    = 6
 min_rounds     = 1
 wall_clock_min = 2880
+full_gate_runs = 1
 
 [rounds.forensic]
 challenge      = 6
@@ -259,6 +263,7 @@ integration    = 8
 remediation    = 8
 min_rounds     = 2   # forensic: a single empty round never ends a stage
 wall_clock_min = 4320
+full_gate_runs = 1
 
 # ── Breadth — horizontal scale: how many agents, how wide ───────────────────
 # max_agent_runs: total dispatches across the run (orchestration +
