@@ -231,12 +231,12 @@ function gateCosts(gate, estimate, threshold) {
         if (Number.isSafeInteger(run?.peak_kb) && run.peak_kb > 0 && Number.isSafeInteger(run.cpu_ms) && run.cpu_ms >= 0
           && Number.isSafeInteger(run.samples) && run.samples >= 2 && typeof run.green === "boolean") runs.push(run);
       }
-      const greens = runs.filter(run => run.green).length;
-      const ready = greens >= threshold;
-      const window = ready ? runs.slice(0, 8) : runs;
+      const greens = runs.filter(run => run.green);
+      const ready = greens.length >= threshold;
+      const window = ready && greens.length >= 8 ? runs.slice(0, runs.indexOf(greens[7]) + 1) : runs;
       const peak = Math.max(0, ...window.map(run => run.peak_kb));
       const memory_mb = Math.max(1024, ready ? estimate / 2 : estimate, Math.ceil(1.2 * peak / 1024));
-      const source = ready || memory_mb > estimate ? `measured: ${Math.ceil(peak / 1024)} MB highest of ${window.length} runs` : `class estimate: ${greens} of ${threshold} green runs`;
+      const source = ready || memory_mb > estimate ? `measured: ${Math.ceil(peak / 1024)} MB highest of ${window.length} runs` : `class estimate: ${greens.length} of ${threshold} green runs`;
       return { memory_mb, source };
     } catch (e) { warn(e); return null; }
   }
@@ -245,7 +245,6 @@ function gateCosts(gate, estimate, threshold) {
       const stat = fields(readText(join(proc, "self/stat")) ?? "");
       return Number(stat[13]) + Number(stat[14]);
     };
-    const hz = Number(spawnSync("getconf", ["CLK_TCK"], { encoding: "utf8" }).stdout);
     const start = ticks();
     let timer, samples = 0, peak_kb = 0;
     function sweep() {
@@ -261,18 +260,20 @@ function gateCosts(gate, estimate, threshold) {
     timer = setTimeout(sweep, 250);
     return () => {
       clearTimeout(timer);
-      const cpu_ms = Math.round((ticks() - start) * 1000 / hz);
-      if (samples >= 2 && Number.isSafeInteger(cpu_ms) && cpu_ms >= 0) return { peak_kb, cpu_ms, samples };
+      const cpu_ms = Math.max(0, (ticks() - start) * 10) || 0; // Linux USER_HZ is 100.
+      if (samples >= 2) return { peak_kb, cpu_ms, samples };
     };
   }
   function save(reading, exit, signal, end) {
     try {
-      if (signal === "SIGKILL" || exit === 137) return files().forEach(remove);
-      if (!reading || signal || stopSent || end?.outcome === "unknown") return;
+      if (!reading || (signal && signal !== "SIGKILL") || stopSent || end?.outcome === "unknown") return;
       say(`${gate} peak ${reading.peak_kb} KiB, CPU ${reading.cpu_ms} ms over ${reading.samples} samples`);
-      files();
-      const file = join(dir, `${Date.now()}-${randomUUID()}.json`);
-      writeFileSync(file, JSON.stringify({ ...reading, green: exit === 0 }), { mode: 0o600, flag: "wx" });
+      const time = Math.max(Date.now(), Number(basename(files()[0] ?? "0").slice(0, 13)) + 1);
+      const file = join(dir, `${time}-${randomUUID()}.json`);
+      const fd = openSync(file, "wx", 0o600);
+      try { writeFileSync(fd, JSON.stringify({ ...reading, green: exit === 0 })); }
+      catch (e) { remove(file); throw e; }
+      finally { closeSync(fd); }
       files().slice(32).forEach(remove);
     } catch (e) { warn(e); }
   }
@@ -700,8 +701,8 @@ async function run(opts) {
       if (line !== announced) {
         say(line);
         announced = line;
-        if (dir.path !== null && (need.cores >= machine.capacity.cores || need.memory_mb >= machine.capacity.memory_mb)) {
-          say(`${gate} takes this whole machine (${machine.capacity.cores} core(s), ${machine.capacity.memory_mb} MB usable): it runs alone`);
+        if (dir.path !== null && (need.cores >= first.capacity.cores || need.memory_mb >= first.capacity.memory_mb)) {
+          say(`${gate} takes this whole machine (${first.capacity.cores} core(s), ${first.capacity.memory_mb} MB usable): it runs alone`);
         }
       }
       const no = countedRefusal(count, ledger.held) ?? refusal(need, machine, ledger, first);

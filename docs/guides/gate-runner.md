@@ -203,10 +203,10 @@ It checks the history again while waiting. A held slot keeps its original amount
 
 Start with the larger of the estimate and 1.2 times the highest recorded peak.
 The margin is only 20% because the kept share already covers what sampling misses.
-After five green runs in the retained history, use 1.2 times the highest peak
-of the newest eight valid runs, green or red, rounded up to MiB. Keep at least
-half the class estimate and at least 1 GiB. SIGKILL or exit 137 clears that
-gate's history because the machine may have run out of memory.
+After five green runs, use 1.2 times the highest peak through the eighth
+newest green run, including all newer reds. With fewer than eight greens,
+use all retained runs. Round up to MiB and keep at least half the class
+estimate and 1 GiB. SIGKILL and exit 137 count as red when sampled.
 
 On Linux, each sample sums RssAnon and RssShmem across the gate's session
 and its descendants in `/proc`. The runner waits at least 250 ms between
@@ -222,9 +222,9 @@ still follow the class.
 Only outer gates without extra arguments that finish on their own with
 at least two readable samples contribute. A stopped or unknown run contributes
 nothing. Each run gets a private JSON file under
-`~/.local/state/dev-flow/gates/costs/<digest>/`. The physical Git common
-directory and target identify the newest 32 runs. Linked worktrees share
-them across commits. Separate clones start fresh. Damaged files are ignored.
+`~/.local/state/dev-flow/gates/costs/<digest>/`. The physical path of the Git
+common directory and the target identify the newest 32 runs. Linked worktrees
+and a new clone at the same path inherit that history. Damaged files are ignored.
 Without readable process data or usable history the class estimates apply.
 
 A gate whose reservation is as large as the whole machine, or larger, is not

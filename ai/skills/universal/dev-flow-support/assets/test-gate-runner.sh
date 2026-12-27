@@ -1672,7 +1672,9 @@ cost_history() {
     printf '%s/%s\n' "$cost_root" "${digest%% *}"
 }
 history="$(cost_history verify)"
-cost_number=0
+# Future names keep slow hosts from reordering fixtures. Admission-only
+# probes use extra arguments so they never publish their own measurements.
+cost_number=8000000000000
 seed_cost() {
     cost_number=$((cost_number + 1))
     printf '{"peak_kb":%d,"cpu_ms":99999999,"samples":2,"green":%s}\n' "$(($1 * 1024))" "${2:-true}" \
@@ -1688,7 +1690,7 @@ cost_boundary() {
     said err "gate asks for $need MB" || fail "wrong refusal: $(<"$tmp/err")"
     [ "$(ran_count)" = "$before" ] || fail "the refused gate started"
     machine "$((8192 + need))" 0 32768 16
-    STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch measured run "$target" --wait-max 0
+    STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch measured run "$target" --wait-max 0 -- probe
     wait_for "an admitted cost slot" has_record
     jq -e --argjson mb "$need" '.memory_mb == $mb' "$(slot_files)" >/dev/null || fail "slot has the wrong cost"
     said measured.err "$need MB (" || fail "missing reservation source"
@@ -1705,8 +1707,8 @@ cost_boundary 8192
 said measured.err "class estimate: 4 of 5 green runs" || fail "a red run counted as green"
 DEVFLOW_GATE_COST_RUNS=4 cost_boundary 4502
 seed_cost 100
-echo broken >"$history/0000000000003-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json"
-echo '{"peak_kb":99999999,"green":true}' >"$history/0000000000004-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json"
+echo broken >"$history/8000000000003-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json"
+echo '{"peak_kb":99999999,"green":true}' >"$history/8000000000004-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json"
 cost_boundary 4502
 said measured.err "measured: 3751 MB highest of 6 runs" || fail "missing measured peak or counted damage"
 seed_cost 7000 false
@@ -1723,15 +1725,45 @@ history="$(cost_history check)"
 seed_cost 1
 DEVFLOW_GATE_COST_RUNS=1 cost_boundary 1024 check
 history="$verify_history"
-pass "green threshold, red spikes, rounding, eight-run window and both floors reach refusal and slot"
+pass "green threshold, red spikes, rounding, eight-green window and both floors reach refusal and slot"
+
+# Count green runs, including the eighth. Reds neither displace a green
+# peak nor expire a higher red peak before eight further successes.
+history="$(cost_history early)"
+mkdir -m 700 "$history"
+seed_cost 6000
+for i in {1..4}; do seed_cost 10; done
+for i in {1..8}; do seed_cost 10 false; done
+cost_boundary 7200 early
+for i in {1..3}; do seed_cost 10; done
+cost_boundary 7200 early
+seed_cost 10
+cost_boundary 4096 early
+
+history="$(cost_history spike)"
+mkdir -m 700 "$history"
+for i in {1..8}; do seed_cost 10; done
+seed_cost 7000 false
+for i in {1..7}; do seed_cost 10; done
+seed_cost 10 false
+cost_boundary 8400 spike
+seed_cost 10
+cost_boundary 4096 spike
+history="$verify_history"
+pass "only green runs advance the window for green and red peaks"
 
 # A blocked gate reads the new low window, then holds that amount even if
 # a higher file lands. Another gate cannot change the existing slot.
 seed_cost 7000
 machine 13000 0 32768 16
-STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch cost-wait run verify --poll 0.1
+STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch cost-wait run verify --poll 0.1 -- probe
 wait_for "the measured refusal" said cost-wait.err "gate asks for 8400 MB"
+rm "$machine_root/proc/meminfo"
+wait_for "missing memory during the wait" said cost-wait.err "memory cannot be read any more"
 for i in 1 2 3 4 5 6 7 8; do seed_cost 12; done
+wait_for "a changed estimate without memory" said cost-wait.err "4096 MB (measured:"
+if said cost-wait.err "null MB"; then fail "whole-machine notice used a missing reading"; fi
+machine 13000 0 32768 16
 wait_for "new reservation" has_record
 seed_cost 6000
 jq -e '.memory_mb == 4096' "$(slot_files)" >/dev/null || fail "waiter failed to learn"
@@ -1756,15 +1788,8 @@ cost_boundary 8192
 said measured.err "cost history unavailable" || fail "linked store used"
 unlink "$history"
 mv "$tmp/away" "$history"
-machine 30000 0 32768 16
-STUB_MODE=exit:137 expect 137 run verify --wait-max 0
-[ -z "$(ls -A "$history")" ] || fail "exit 137 retained history"
-cost_boundary 8192
-seed_cost 7000
-machine 30000 0 32768 16
-[ "$(STUB_MODE=die:KILL ending run verify --wait-max 0)" = SIGKILL ] || fail "lost SIGKILL"
-[ -z "$(ls -A "$history")" ] || fail "SIGKILL retained history"
-pass "waiter refreshes, linked trees share, clones start cold, unsafe stores fall back, kills reset"
+pass "waiter refreshes, linked trees share, separate clones start cold and unsafe stores fall back"
+mv "$history" "$tmp/seeded"
 
 # Observe real status reads to synchronize each child with two sweeps.
 # None of the workload's sleeps is a guess at the sampling interval.
@@ -1774,6 +1799,18 @@ import { syncBuiltinESMExports } from "node:module";
 const read = fs.readFileSync;
 const list = fs.readdirSync;
 let polls = 0;
+if (process.env.BACK_HOUR) {
+  const now = Date.now;
+  Date.now = () => now() - 3600000;
+}
+const write = fs.writeFileSync;
+fs.writeFileSync = (file, data, ...args) => {
+  if (process.env.FAIL_WRITE && typeof data === "string" && data.includes('"peak_kb"')) {
+    write(file, "{", ...args);
+    throw new Error("short write");
+  }
+  return write(file, data, ...args);
+};
 fs.readdirSync = (path, ...args) => {
   if (path === "/proc") {
     polls++;
@@ -1808,7 +1845,11 @@ def sampled():
     while not seen.exists() or seen.stat().st_size < int(os.getenv('READS', '2')):
         assert time.monotonic() < end
         time.sleep(.02)
-if os.getenv('CHURN'):
+if os.getenv('KILLED'):
+    data = bytearray(16 * 1024**2)
+    sampled()
+    os.kill(os.getpid(), 9)
+elif os.getenv('CHURN'):
     data = bytearray(16 * 1024**2)
     with subprocess.Popen(['sleep', '45']) as child:
         seen = root / (str(child.pid) + '.seen')
@@ -1853,6 +1894,57 @@ measure_gate() {
     NODE_OPTIONS="--import $tmp/observe.mjs" STUB_MODE=measure expect "$@"
 }
 machine 40000 0 65536 16
+# A real child dies after two observations. A kill without enough samples
+# leaves every prior file alone. A sampled exit 137 also contributes as red.
+history="$(cost_history killed)"
+mkdir -m 700 "$history"
+seed_cost 1
+[ "$(NODE_OPTIONS="--import $tmp/observe.mjs" STUB_MODE=measure KILLED=1 ending run killed)" = SIGKILL ] || fail "lost SIGKILL"
+jq -se 'length == 2 and any(.[]; .green == false and .peak_kb > 16384)' "$history"/*.json >/dev/null ||
+    fail "missing peak from killed child"
+RESULT=137 measure_gate 137 run killed
+jq -se 'length == 3 and ([.[] | select(.green == false)] | length == 2)' "$history"/*.json >/dev/null ||
+    fail "exit 137 did not add its peak"
+pass "sampled SIGKILL and 137 retain history and add red peaks"
+
+history="$(cost_history unsampled)"
+mkdir -m 700 "$history"
+seed_cost 7000
+before="$(ls "$history")"
+[ "$(STUB_MODE=die:KILL ending run unsampled)" = SIGKILL ] || fail "lost immediate SIGKILL"
+[ "$(ls "$history")" = "$before" ] || fail "unsampled kill changed history"
+STUB_MODE=exit:137 expect 137 run unsampled
+[ "$(ls "$history")" = "$before" ] || fail "unsampled 137 changed history"
+cost_boundary 8400 unsampled
+pass "kills without readings preserve the reservation"
+
+machine 40000 0 65536 16
+history="$(cost_history partial)"
+measure_gate 0 run partial
+before="$(ls "$history")"
+FAIL_WRITE=1 measure_gate 0 run partial
+said err "cost history unavailable" || fail "no failed-write warning"
+[ "$(ls "$history")" = "$before" ] || fail "failed write left a partial file"
+measure_gate 0 run partial
+jq -se 'length == 2 and all(.[]; .green)' "$history"/*.json >/dev/null || fail "failed write damaged good files"
+pass "partial write between two good readings leaves only good files"
+
+mkdir "$tmp/no-getconf"
+for tool in node git flock bash python3 task; do ln -s "$(command -v "$tool")" "$tmp/no-getconf/$tool"; done
+PATH="$tmp/no-getconf" measure_gate 0 run ticks
+jq -e '.samples >= 2 and .cpu_ms >= 0' "$(cost_history ticks)"/*.json >/dev/null || fail "no reading without getconf"
+pass "costs work without getconf"
+
+history="$(cost_history clock)"
+measure_gate 0 run clock
+first="$(ls "$history")"
+BACK_HOUR=1 RESULT=9 measure_gate 9 run clock
+second="$(ls "$history" | tail -1)"
+[ "${second%%-*}" -eq "$((${first%%-*} + 1))" ] && jq -e '.green == false' "$history/$second" >/dev/null ||
+    fail "new file did not follow the newest time after clock rollback"
+history="$verify_history"
+pass "an hour backwards still leaves the latest measurement last"
+
 # An unrelated 48 MiB sibling remains alive for both measurements.
 python3 -c 'import sys,time,pathlib
 data = bytearray(48 * 1024**2)
@@ -1918,8 +2010,13 @@ ended "$first_writer"
 ended "$second_writer"
 [ "$ended_status" = 0 ] && cost_count 4 || fail "lost a concurrent writer"
 for i in {1..30}; do seed_cost 10; done
+ls "$history" | tail -31 >"$tmp/kept"
 measure_gate 0 run verify
 cost_count 32 || fail "history was not trimmed to 32 files"
+ls "$history" | head -31 >"$tmp/actual"
+cmp "$tmp/kept" "$tmp/actual" || fail "pruning lost a newer file"
+newest="$(ls "$history" | tail -1)"
+jq -e '.cpu_ms != 99999999' "$history/$newest" >/dev/null || fail "newest run was pruned"
 [ -z "$(git -C "$work" status --porcelain)" ] && [ ! -e "$work/.git/dev-flow-v2" ] || fail "costs changed the checkout"
 chmod 500 "$history"
 RESULT=17 measure_gate 17 run verify
