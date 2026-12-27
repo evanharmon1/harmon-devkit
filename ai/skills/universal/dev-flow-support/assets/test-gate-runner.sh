@@ -1823,6 +1823,9 @@ fs.writeFileSync = (file, data, ...args) => {
 fs.readdirSync = (path, ...args) => {
   if (path === "/proc") {
     if (process.env.NO_OBSERVATION) fs.appendFileSync(process.env.NO_OBSERVATION, "sweep");
+    // A slow exec must not spend the limited sweeps before the workload is ready.
+    if ((process.env.ONE_SAMPLE || process.env.BAD_SAMPLE) &&
+        !fs.existsSync(process.env.STUB_DIR + "/" + process.pid + ".ready")) return [];
     polls++;
     if (process.env.ONE_SAMPLE && polls > 1) return [];
     if (process.env.BAD_SAMPLE && polls === 2) throw new Error("interrupted sweep");
@@ -1851,10 +1854,16 @@ cat >"$STUB_DIR/work.py" <<'WORK'
 from pathlib import Path
 import mmap, os, subprocess, sys, time
 root = Path(os.environ['STUB_DIR'])
+def marks(seen):
+    return seen.stat().st_size if seen.exists() else 0
 def sampled():
     seen = root / (str(os.getpid()) + '.seen')
+    # exec preserves the PID, so earlier marks can belong to the launcher.
+    target = marks(seen) + int(os.getenv('READS', '2'))
+    if os.getenv('ONE_SAMPLE') or os.getenv('BAD_SAMPLE'):
+        (root / (str(os.getppid()) + '.ready')).touch()
     end = time.monotonic() + 45
-    while not seen.exists() or seen.stat().st_size < int(os.getenv('READS', '2')):
+    while marks(seen) < target:
         assert time.monotonic() < end
         time.sleep(.02)
 if os.getenv('KILLED'):
@@ -1865,8 +1874,9 @@ elif os.getenv('CHURN'):
     data = bytearray(16 * 1024**2)
     with subprocess.Popen(['sleep', '45']) as child:
         seen = root / (str(child.pid) + '.seen')
+        target = marks(seen) + 3
         try:
-            while not seen.exists() or seen.stat().st_size < 3:
+            while marks(seen) < target:
                 assert child.poll() is None
                 subprocess.run(['true'], check=True)
                 time.sleep(.01)
@@ -2003,13 +2013,12 @@ cost_count 2 || fail "recorded a nested gate"
 rm -f "$STUB_DIR"/entered.*
 NODE_OPTIONS="--import $tmp/observe.mjs" PATH="$tmp/stops:$PATH" STUB_MODE=stop-zero launch cost-stop run verify
 wait_for "stoppable gate" entered 1
+cost_markers=("$STUB_DIR"/entered.*)
+cost_seen="$STUB_DIR/${cost_markers[0]##*.}.seen"
+cost_start=0
+if [ -f "$cost_seen" ]; then cost_start="$(wc -c <"$cost_seen")"; fi
 cost_sampled_twice() {
-    local marker seen
-    for marker in "$STUB_DIR"/entered.*; do
-        seen="$STUB_DIR/${marker##*.}.seen"
-        [ -f "$seen" ] && [ "$(wc -c <"$seen")" -ge 2 ] && return 0
-    done
-    return 1
+    [ -f "$cost_seen" ] && [ "$(wc -c <"$cost_seen")" -ge "$((cost_start + 2))" ]
 }
 wait_for "two samples before stop" cost_sampled_twice
 kill -TERM "$launched"

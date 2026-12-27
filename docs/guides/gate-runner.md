@@ -220,8 +220,8 @@ Only the newest 32 remain, so even a red run can displace a peak. Damaged files 
 ignored. Without readable process data or usable history the class estimates apply.
 
 Linked worktrees and clones reusing the same physical Git common directory path share history.
-Set the target below to print its folder. Removing that folder or all of `costs`
-restores class estimates without touching slots, attempts or repository files.
+Set the target below to print its folder. When no affected gate is running, remove that folder
+or all of `costs` to restore class estimates without touching slots, attempts or repository files.
 
 ```sh
 target=check
