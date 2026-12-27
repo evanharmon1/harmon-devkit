@@ -981,7 +981,7 @@ fallback_approval_request() {
 # The attempt that this agent's pane rows belong to (see the reader contract).
 # A new attempt replaces the row, and with it the threshold of the old one.
 bind_attempt() {
-    local identity="$repo:$branch:$lane_label" detail row
+    local identity="$repo:$branch:$lane_label" detail row changed
     detail="$(state_get ATTEMPT "$lane" detail || true)"
     local threshold=${detail%%$'\t'*}
     if [[ "$detail" == *$'\t'* ]]; then detail=${detail#*$'\t'}; else detail=; fi
@@ -996,10 +996,12 @@ bind_attempt() {
     if [ "$(state_get ATTEMPT "$lane" || true)" != "$nonce" ] ||
         [ "$(state_get ATTEMPT "$lane" extra || true)" != "$identity" ] ||
         [ "$(state_get PROGRESS "$progress_key" detail || true)" != 1 ]; then
-        state_set ATTEMPT "$lane" "$nonce" "$identity" "$pane_suffix"
-    else
-        state_set ATTEMPT "$lane" "$nonce" "$identity" "${threshold:-$stall_minutes}$pane_suffix"
+        threshold=
+    elif [ -z "$threshold" ]; then
+        changed="$(state_get PROGRESS "$progress_key" extra)"
+        [ $((now - changed)) -lt $((stall_minutes * 60)) ] || threshold=$stall_minutes
     fi
+    state_set ATTEMPT "$lane" "$nonce" "$identity" "$threshold$pane_suffix"
 }
 
 # Only a lane that this process observes in a pane keeps its row, so what a

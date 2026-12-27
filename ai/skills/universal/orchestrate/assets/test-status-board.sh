@@ -1092,7 +1092,13 @@ for (const first of [true, false]) for (const second of [true, false]) {
     assert.doesNotMatch(retained.events, /STALL herdr-stalled:/)
     assertStall(retained, first, 10)
     save(stateFile, currentRows().replace(/^(ATTEMPT\therdr-stalled\t[^\t]+\t[^\t]+\t)10/m, '$1'))
-    assertStall(armStall(13, second, 30), second, 30)
+    const waiting = armStall(13, second, 30)
+    assert.ok(!waiting.kinds.includes('stalled lane-701'), waiting.board)
+    assert.deepEqual(currentRows().match(/^ATTEMPT\therdr-stalled\t.*$/m)[0].split('\t').slice(4),
+      second ? ['', 'w1:p701'] : [''])
+    const reached = armStall(30, second, 30)
+    assert.doesNotMatch(reached.events, /STALL herdr-stalled:/)
+    assertStall(reached, second, 30)
   })
 }
 checkPane('gone for one poll then back with identical text on new panes', () => {
