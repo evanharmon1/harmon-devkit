@@ -235,7 +235,7 @@ function gateCosts(gate, estimate, threshold) {
       const ready = greens >= threshold;
       const window = ready ? runs.slice(0, 8) : runs;
       const peak = Math.max(0, ...window.map(run => run.peak_kb));
-      const memory_mb = Math.max(1024, ready ? estimate / 2 : estimate, Math.ceil(1.5 * peak / 1024));
+      const memory_mb = Math.max(1024, ready ? estimate / 2 : estimate, Math.ceil(1.2 * peak / 1024));
       const source = ready || memory_mb > estimate ? `measured: ${Math.ceil(peak / 1024)} MB highest of ${window.length} runs` : `class estimate: ${greens} of ${threshold} green runs`;
       return { memory_mb, source };
     } catch (e) { warn(e); return null; }

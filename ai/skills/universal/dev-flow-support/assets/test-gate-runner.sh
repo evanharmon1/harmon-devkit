@@ -1698,7 +1698,8 @@ cost_boundary() {
 
 cost_boundary 8192
 said measured.err "class estimate: 0 of 5 green runs" || fail "missing cold start"
-for i in 1 2 3 4; do seed_cost 3001; done
+# 1.2 times 3751 MiB rounds up to 4502 MiB, above the half-class floor.
+for i in 1 2 3 4; do seed_cost 3751; done
 seed_cost 20 false
 cost_boundary 8192
 said measured.err "class estimate: 4 of 5 green runs" || fail "a red run counted as green"
@@ -1707,15 +1708,15 @@ seed_cost 100
 echo broken >"$history/0000000000003-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json"
 echo '{"peak_kb":99999999,"green":true}' >"$history/0000000000004-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json"
 cost_boundary 4502
-said measured.err "measured: 3001 MB highest of 6 runs" || fail "missing measured peak or counted damage"
+said measured.err "measured: 3751 MB highest of 6 runs" || fail "missing measured peak or counted damage"
 seed_cost 7000 false
-DEVFLOW_GATE_COST_RUNS=32 cost_boundary 10500
-cost_boundary 10500
+DEVFLOW_GATE_COST_RUNS=32 cost_boundary 8400
+cost_boundary 8400
 for i in 1 2 3 4 5 6 7; do seed_cost 10; done
-cost_boundary 10500
+cost_boundary 8400
 seed_cost 10
 cost_boundary 4096
-DEVFLOW_GATE_COST_RUNS=32 cost_boundary 10500
+DEVFLOW_GATE_COST_RUNS=32 cost_boundary 8400
 cost_boundary 1024 check
 verify_history="$history"
 history="$(cost_history check)"
@@ -1729,19 +1730,19 @@ pass "green threshold, red spikes, rounding, eight-run window and both floors re
 seed_cost 7000
 machine 13000 0 32768 16
 STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch cost-wait run verify --poll 0.1
-wait_for "the measured refusal" said cost-wait.err "gate asks for 10500 MB"
+wait_for "the measured refusal" said cost-wait.err "gate asks for 8400 MB"
 for i in 1 2 3 4 5 6 7 8; do seed_cost 12; done
 wait_for "new reservation" has_record
 seed_cost 6000
 jq -e '.memory_mb == 4096' "$(slot_files)" >/dev/null || fail "waiter failed to learn"
 said cost-wait.err "4096 MB (measured:" || fail "changed cost not announced"
 release_gates "$launched"
-cost_boundary 9000
+cost_boundary 7200
 original="$work"
 git -C "$work" worktree add -q --detach "$tmp/linked" HEAD
 git clone -q "$work" "$tmp/cloned"
 work="$tmp/linked"
-cost_boundary 9000
+cost_boundary 7200
 work="$tmp/cloned"
 cost_boundary 8192
 work="$original"

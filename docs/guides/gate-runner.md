@@ -175,8 +175,9 @@ during a wait no longer holds the gate up.
 
 ## Cost classes
 
-These are first estimates. In this repository, `check` is light (1 GiB),
-but one run used at least 5,192 MiB (5.07 GiB).
+These are first estimates. In this repository the runner recorded a peak
+of 5,052 MiB for `check` (light, 1 GiB). On the same machine a separate
+observer measured 8,132 MiB for `verify` (heavy, 8 GiB) using the same fields.
 
 | Class | Cores | Memory |
 |---|---|---|
@@ -200,8 +201,9 @@ The runner prints the class, its source and how it chose the memory reservation.
 It checks the history again while waiting. A held slot keeps its original amounts.
 `status` shows the initial classes and the actual reservations in held slots.
 
-Start with the larger of the estimate and 1.5 times the highest recorded peak.
-After five green runs in the retained history, use 1.5 times the highest peak
+Start with the larger of the estimate and 1.2 times the highest recorded peak.
+The margin is only 20% because the kept share already covers what sampling misses.
+After five green runs in the retained history, use 1.2 times the highest peak
 of the newest eight valid runs, green or red, rounded up to MiB. Keep at least
 half the class estimate and at least 1 GiB. SIGKILL or exit 137 clears that
 gate's history because the machine may have run out of memory.
