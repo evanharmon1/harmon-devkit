@@ -172,18 +172,12 @@ function costRuns() {
 // start at 3 (state), followed by parent, group and session. 16/17 count
 // waited-for children, including the commands that task itself waited for.
 const fields = (text) => text.slice(text.lastIndexOf(")") + 2).split(" ");
-function procText(file) {
-  try { return readFileSync(file, "utf8"); } catch (e) {
-    if (e.code !== "ENOENT" && e.code !== "ESRCH") throw e;
-    return null;
-  }
-}
 function memorySample(proc, leader) {
   const children = new Map(), members = new Set();
   for (const pid of readdirSync(proc)) {
     if (!/^\d+$/.test(pid)) continue;
-    const stat = procText(join(proc, pid, "stat"));
-    if (stat === null) continue; // gone between list and read
+    const stat = readText(join(proc, pid, "stat"));
+    if (!stat) continue; // gone between list and read
     const [, parent, , session] = fields(stat);
     if (!session) return NaN;
     if (Number(session) === leader) members.add(pid);
@@ -194,9 +188,11 @@ function memorySample(proc, leader) {
   let total = 0;
   for (const pid of members) {
     for (const next of children.get(pid) ?? []) members.add(next);
-    const status = procText(join(proc, pid, "status"));
-    if (status === null || /^State:\s+[ZX]/m.test(status)) continue;
-    total += Number(/^RssAnon:\s+(\d+) kB$/m.exec(status)?.[1]) + Number(/^RssShmem:\s+(\d+) kB$/m.exec(status)?.[1]);
+    const status = readText(join(proc, pid, "status"));
+    // An exiting task can still report state R after releasing its memory.
+    if (!status) continue;
+    const anon = /^RssAnon:\s+(\d+) kB$/m.exec(status), shared = /^RssShmem:\s+(\d+) kB$/m.exec(status);
+    if (anon && shared) total += Number(anon[1]) + Number(shared[1]);
   }
   return total;
 }
@@ -256,18 +252,17 @@ function gateCosts(gate, estimate, threshold) {
       const before = process.cpuUsage();
       try {
         const kb = memorySample(proc, child.pid);
-        if (!Number.isFinite(kb)) { timer = null; return; }
         if (kb > 0) { samples++; peak_kb = Math.max(peak_kb, kb); }
-        const { user, system } = process.cpuUsage(before);
-        // CPU microseconds / 20 gives milliseconds at 2% of one core.
-        timer = setTimeout(sweep, Math.max(250, Math.ceil((user + system) / 20)));
-      } catch { timer = null; }
+      } catch { /* Skip this sweep and try again. */ }
+      const { user, system } = process.cpuUsage(before);
+      // CPU microseconds / 20 gives milliseconds at 2% of one core.
+      timer = setTimeout(sweep, Math.max(250, Math.ceil((user + system) / 20)));
     }
     timer = setTimeout(sweep, 250);
     return () => {
       clearTimeout(timer);
       const cpu_ms = Math.round((ticks() - start) * 1000 / hz);
-      if (timer && samples >= 2 && Number.isSafeInteger(cpu_ms) && cpu_ms >= 0) return { peak_kb, cpu_ms, samples };
+      if (samples >= 2 && Number.isSafeInteger(cpu_ms) && cpu_ms >= 0) return { peak_kb, cpu_ms, samples };
     };
   }
   function save(reading, exit, signal, end) {

@@ -175,6 +175,9 @@ during a wait no longer holds the gate up.
 
 ## Cost classes
 
+These are first estimates. In this repository, `check` is light (1 GiB),
+but one run used at least 5,192 MiB (5.07 GiB).
+
 | Class | Cores | Memory |
 |---|---|---|
 | light | 1 | 1 GiB |
@@ -205,8 +208,10 @@ gate's history because the machine may have run out of memory.
 
 On Linux, each sample sums RssAnon and RssShmem across the gate's session
 and its descendants in `/proc`. The runner waits at least 250 ms between
-sweeps, longer when needed to budget 2% of one processor. Shared mappings
-can count twice. Peaks between samples, detached orphans and unmapped
+sweeps, longer when needed to budget 2% of one processor. A process that
+has exited or whose memory fields cannot be read contributes zero. The
+runner skips a failed sweep and keeps sampling. Shared mappings can count
+twice. Peaks between samples, detached orphans and unmapped
 tmpfs files in `/tmp` can escape the count. File cache is excluded.
 The runner prints and records CPU time from waited child ticks. Average
 CPU use over a run cannot tell how many cores a burst needs, so cores

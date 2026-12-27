@@ -1774,7 +1774,12 @@ const read = fs.readFileSync;
 const list = fs.readdirSync;
 let polls = 0;
 fs.readdirSync = (path, ...args) => {
-  if (path === "/proc" && process.env.ONE_SAMPLE && polls++ > 0) return [];
+  if (path === "/proc") {
+    polls++;
+    if (process.env.ONE_SAMPLE && polls > 1) return [];
+    if (process.env.BAD_SAMPLE && polls === 2) throw new Error("interrupted sweep");
+    if (process.env.BAD_SAMPLE && polls > 3) return [];
+  }
   return list(path, ...args);
 };
 fs.readFileSync = (path, ...args) => {
@@ -1783,7 +1788,10 @@ fs.readFileSync = (path, ...args) => {
   if (pid) {
     const seen = process.env.STUB_DIR + "/" + pid + ".seen";
     fs.appendFileSync(seen, ".");
-    if (process.env.BAD_SAMPLE && fs.statSync(seen).size >= 3) return "unreadable";
+    // Force the exit race seen under lint, even if every real short child
+    // vanished between sweeps. A running process can already lack RSS.
+    if (process.env.CHURN && /^Name:\s+sleep$/m.test(result) && fs.statSync(seen).size >= 3)
+      return "Name:\tsleep\nState:\tR (running)\nThreads:\t1\n";
   }
   return result;
 };
@@ -1799,7 +1807,18 @@ def sampled():
     while not seen.exists() or seen.stat().st_size < int(os.getenv('READS', '2')):
         assert time.monotonic() < end
         time.sleep(.02)
-if os.getenv('NO_OBSERVATION'):
+if os.getenv('CHURN'):
+    data = bytearray(16 * 1024**2)
+    with subprocess.Popen(['sleep', '45']) as child:
+        seen = root / (str(child.pid) + '.seen')
+        try:
+            while not seen.exists() or seen.stat().st_size < 3:
+                assert child.poll() is None
+                subprocess.run(['true'], check=True)
+                time.sleep(.01)
+        finally:
+            child.terminate()
+elif os.getenv('NO_OBSERVATION'):
     time.sleep(1.5)
 elif len(sys.argv) > 1:
     size = 16 * 1024**2
@@ -1857,8 +1876,13 @@ pass "concurrent anonymous and shared memory, separate session, disjoint peaks, 
 cost_count() {
     [ "$(find "$history" -name '*.json' | wc -l)" -eq "$1" ]
 }
-BAD_SAMPLE=1 READS=3 measure_gate 0 run verify
-cost_count 2 || fail "recorded a run after a broken sample"
+CHURN=1 measure_gate 0 run churn
+jq -e '.samples >= 3 and .peak_kb > 16384' "$(cost_history churn)"/*.json >/dev/null ||
+    fail "lost samples during child exits: $(<"$tmp/err")"
+BAD_SAMPLE=1 measure_gate 0 run retry
+jq -e '.samples == 2' "$(cost_history retry)"/*.json >/dev/null ||
+    fail "did not skip a failed sweep and resume: $(<"$tmp/err")"
+pass "short child exits count as zero and failed sweeps do not stop sampling"
 ONE_SAMPLE=1 READS=1 measure_gate 0 run verify
 cost_count 2 || fail "recorded only one sample"
 NO_OBSERVATION=1 measure_gate 0 run verify -- part
