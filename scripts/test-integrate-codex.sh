@@ -10245,7 +10245,7 @@ block, = (b for b in re.findall(r"^ *```sh\n(.*?)^ *```$", skill.read_text(), re
           if "codex -a never exec -s read-only" in b)
 raw = block
 after = " ".join(skill.read_text().split(raw, 1)[1].split("Stamp `producer`", 1)[0].split())
-for phrase in ("exactly one level", "differs from the requested level", "discard the result", "record no receipt", "report the blocker"):
+for phrase in ("first `user` line", "exactly one level", "differs from the requested level", "discard the result", "record no receipt", "report the blocker"):
     assert phrase in after, phrase
 work = tmp / "snapshot"
 work.mkdir()
