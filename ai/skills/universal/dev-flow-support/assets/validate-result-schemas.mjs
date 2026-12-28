@@ -153,7 +153,8 @@
 // exits 2.
 import { isRunStage, isAllowedStageEdge } from './dev-flow-exit.mjs'
 import { pathMatches } from './lib/fence-match.mjs'
-import { planGraph, issueKey, itemRepository, repository } from './run-record.mjs'
+import { SESSION_LIMITS } from './devflow-policy.mjs'
+import { sourcedLimits, planGraph, issueKey, itemRepository, repository } from './run-record.mjs'
 import { validateCapAuthorizations } from './lib/cap-authorizations.mjs'
 import { DIRECTIVE_CONTENT_FIELDS, carriedFindings, directiveLabel, epochErrors, replayDirectives } from './lib/directives.mjs'
 import fs from 'node:fs'
@@ -2906,6 +2907,31 @@ function checkPlanCoherence(document, errors, previousPlan) {
   }
 
   checkBreadthCeilings(document.policy?.breadth, "$plan.policy.breadth", errors)
+  const limits = [...sourcedLimits(document.policy).values()]
+  if (limits.length) {
+    if (limits.length !== SESSION_LIMITS.length) errors.push('$plan.policy: incomplete or duplicate sourced limits')
+    const prefix = 'intake recorded = '
+    const marker = document.policy.operator_pins.find(pin => pin.startsWith(prefix))
+    let named = false
+    if (marker) {
+      try {
+        const { breadth, run } = JSON.parse(marker.slice(prefix.length))
+        named = breadth !== undefined || run !== undefined
+      } catch { errors.push('$plan.policy: invalid intake marker') }
+    }
+    const profiles = [...(document.lane_profiles ?? []), ...retained.map(({ lane, policy }) => ({ lane: lane.lane, policy }))]
+    for (const [id, field] of SESSION_LIMITS) {
+      const expected = document.policy.breadth[field]
+      const pin = limits.find((entry) => entry.id === id)
+      if (!pin || !['operator', 'profile'].includes(pin.source) || !Number.isSafeInteger(pin.default) || pin.answer !== expected ||
+          (pin.source === 'profile' && pin.default !== expected)) errors.push(`$plan.policy: ${field} ${expected} has invalid intake pin ${pin?.answer}`)
+      if (id === 'agent-runs' && pin?.source === 'profile' && !named) continue
+      for (const { lane, policy } of profiles) {
+        const actual = policy.breadth[field]
+        if (actual !== expected) errors.push(`$plan: lane ${lane} has ${field} ${actual}, slate requires ${expected}`)
+      }
+    }
+  }
   for (const profile of document.lane_profiles || []) {
     checkBreadthCeilings(profile.policy?.breadth, "$plan.lane_profiles.policy.breadth", errors)
   }
@@ -2936,7 +2962,8 @@ function checkPlanCoherence(document, errors, previousPlan) {
       }
     }
   }
-  if (typeof agentRunCap === 'number' && lanes.length > agentRunCap) {
+  // With sourced limits the monitor enforces agent runs per issue at reservation.
+  if (!limits.length && typeof agentRunCap === 'number' && lanes.length > agentRunCap) {
     errors.push(`$plan.lanes: active lane count ${lanes.length} exceeds policy max_agent_runs ${agentRunCap}`)
   }
   for (const issue of issues) {

@@ -7,7 +7,8 @@
 //   intake.mjs pins (--answers FILE | --unattended) [--slate ID] [--at YYYY-MM-DD]
 //       JSON array for the genesis input's plan.policy.operator_pins
 //   intake.mjs resume --slate ID   the card of a slate that already has a plan, from its pins
-// The first three take --run PROFILE when a run profile of the policy governs the session.
+//   intake.mjs args (--answers FILE | --unattended | --slate ID)   JSON arguments for resolve
+// New sessions accept --run PROFILE or --breadth NAME. Resume takes its arguments from the plan.
 // Every command takes --repo-root DIR, any directory of the repository (default: the current one).
 // FILE holds {"mode": "defaults"|"last-slate"|"customize"|"unattended", "answers": {question id: value}}.
 // Exit 0 printed, 1 refused, 2 usage.
@@ -15,7 +16,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { PolicyError, policyCatalog, readBranchPolicy, resolveSessionDefaults, resolveStagePolicy, stageRounds } from '../../dev-flow-support/assets/devflow-policy.mjs'
+import { PolicyError, SESSION_LIMITS, policyCatalog, readBranchPolicy, resolveSessionDefaults, resolveStagePolicy, stageRounds } from '../../dev-flow-support/assets/devflow-policy.mjs'
 import { classifyIntegrationFinders } from '../../dev-flow-support/assets/lib/integration-finder-requirements.mjs'
 import { Refusal, UsageError, canonicalJson, originRepository, parseFlags, readJson, requireId, runCli, stateRoot } from '../../dev-flow-support/assets/run-record.mjs'
 
@@ -47,9 +48,9 @@ function reader(action) {
   catch (error) { if (error instanceof PolicyError) throw new Refusal(error.message); throw error }
 }
 
-function policyAt(repoRoot, rigor, run) {
+function policyAt(repoRoot, rigor, run, breadth) {
   const document = reader(() => readBranchPolicy(join(repoRoot, '.devflow.toml')))
-  const policy = reader(() => resolveStagePolicy(document, { rigor, run }))
+  const policy = reader(() => resolveStagePolicy(document, { rigor, run, breadth }))
   // The order may name a level the policy does not define; only a defined one can be chosen, and
   // beside a run profile only its own, because the reader refuses every other.
   if (document) policy.rigor.order = run === undefined ? policy.rigor.order.filter((level) => policyCatalog(document).rigors.includes(level)) : [policy.rigor.level]
@@ -62,34 +63,17 @@ function policyAt(repoRoot, rigor, run) {
   return { document, policy }
 }
 
-// The envelopes the rigor levels and run profiles use, with their limits, most agent runs first.
-function envelopesOf(document) {
-  if (document === null) return []
-  const { rigor_breadths: levels, runs } = reader(() => policyCatalog(document))
-  const names = new Set([...Object.values(levels), ...Object.values(runs).map(({ breadth }) => breadth)])
-  return [...names].map((name) => {
-    const { breadth } = reader(() => resolveStagePolicy(document, { breadth: name }))
-    return { name, lanes: breadth.max_parallel_agents, flight: breadth.max_in_flight, runs: breadth.max_agent_runs }
-  }).sort((a, b) => b.runs - a.runs)
-}
+const byLimit = new Map(SESSION_LIMITS.map(([id, field]) => [id, field]))
 
-// How each changed limit is kept. The plan and the dispatch check hold a slate to its envelope, so
-// only a higher limit needs another one. The orchestrator keeps a lower limit itself, even one some
-// envelope has, because an envelope also sets the agent runs. The reader takes no other envelope
-// beside a run profile.
-function noteLimits(document, breadth, lanes, flight, run) {
-  const limits = [lanes, flight].filter(({ changed }) => changed)
-  for (const entry of limits) entry.note = KEPT
-  if (lanes.value <= breadth.max_parallel_agents && flight.value <= breadth.max_in_flight) return
-  const envelopes = run === undefined ? envelopesOf(document) : []
-  const exact = envelopes.find((entry) => entry.lanes === lanes.value && entry.flight === flight.value)
-  if (!exact) {
-    const larger = envelopes.filter((entry) => entry.lanes >= lanes.value && entry.flight >= flight.value)
-      .map((entry) => `${entry.name} (${entry.lanes} lanes, ${entry.flight} in flight)`)
-    throw new Refusal(`${lanes.value} lanes with ${flight.value} in flight is above the policy's limit of ${breadth.max_parallel_agents} lanes and ${breadth.max_in_flight} in flight, and ` +
-      (run === undefined ? `no envelope has it; envelopes that allow it: ${larger.join(', ') || 'none'}` : `run profile ${run} takes no other envelope`))
-  }
-  for (const entry of limits) entry.note = `needs the policy's ${exact.name} envelope, which also sets the agent runs to ${exact.runs} (now ${breadth.max_agent_runs})`
+function savedArgs(marker) {
+  const args = marker?.limit_args ?? []
+  const named = marker?.run ?? marker?.breadth
+  const start = named && args.length ? 2 : 0
+  const flags = SESSION_LIMITS.map(([, , , flag]) => flag)
+  if (!Array.isArray(args) || (start && (args[0] !== (marker.run ? '--run' : '--breadth') || args[1] !== named || typeof named !== 'string' || named.startsWith('-'))) ||
+      ![0, 4, 6].includes(args.length - start) || args.slice(start).some((v, i) => i % 2
+        ? typeof v !== 'string' || !/^[1-9][0-9]*$/.test(v) || !Number.isSafeInteger(Number(v)) : v !== flags[i / 2])) throw new Refusal('malformed intake limit arguments')
+  return args
 }
 
 function lookup(policy, path) {
@@ -120,6 +104,7 @@ function checkAnswer(question, value, policy) {
     catch (error) { if (error instanceof PolicyError) refuse(error.message); throw error }
     return
   }
+  if (byLimit.has(question.id)) return // The reader validates these counts.
   if (question.count) {
     if (!Number.isSafeInteger(value) || value < 1 || value > MAX_COUNT) refuse(`must be a whole number from 1 to ${MAX_COUNT}`)
     return
@@ -169,19 +154,19 @@ function planOf(root, slate) {
   const { repo, policy } = last?.plan ?? {}
   if (!Array.isArray(policy?.operator_pins) || typeof first?.at !== 'string' || !Number.isFinite(Date.parse(first.at)) ||
       !['string', 'undefined'].includes(typeof repo)) throw new Refusal(`${file} holds no usable plan revision`)
-  return { at: first.at, repo, pins: policy.operator_pins }
+  return { at: first.at, repo, pins: policy.operator_pins, breadth: policy.breadth }
 }
 
 // The newest plan of this repository, by its first revision, without solo runs and this slate.
 // A plan that cannot be read only withdraws the option; the other two answers still work.
-function lastSlate(repoRoot, current, run) {
-  try { return newestSlate(repoRoot, current, run) }
+function lastSlate(repoRoot, args) {
+  try { return newestSlate(repoRoot, args) }
   catch (error) { return { unavailable: `the last slate cannot be read: ${error.message}` } }
 }
 
 const profileText = (run) => run === undefined ? 'no run profile' : `run profile ${run}`
 
-function newestSlate(repoRoot, current, run) {
+function newestSlate(repoRoot, { slate: current, run, breadth }) {
   const { root } = stateRoot(repoRoot)
   const directory = join(root, 'slates')
   const repo = originRepository(repoRoot)
@@ -196,17 +181,18 @@ function newestSlate(repoRoot, current, run) {
   if (!last) return { unavailable: 'this clone holds no earlier slate for this repository' }
   const { marker, answers } = readPins(last.pins)
   if (!marker) return { id: last.id, at: last.at, unavailable: `slate ${last.id} (${last.at.slice(0, 10)}) recorded no intake answers` }
-  // Only answers that differ from their default are recorded, and another profile has other defaults.
+  // Reuse explicit answers, leaving profile defaults to the new session.
   if (marker.run !== run) return { id: last.id, at: last.at, unavailable: `slate ${last.id} (${last.at.slice(0, 10)}) had ${profileText(marker.run)}, and this start has ${profileText(run)}` }
-  const reusable = questions.filter(({ id, per_slate }) => !per_slate && answers.has(id))
-  return { id: last.id, at: last.at, answers: Object.fromEntries(reusable.map(({ id }) => [id, answers.get(id).answer])) }
+  if (breadth !== undefined && marker.breadth !== breadth) return { id: last.id, at: last.at, unavailable: `slate ${last.id} had breadth ${marker.breadth ?? 'unnamed'}, and this start has ${breadth}` }
+  const reusable = questions.filter(({ id, per_slate }) => !per_slate && answers.has(id) && answers.get(id).source !== 'profile')
+  return { id: last.id, at: last.at, ...(marker.breadth && { breadth: marker.breadth }), answers: Object.fromEntries(reusable.map(({ id }) => [id, answers.get(id).answer])) }
 }
 
 function printQuestions(repoRoot, args) {
   const plan = args.slate === undefined ? null : planOf(stateRoot(repoRoot).root, requireId('slate', args.slate))
   if (args.unattended || plan) return { status: args.unattended ? 'unattended' : 'planned', questions: [] }
-  const { document, policy } = policyAt(repoRoot, args.rigor, args.run)
-  const last = lastSlate(repoRoot, args.slate, args.run)
+  const { document, policy } = policyAt(repoRoot, args.rigor, args.run, args.breadth)
+  const last = lastSlate(repoRoot, args)
   const caps = (level) => {
     const rounds = stageRounds(document === null ? policy : reader(() => resolveStagePolicy(document, { rigor: level })))
     return `${level}: at most ${rounds.challenge} challenge, ${rounds.review} review, ${rounds.integration} integration and ${rounds.remediation} fix rounds`
@@ -238,32 +224,37 @@ function readSession(repoRoot, args) {
   if (mode === 'defaults' && Object.keys(answers).length) throw new Refusal('mode defaults takes no answers; use customize to change some and keep the other defaults')
   const unknown = Object.keys(answers).filter((id) => !questions.some((question) => question.id === id))
   if (unknown.length) throw new Refusal(`unknown question: ${unknown.map((id) => JSON.stringify(id)).join(', ')}`)
-  const last = mode === 'last-slate' ? lastSlate(repoRoot, args.slate, args.run) : { answers: {} }
+  const last = mode === 'last-slate' ? lastSlate(repoRoot, args) : { answers: {} }
   if (!last.answers) throw new Refusal(last.unavailable)
+  const breadth = args.breadth ?? last.breadth
   const said = { ...last.answers, ...answers }
-  // A new lane count alone does not keep the in-flight limit the last slate had for another one.
-  if (Object.hasOwn(answers, 'parallel-lanes') && !same(answers['parallel-lanes'], last.answers['parallel-lanes']) && !Object.hasOwn(answers, 'in-flight')) delete said['in-flight']
   const given = Object.fromEntries(Object.entries(said).filter(([, value]) => value !== 'default'))
-  const base = policyAt(repoRoot, undefined, args.run)
+  const base = policyAt(repoRoot, undefined, args.run, breadth)
   if (given.rigor !== undefined) checkAnswer(questions.find(({ id }) => id === 'rigor'), given.rigor, base.policy)
-  const { document, policy } = policyAt(repoRoot, given.rigor, args.run)
+  const { document, policy } = policyAt(repoRoot, given.rigor, args.run, breadth)
+  const supplied = SESSION_LIMITS.filter(([id]) => Object.hasOwn(given, id))
+  const options = Object.fromEntries(supplied.map(([id, , key]) => [key, given[id]]))
+  const effective = supplied.length ? reader(() => resolveStagePolicy(document, { rigor: given.rigor, run: args.run, breadth, ...options })) : policy
   const rows = questions.map((question) => {
     const fallback = defaultOf(question, question.id === 'rigor' ? base.policy : policy)
+    const field = byLimit.get(question.id)
+    if (field && supplied.length) {
+      const value = effective.breadth[field]
+      return { question, value, fallback, changed: value !== fallback, source: Object.hasOwn(given, question.id) ? 'operator' : 'profile' }
+    }
     if (!Object.hasOwn(given, question.id)) return { question, value: fallback, fallback, changed: false }
     const value = given[question.id]
     checkAnswer(question, value, policy)
     return { question, value, fallback, changed: !same(value, fallback) }
   })
   const row = (id) => rows.find(({ question }) => question.id === id)
-  const [lanes, flight] = [row('parallel-lanes'), row('in-flight')]
-  // A lane count alone raises the in-flight limit with it; an answered one is never overridden.
-  const raised = flight.value < lanes.value && !Object.hasOwn(said, 'in-flight')
-  if (raised) Object.assign(flight, { value: lanes.value, changed: true })
-  if (flight.value < lanes.value) throw new Refusal(`in-flight ${flight.value} is below parallel-lanes ${lanes.value}; answer in-flight with at least ${lanes.value}`)
   if (row('gating-bots').value.some((id) => !row('review-bots').value.includes(id))) throw new Refusal('gating-bots names a bot that review-bots leaves out')
-  noteLimits(document, policy.breadth, lanes, flight, args.run)
-  if (raised) flight.note = `raised with the lane count; ${flight.note}`
-  const marker = { at, mode, ...(args.run === undefined ? {} : { run: args.run }) }
+  const marker = { at, mode, run: args.run, breadth }
+  const flags = args.run ? ['--run', args.run] : breadth ? ['--breadth', breadth] : []
+  if (supplied.length) for (const [id, field, , flag] of SESSION_LIMITS) {
+    if (id !== 'agent-runs' || args.run || breadth || Object.hasOwn(given, id)) flags.push(flag, String(effective.breadth[field]))
+  }
+  if (flags.length) marker.limit_args = savedArgs({ ...marker, limit_args: flags })
   if (!last.id) return { marker, rows }
   // Settings that differ from the last slate's, one put back to its default included.
   const changes = rows.filter(({ question: { id, per_slate }, value, fallback }) => !per_slate &&
@@ -274,24 +265,35 @@ function readSession(repoRoot, args) {
 function card({ marker, rows }, footer = []) {
   const { at, mode, run, from, changes } = marker
   const title = changes ? `based on the last slate (${from}), with changes to ${changes.join(', ')}` : `${MODES[mode]}${from ? ` (${from})` : ''}`
-  const lines = [`Session card: ${title}${run ? `, run profile ${run}` : ''}, ${at}`, '* marks a value that differs from its default']
+  const lines = [`Session card: ${title}${run ? `, run profile ${run}` : marker.breadth ? `, breadth ${marker.breadth}` : ''}, ${at}`, '* marks a value that differs from its default']
   let group
-  for (const { question, value, fallback, changed, note } of rows) {
+  for (const { question, value, fallback, changed, note, source } of rows) {
+    if (question.id === 'agent-runs' && !source) continue
     if (question.group !== group) lines.push('', (group = question.group))
     // The policy's implementer tier applies only to an issue that has no Tier of its own.
     const shown = question.id === 'implementer' && !changed ? describe(value).replace(/^tier [^;]+/, '$& for an issue without a Tier') : describe(value)
-    lines.push(`${changed ? '*' : ' '} ${question.id}: ${shown}${changed ? ` (default ${describe(fallback)})` : ''}${note ? `; ${note}` : ''}`)
+    const label = question.id === 'agent-runs' ? 'agent runs per issue' : question.id
+    const detail = source ? ` (default ${fallback}, source ${source})` : changed ? ` (default ${describe(fallback)})` : ''
+    lines.push(`${changed ? '*' : ' '} ${label}: ${shown}${detail}${note ? `; ${note}` : ''}`)
   }
   return [...lines, ...footer].join('\n')
 }
 
-function resume(repoRoot, slate) {
+function resume(repoRoot, slate, replay = false) {
   const plan = planOf(stateRoot(repoRoot).root, requireId('slate', slate))
   if (!plan) throw new Refusal(`slate ${slate} has no plan`)
   const { marker, answers } = readPins(plan.pins)
+  if (replay) {
+    if (marker?.limit_args !== undefined) return savedArgs(marker)
+    if (marker?.run) return savedArgs({ ...marker, limit_args: ['--run', marker.run] })
+    if (['parallel-lanes', 'in-flight'].some(id => answers.get(id)?.answer > answers.get(id)?.default)) {
+      return savedArgs({ limit_args: SESSION_LIMITS.flatMap(([, field, , flag]) => [flag, String(plan.breadth?.[field])]) })
+    }
+    return []
+  }
   if (!marker) return `Slate ${slate} was never asked: its plan records no intake. Follow the plan's own policy and pins.`
-  const rows = [...answers].map(([id, pin]) => ({ value: pin.answer, fallback: pin.default, changed: true,
-    note: ['parallel-lanes', 'in-flight'].includes(id) && pin.answer < pin.default ? KEPT : undefined,
+  const rows = [...answers].map(([id, pin]) => ({ value: pin.answer, fallback: pin.default, source: pin.source, changed: !same(pin.answer, pin.default),
+    note: !pin.source && ['parallel-lanes', 'in-flight'].includes(id) && pin.answer < pin.default ? KEPT : undefined,
     question: questions.find((question) => question.id === id) ?? { id, group: 'no longer asked' } }))
   return card({ marker, rows }, ['', `Every other setting was at its default on ${marker.at}; a policy change since then is not shown. Do not ask again.`])
 }
@@ -302,19 +304,21 @@ function topLevel(directory) {
 }
 
 function main([command, ...rest]) {
-  const args = parseFlags(rest, new Set(['answers', 'at', 'repo-root', 'rigor', 'run', 'slate']), new Set(['unattended']))
+  const args = parseFlags(rest, new Set(['answers', 'at', 'breadth', 'repo-root', 'rigor', 'run', 'slate']), new Set(['unattended']))
   if (args.rigor !== undefined && command !== 'questions') throw new UsageError('--rigor is for questions; elsewhere the answers set the rigor')
-  if (args.run !== undefined && command === 'resume') throw new UsageError('resume reads the run profile from the plan')
+  const replay = command === 'args' && args.slate !== undefined && args.answers === undefined && !args.unattended
+  if ((replay || command === 'resume') && (args.run !== undefined || args.breadth !== undefined)) throw new UsageError('resume reads the profile from the plan')
   const repoRoot = topLevel(resolve(args['repo-root'] ?? '.'))
   if (command === 'questions') return JSON.stringify(printQuestions(repoRoot, args), null, 2)
   if (command === 'card') return card(readSession(repoRoot, args))
+  if (command === 'args') return JSON.stringify(replay ? resume(repoRoot, args.slate, true) : savedArgs(readSession(repoRoot, args).marker))
   if (command === 'pins') {
     const { marker, rows } = readSession(repoRoot, args)
-    const changed = rows.filter((entry) => entry.changed).map(({ question, value, fallback }) => pinOf(question.id, { answer: value, default: fallback }))
+    const changed = rows.filter((entry) => entry.changed || entry.source).map(({ question, value, fallback, source }) => pinOf(question.id, { answer: value, default: fallback, source }))
     return JSON.stringify([pinOf('recorded', marker), ...changed], null, 2)
   }
   if (command === 'resume') return resume(repoRoot, args.slate)
-  throw new UsageError('intake.mjs questions|card|pins|resume (see the header)')
+  throw new UsageError('intake.mjs questions|card|pins|args|resume (see the header)')
 }
 
 runCli(main)

@@ -187,7 +187,7 @@ import {
 import { hostname, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { canonicalTier, validateResolvedPolicy } from './devflow-policy.mjs'
+import { SESSION_LIMITS, canonicalTier, validateResolvedPolicy } from './devflow-policy.mjs'
 import { LEDGER_DIFF, RECOVERY_PREFIX, ledgerDiffEnv, loadRunDir, recoveredRemediations, validatedIntegrationPasses } from './dev-flow-exit.mjs'
 import { classifyIntegrationFinders } from './lib/integration-finder-requirements.mjs'
 import { authenticateCheckerCycle, authenticateIntegratorReceipt, authenticatePreCycleRemediation, integratorReceiptObservationErrors } from './lib/integrator-receipt-auth.mjs'
@@ -2684,6 +2684,18 @@ function finderSelection(policy) {
     .map(({ stage, configured, requested, effective }) => ({ stage, configured, requested, effective }))
 }
 
+export function sourcedLimits(policy) {
+  const limits = new Map()
+  for (const pin of policy?.operator_pins ?? []) {
+    const match = /^intake ([a-z-]+) = (.*)$/.exec(pin)
+    if (!match || !SESSION_LIMITS.some(([id]) => id === match[1])) continue
+    let data
+    try { data = JSON.parse(match[2]) } catch { continue }
+    if (data?.source !== undefined) limits.set(pin, { ...data, id: match[1] })
+  }
+  return limits
+}
+
 // The pins planPolicy derives from a resolution's gate-budget disclosures.
 export const GATE_PIN = /^gate (?:full_gate_runs|max_concurrent_full_gates)=/
 const gatePins = (policy) => (Array.isArray(policy?.disclosures) ? policy.disclosures : [])
@@ -2729,10 +2741,16 @@ export function lanePolicyProjection(plan, lane, policyFile) {
   // and a pin kept from an earlier resolution would contradict that. A fresh run may start from
   // an earlier run's projection, which carries the pins already.
   const carried = (policy.disclosures ?? []).filter(({ kind }) => kind === 'operator pin').map(({ detail }) => detail)
-  const pins = profile.operator_pins.filter((pin) => !GATE_PIN.test(pin) && !carried.includes(pin))
+  const limits = sourcedLimits(plan.policy)
+  const pins = profile.operator_pins.filter((pin) => !GATE_PIN.test(pin) && !carried.includes(pin) && !limits.has(pin))
   const projection = kickoffPolicyProjection(policy, profile)
-  return pins.length === 0 ? projection
-    : { ...projection, disclosures: [...(policy.disclosures ?? []), ...pins.map((detail) => ({ kind: 'operator pin', detail }))] }
+  if (!pins.length && !limits.size) return projection
+  const disclosures = (policy.disclosures ?? []).filter(({ kind }) => !limits.size || kind !== 'session limit')
+  for (const { id, answer, default: baseline, source } of limits.values()) {
+    const own = id === 'agent-runs' && source === 'profile' ? profile.breadth.max_agent_runs : undefined
+    disclosures.push({ kind: 'session limit', detail: `${id} ${own ?? answer} (default ${own ?? baseline}, source ${source})` })
+  }
+  return { ...projection, disclosures: [...disclosures, ...pins.map((detail) => ({ kind: 'operator pin', detail }))] }
 }
 
 // ---------------------------------------------------------------------------

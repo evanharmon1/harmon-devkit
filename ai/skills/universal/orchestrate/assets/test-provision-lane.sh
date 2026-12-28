@@ -141,7 +141,7 @@ function snapshot(root) {
   return entries
 }
 let serial = 0
-function fixture(maxInFlight, parallel = 4, conductor, extraFence = [], originalFence, issueOneUrl, waveless = false) {
+function fixture(maxInFlight, parallel = 4, conductor, extraFence = [], originalFence, issueOneUrl, waveless = false, limits, laneRigor) {
   const selectedPolicy = structuredClone(policy)
   selectedPolicy.breadth.max_parallel_agents = parallel
   if (maxInFlight !== undefined) selectedPolicy.breadth.max_in_flight = maxInFlight
@@ -162,6 +162,19 @@ function fixture(maxInFlight, parallel = 4, conductor, extraFence = [], original
   const token = node(repo, writer, ['lock', 'acquire', '--slate', 's', '--session', 'owner', '--issues', '1'])
   const lane = { lane: 'l1', issue: 1, ...(waveless ? {} : { wave: 1 }), branch: 'lane-one', run_id: 'run-one',
     fence: originalFence ?? [{ path: 'src/one', note: 'owned section' }, ...extraFence], expansions: [] }
+  let laneResolved
+  if (limits) {
+    writeFileSync(join(repo, '.devflow.toml'), policySource)
+    writeFileSync(join(repo, 'answers.json'), JSON.stringify({ mode: 'customize', answers: limits }))
+    const intake = (cmd) => JSON.parse(node(repo, join(assets, 'intake.mjs'), [cmd, '--answers', 'answers.json']))
+    const effective = JSON.parse(node(repo, join(support, 'devflow-policy.mjs'), ['resolve', '--policy', '.devflow.toml',
+      '--registry', join(repo, 'agent-registry.json'), '--task-targets', join(support, '../../../../schemas/fixtures/devflow-conformance/task-targets.json'), '--json', ...intake('args')]))
+    selectedPolicy.breadth = planPolicy(effective).breadth
+    if (laneRigor) laneResolved = JSON.parse(node(repo, join(support, 'devflow-policy.mjs'), ['resolve', '--policy', '.devflow.toml',
+      '--rigor', laneRigor, '--registry', join(repo, 'agent-registry.json'), '--task-targets', join(support, '../../../../schemas/fixtures/devflow-conformance/task-targets.json'), '--json', ...intake('args')]))
+    selectedPolicy.operator_pins = intake('pins')
+    parallel = selectedPolicy.breadth.max_parallel_agents
+  }
   const plan = {
     ...(conductor ? { repo: conductor } : {}), base_sha: base, policy: selectedPolicy,
     lane_profiles: [{ lane: 'l1', policy: { ...selectedPolicy, caps: { ...selectedPolicy.caps, wall_clock_min: 90 } } }],
@@ -169,6 +182,7 @@ function fixture(maxInFlight, parallel = 4, conductor, extraFence = [], original
     issues: [{ number: 1, title: 'Support {{branch}} and `quotes`', url: issueOneUrl ?? (conductor ? `https://github.com/${conductor}/issues/1` : 'https://example.test/issues/1'), verdict: 'valid', candidate_files: ['src/one'], blocked_by: [] }],
     overlaps: [], ...(waveless ? {} : { waves: [{ number: 1, issues: [1] }] }), lanes: [lane],
   }
+  if (laneResolved) plan.lane_profiles[0].policy = planPolicy(laneResolved, { operatorPins: selectedPolicy.operator_pins })
   const facts = {
     worktree_path: repo, harness: 'codex-cli', harness_text: 'Codex CLI', effort: 'high',
     codex_model_id: 'fixture-model', codex_launch_flags: '-s workspace-write', scratch_dir: temporary,
@@ -196,7 +210,7 @@ function fixture(maxInFlight, parallel = 4, conductor, extraFence = [], original
   publish(); saveFacts()
   const args = (name = 'l1') => {
     const profile = plan.lane_profiles?.find((entry) => entry.lane === name)?.policy ?? plan.policy
-    const full = structuredClone(resolvedPolicy)
+    const full = structuredClone(laneResolved ?? resolvedPolicy)
     full.rigor = { ...full.rigor, level: profile.rigor, source: 'operator' }
     full.rounds = { ...full.rounds, full_gate_runs: null, ...profile.caps }
     full.breadth = { ...full.breadth, ...profile.breadth, max_in_flight: profile.breadth.max_in_flight ?? profile.breadth.max_parallel_agents }
@@ -1105,6 +1119,56 @@ const { assertDispatchCapacity } = await import(writer)
 assert.throws(() => assertDispatchCapacity(missingIssue.root, missingIssue.plan, missingIssue.plan.lanes[1], 's'),
   (error) => error.name !== 'TypeError' && /missing issue|validation/.test(error.message))
 console.log('PASS: a missing historical issue refuses cleanly instead of throwing TypeError')
+
+// #2659: the real provisional admission counts the candidate once against both numeric limits.
+{
+  const f = fixture(undefined, undefined, undefined, [], undefined, undefined, false, { 'parallel-lanes': 2, 'in-flight': 6 })
+  assert.deepEqual(f.plan.policy.breadth, { max_parallel_agents: 2, max_in_flight: 6, max_agent_runs: 6 })
+  node(f.repo, command, f.args())
+  addSecond(f)
+  node(f.repo, writer, ['lock', 'acquire', '--slate', 's', '--session', 'owner', '--owner-token', f.token, '--issues', '1,2,3,4,5,6,7'])
+  const states = {}
+  f.plan.merge_queue = []
+  for (const number of [3, 4, 5, 6, 7]) {
+    const url = `https://example.test/issues/${number}`, pr = 100 + number
+    f.plan.issues.push({ number, title: 'delivery', url, verdict: 'handed-off', candidate_files: [], blocked_by: [], pr })
+    f.plan.merge_queue.push({ issue: number, pr })
+    states[url] = { state: 'OPEN', labels: [] }
+  }
+  f.publish()
+  live(f, { ...states, 'https://example.test/issues/3': { state: 'OPEN', labels: [{ name: 'claim:gpt' }] },
+    'https://example.test/pull/106': { state: 'MERGED' }, 'https://example.test/pull/107': { state: 'CLOSED' } })
+  refusal(f, /max_parallel_agents 2: working 3, in-flight 5/, command, f.args('l2'))
+  live(f, states)
+  refusal(f, /max_in_flight 6: working 2, in-flight 7/, command, f.args('l2'))
+  live(f, { ...states, 'https://example.test/pull/107': { state: 'CLOSED' } })
+  const admitted = JSON.parse(node(f.repo, command, f.args('l2')))
+  const { dispatch_admission: counted } = JSON.parse(readFileSync(join(admitted.record_directory, 'run.json')))
+  assert.deepEqual([counted.working, counted.in_flight], [2, 6])
+}
+for (const deep of [false, true]) {
+  const f = fixture(undefined, undefined, undefined, [], undefined, undefined, false,
+    deep ? { 'parallel-lanes': 2 } : { 'agent-runs': 1 }, deep ? 'deep' : undefined)
+  const cap = deep ? 20 : 1
+  if (deep) assert.equal(f.plan.policy.breadth.max_agent_runs, 6)
+  const result = JSON.parse(node(f.repo, command, f.args()))
+  const state = join(result.record_directory, 'monitor.json')
+  const reserve = (event) => spawnSync('bash', [join(assets, 'dev-flow-monitor.sh'), 'reserve-agent-run', '--state', state,
+    '--event', event, '--max-agent-runs', String(cap), '--writer', 'feature-owner', '--active-state', result.active_state_path,
+    '--run-id', 'run-one', '--branch', 'lane-one', '--generation', '1', '--repo-root', f.repo,
+    '--harness', 'codex-cli', '--model', 'fixture-model', '--effort', 'high', '--role', 'implementer', '--stage', 'implement'], { cwd: f.repo, encoding: 'utf8' })
+  if (deep) {
+    for (let n = 2; n <= 7; n++) assert.equal(reserve(`remediation-${n}`).status, 0)
+    assert.equal(JSON.parse(readFileSync(state)).agent_run_budget.reservations.length, 7)
+    continue
+  }
+  assert.match(reserve('dispatch-l1-a1').stdout, /adopt agent-run dispatch-l1-a1 1\/1/)
+  const second = reserve('remediation-1')
+  assert.equal(second.status, 2)
+  assert.match(second.stdout + second.stderr, /agent-run budget exhausted \(1\/1\)/)
+  assert.equal(JSON.parse(readFileSync(state)).agent_run_budget.reservations.length, 1)
+}
+console.log('PASS: numeric intake enforces working, in-flight and per-issue reservations')
 
 const cappedWorking = capacityFixture(1, 3)
 node(cappedWorking.repo, command, cappedWorking.args())
