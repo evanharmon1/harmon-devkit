@@ -1869,7 +1869,8 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
      does not report exactly one level, or that level differs from the requested
      level, discard the result, record no receipt, and report the blocker to
      the operator with the requested level and the reported level or levels
-     (or `missing`).
+     (or `missing`). When the level is missing, also report the path of
+     `<stderr-file>` and its error lines.
 
      Stamp `producer` as `{harness: "codex-cli", model: "<operator-chosen-model>", tier: "<resolved tier>"}`.
      The collector follows `ai/agents/integrator.md` ("Read-only snapshot

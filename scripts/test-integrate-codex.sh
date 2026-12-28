@@ -10230,12 +10230,10 @@ for bad_case in "real|parallel" "real|with-push x" "garbage|with-push" "empty|wi
         fail "the snippet must never reach the trigger on $bad_kind/$bad_value: $snippet_out"
 done
 
-# integration-r1-codex-cloud-1: /integrate decides the timing BEFORE its checks
-# watch, or every value inherits the watch's wait and behaves like after-ci.
-# The skill's own §2 snippet is run as written for each value, and its place
-# in the procedure is pinned ahead of the watch and the dispatch.
-echo "==> /integrate resolves the review order before its checks watch, for each value"
 integrate_md="$repo_root/ai/skills/universal/integrate/SKILL.md"
+
+# Run the snapshot command with both versions of the Codex effort option.
+echo "==> /integrate sets the requested Codex effort and captures stderr"
 python3 - "$integrate_md" "$test_tmp" <<'PYEFFORT'
 import os, re, subprocess, sys
 from pathlib import Path
@@ -10245,7 +10243,8 @@ block, = (b for b in re.findall(r"^ *```sh\n(.*?)^ *```$", skill.read_text(), re
           if "codex -a never exec -s read-only" in b)
 raw = block
 after = " ".join(skill.read_text().split(raw, 1)[1].split("Stamp `producer`", 1)[0].split())
-for phrase in ("first `user` line", "exactly one level", "differs from the requested level", "discard the result", "record no receipt", "report the blocker"):
+for phrase in ("first `user` line", "exactly one level", "differs from the requested level", "discard the result", "record no receipt", "report the blocker",
+               "the path of `<stderr-file>` and its error lines"):
     assert phrase in after, phrase
 work = tmp / "snapshot"
 work.mkdir()
@@ -10273,6 +10272,11 @@ for help_text, effort in [("--effort <LEVEL>", ["--effort", "low"]),
     assert (work / "banner").read_text() == "reasoning effort: low\n", help_text
 PYEFFORT
 
+# integration-r1-codex-cloud-1: /integrate decides the timing BEFORE its checks
+# watch, or every value inherits the watch's wait and behaves like after-ci.
+# The skill's own §2 snippet is run as written for each value, and its place
+# in the procedure is pinned ahead of the watch and the dispatch.
+echo "==> /integrate resolves the review order before its checks watch, for each value"
 skill_timing_snippet="$(awk '
     /^ *```sh$/ { block = ""; inside = 1; next }
     /^ *```$/ && inside { if (block ~ /trigger-timing/) { printf "%s", block; exit } inside = 0; next }
