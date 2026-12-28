@@ -9,7 +9,7 @@ const execute = promisify(execFile)
 const wrapper = fileURLToPath(new URL('./gh-ro.sh', import.meta.url))
 const agent = process.env.FOREMAN_DEVCONTAINER === 'agent'
 const MiB = 1024 * 1024
-const limits = { requests: 180, logs: 50, perLog: 4 * MiB, total: 32 * MiB, searchMs: 180_000, callMs: 15_000 }
+const limits = { requests: 300, logs: 150, perLog: 4 * MiB, total: 32 * MiB, searchMs: 180_000, callMs: 15_000 }
 const deadline = performance.now() + limits.searchMs
 const report = { requests: 0, logs: 0, bytes: 0, failures: [] }
 const validId = n => Number.isSafeInteger(n) && n > 0
@@ -35,8 +35,7 @@ async function read(path, log = false) {
     const { stdout } = await pending
     const text = new TextDecoder('utf-8', { fatal: true }).decode(stdout)
     if (!log) return JSON.parse(text)
-    if (stdout.length < maxBuffer && report.bytes < limits.total && stamp.test(text) && text.endsWith('\n') &&
-        !/(?:log|output).{0,40}truncated|truncated.{0,40}(?:log|output)/i.test(text)) return text.split('\n')
+    if (stdout.length < maxBuffer && report.bytes < limits.total && stamp.test(text) && text.endsWith('\n')) return text.split('\n')
   } catch { /* Never echo child diagnostics, raw logs or signed redirects. */ }
   throw new Error(`unreadable, incomplete or over limit: ${path}`)
 }
@@ -56,6 +55,19 @@ async function list(path, key) {
       rows.set(row.id, row)
     }
     if (rows.size === total) return rows
+  }
+}
+
+// Consume successful reads in input order before reporting any gap in the batch.
+async function* batches(items, fetch) {
+  for (let i = 0; i < items.length; i += 4) {
+    const batch = items.slice(i, i + 4)
+    const results = await Promise.allSettled(batch.map(fetch))
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'fulfilled') yield [batch[index], result.value]
+    }
+    const gap = results.find(result => result.status === 'rejected')
+    if (gap) throw gap.reason
   }
 }
 
@@ -138,11 +150,12 @@ async function search() {
   const runs = await list(`workflows/${owner.workflow_id}/runs?created=${period}`, 'workflow_runs')
   requireRead(runs.get(owner.id)?.run_attempt === owner.run_attempt, 'subject missing or changed')
   const candidates = new Map()
-  for (const run of runs.values()) {
+  const pending = [...runs.values()].filter(run => {
     requireRead(run.workflow_id === owner.workflow_id && validId(run.run_attempt) && run.head_sha &&
       Date.parse(run.created_at) >= Date.parse(from) && Date.parse(run.created_at) <= end, 'invalid run')
-    if (run.conclusion === 'success' && run.run_attempt === 1 && run.id !== owner.id) continue
-    const jobs = await list(`runs/${run.id}/jobs?filter=all`, 'jobs')
+    return run.conclusion !== 'success' || run.run_attempt > 1 || run.id === owner.id
+  })
+  for await (const [run, jobs] of batches(pending, r => list(`runs/${r.id}/jobs?filter=all`, 'jobs'))) {
     const attempts = new Set()
     for (const j of jobs.values()) {
       requireRead(j.run_id === run.id && validId(j.run_attempt) && j.run_attempt <= run.run_attempt &&
@@ -153,10 +166,6 @@ async function search() {
       const date = Date.parse(j.completed_at)
       requireRead(Number.isFinite(date) && j.name && run.head_branch && !candidates.has(j.id), 'missing job evidence')
       if (j.id === current.id || date >= end) continue
-      // A result-only rollup repeats the upstream failure without executing tests.
-      const failed = j.steps?.filter(s => s.conclusion === 'failure')
-      if (repo === 'evanharmon1/harmon-devkit' && failed?.length === 1 &&
-          /^Verify (?:required jobs succeeded|the container assertions matched their predicate)$/.test(failed[0].name)) continue
       candidates.set(j.id, { run: run.id, job: j.id, name: j.name, attempt: j.run_attempt,
         branch: run.head_branch, date: j.completed_at, sha: run.head_sha })
     }
@@ -169,37 +178,32 @@ async function search() {
   }
 
   const earlier = [...candidates.values()].sort((a, b) => a.date.localeCompare(b.date))
-  for (let i = 0; i < earlier.length; i += 4) {
-    const batch = earlier.slice(i, i + 4)
-    const logs = await Promise.all(batch.map(j => read(`jobs/${j.job}/logs`, true)))
-    for (const [index, rows] of logs.entries()) {
-      const evidence = batch[index], found = new Set()
-      for (const raw of rows) {
-        const line = normalize(raw)
-        const matches = shapes.get(numeric(line))
-        if (!matches) continue
-        for (const result of matches) {
-          if (result === exact.get(line)) found.add(result)
-          else if (!result.ambiguous.length) result.ambiguous.push({ ...evidence, line: display(line) })
-        }
+  for await (const [evidence, rows] of batches(earlier, j => read(`jobs/${j.job}/logs`, true))) {
+    const found = new Set()
+    for (const raw of rows) {
+      const line = normalize(raw)
+      for (const result of shapes.get(numeric(line)) ?? []) {
+        if (result === exact.get(line)) found.add(result)
+        else if (!result.ambiguous.length) result.ambiguous.push({ ...evidence, line: display(line) })
       }
-      for (const result of found) result.matches.push(evidence)
     }
+    for (const result of found) result.matches.push(evidence)
   }
   requireRead(performance.now() < deadline, 'search timed out')
-  for (const result of report.failures) {
-    result.status = result.ambiguous.length ? 'could-not-tell' : result.matches.length ? 'seen-before' : 'first-sighting'
-  }
-  requireRead(!report.failures.some(r => r.ambiguous.length), 'lines differ only in numbers')
-  return report.failures.some(r => r.matches.length) ? 1 : 0
 }
 
 try {
-  process.exitCode = await search()
+  await search()
 } catch (error) {
-  report.reason = display(clean(error.message))
-  for (const failure of report.failures) failure.status ??= 'could-not-tell'
-  process.exitCode = 2
+  report.reason = display(clean(error.message)) || 'incomplete search'
 }
+for (const result of report.failures) {
+  result.status = result.matches.length ? 'seen-before'
+    : report.reason || result.ambiguous.length ? 'could-not-tell' : 'first-sighting'
+}
+if (report.failures.some(r => r.ambiguous.length)) report.reason ??= 'lines differ only in numbers'
+const seen = report.failures.some(r => r.matches.length)
+if (seen && report.reason) report.reason = display(`sighting list may be incomplete: ${report.reason}`)
+process.exitCode = seen ? 1 : report.reason ? 2 : 0
 report.status = ['first-sighting', 'seen-before', 'could-not-tell'][process.exitCode]
 console.log(JSON.stringify(report))

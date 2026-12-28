@@ -160,7 +160,11 @@ if [ -n "${SIGHTINGS_DIR:-}" ]; then
     elif [[ "$route" == runs_*_jobs\?filter=all* ]]; then
         route="${route%%\?*}_${route##*page=}"
     fi
+    if [[ -f "$SIGHTINGS_DIR/wait-$route" ]]; then
+        until [[ -f "$SIGHTINGS_DIR/done-$(<"$SIGHTINGS_DIR/wait-$route")" ]]; do sleep 0.02; done
+    fi
     cat "$SIGHTINGS_DIR/$route"
+    touch "$SIGHTINGS_DIR/done-$route"
     exit 0
 fi
 
@@ -504,6 +508,7 @@ assert result["failures"][0]["matches"] == [
     dict(run=10, job=11, name="old-job", branch="main", date=old["completed_at"], attempt=1, sha=run["head_sha"])]
 case("no dependence on previous target or group", 1, a, lines("  AssertionError: hook   waited 7 s instead of returning at the short deadline"))
 case("unnamed previous failure", 0, a, sample(160497939319))
+case("truncated output in test name", 1, a, lines("PASS log truncated at newline") + b)
 case("different assertion", 0, a, b.replace("short deadline", "long deadline"))
 case("same PR, cancelled parent", 1, a, b, runs_1=page("workflow_runs", [run, dict(prior, head_branch="feature", conclusion="cancelled")]))
 case("newer failure excluded", 0, a, b, runs_10_jobs_1=page("jobs", [green, dict(old, completed_at="2026-12-29T00:00:00Z")]))
@@ -538,7 +543,7 @@ for label, changed in [
     ("timeout", {"jobs_30": dict(job, conclusion="timed_out")}),
     ("obsolete attempt", {"runs_20": dict(run, run_attempt=2)}),
     ("expired current", {"jobs_30_logs": None}), ("expired prior", {"jobs_11_logs": None}),
-    ("truncated", {"jobs_11_logs": b[:-1]}), ("truncation warning", {"jobs_11_logs": lines("Log truncated")}),
+    ("truncated", {"jobs_11_logs": b[:-1]}),
     ("empty log", {"jobs_11_logs": ""}), ("not a log", {"jobs_11_logs": "access denied\n"}),
     ("bad JSON", {"runs_1": "?"}), ("wrong workflow", {"runs_1": page("workflow_runs", [run, dict(prior, workflow_id=8)])}),
     ("page unavailable", {**pages, "runs_2": None}),
@@ -560,9 +565,32 @@ for label, changed in [
 
 # The first batch contains a match. The second batch is unreadable.
 many = [old, green] + [dict(old, id=i) for i in range(40, 44)]
-late = case("late error", 2, a, b, runs_10_jobs_1=page("jobs", many),
+late = case("late error", 1, a, b, runs_10_jobs_1=page("jobs", many),
             jobs_40_logs=b, jobs_41_logs=b, jobs_42_logs=b, jobs_43_logs=None)
 assert late["failures"][0]["matches"] and "43/logs" in late["reason"]
+assert late["failures"][0]["status"] == "seen-before" and "incomplete" in late["reason"]
+mixed = case("same batch error", 1, a, b, runs_10_jobs_1=page("jobs", [green, many[2], old]), jobs_40_logs=None)
+assert mixed["failures"][0]["matches"][0]["job"] == 11 and "40/logs" in mixed["reason"]
+mixed = case("exact and ambiguous", 1, consumer, lines("FAIL suite.case expected HTTP 500") + consumer)
+assert mixed["failures"][0]["status"] == "seen-before" and "numbers" in mixed["reason"]
+assert "incomplete" in mixed["reason"]
+
+# Make alternate job lists finish last in a batch of four. All three earlier
+# jobs have the same timestamp, so inserting them in arrival order would show.
+extra = [dict(run, id=i) for i in (21, 22)]
+inputs = dict(runs_1=page("workflow_runs", [run, prior, *extra]))
+for r in extra:
+    i = r["id"]
+    inputs[f"runs_{i}_jobs_1"] = page("jobs", [dict(old, id=i, run_id=i)])
+    inputs[f"jobs_{i}_logs"] = b
+answers = []
+for slow, fast in [(10, 22), (22, 10)]:
+    (routes / f"done-runs_{fast}_jobs_1").unlink(missing_ok=True)
+    wait = routes / f"wait-runs_{slow}_jobs_1"
+    wait.write_text(f"runs_{fast}_jobs_1")
+    answers.append(case("concurrent job lists", 1, a, b, **inputs))
+    wait.unlink()
+assert answers[0] == answers[1] and len(answers[0]["failures"][0]["matches"]) == 3
 for days in (0, 31):
     case("invalid days", 2, a, days=days)
     assert not log.read_text()
