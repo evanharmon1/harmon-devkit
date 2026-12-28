@@ -777,10 +777,9 @@ directory: live runs, stages, generations, branches, bound PRs, lane statuses,
 unreconciled reservations, terminal pointer prune candidates, and watcher argv.
 Run it from the conductor checkout (or pass `--repo-root DIR`). Its JSON output
 includes `watcher.argv` for `lane-watch.sh`; review it before re-arming the watcher.
-The recovered watcher observes GitHub and durable lane status without guessing
-lost session names. Reconnect local session supervision explicitly when needed.
-Recovered live lanes preserve bound PR numbers and use each brief's recorded
-local worktree for status head checks, including foreign and unpushed branches.
+A unique matching `surface.json` gives a local spec and `--pane LABEL=PANE_ID`.
+Otherwise `pane_watch` explains the GitHub-only spec. Both preserve PR bindings
+and check status against the brief's worktree, even on foreign, unpushed branches.
 Saved statuses are labelled `current`, `stale`, or `unverifiable` against the
 captured `local_branch_head`; an unavailable local head cannot attest a status.
 Watcher arguments bind the conductor's registry path and immutable kickoff
@@ -894,13 +893,9 @@ the reason, and takes no other fact with it:
   lane that was reactivated for a fix is `working` again). `back-in-draft` is a
   promoted pull request that the watcher read as a draft more than two minutes
   after the promotion: it waits for a live check, not for a merge.
-- `pane`: what the watcher saw in the pane of the lane's current attempt: its
-  stall flag with the threshold that the pane has exceeded, an approval prompt, a reached
-  usage limit. The watcher's state file names the agent, nonce, branch and lane
-  label of each pane it observes (the reader contract at the top of
-  `assets/lane-watch.sh`). The fact is missing while the watcher is not healthy,
-  when no pane is observed for this attempt (a `cloud` spec has none), when the
-  agent is gone, and when the pane last changed before the run started.
+- `pane`: stalls, approval prompts and usage limits for this attempt (see
+  `assets/lane-watch.sh`). Each poll checks the exact agent name and bound pane ID.
+  A missing name or changed ID means gone. Failed, skipped, malformed or duplicate listings preserve pane facts until the degrade window ends.
 
 The rollup states `watcher_health`: `healthy` with a heartbeat newer than twice
 the watcher's own interval (at least two minutes), else `stale`; `unknown` when
@@ -1813,6 +1808,9 @@ for workspace, tab, pane, and agent primitives:
    `<git-common-dir>/dev-flow-v2/slates/<slate-id>/orchestrator/<run-id>/<attempt-nonce>/`,
    confirm prompt delivery (`--wait --until working`), and begin supervision
    (`assets/lane-watch.sh` / `assets/settle-wait.sh`).
+   Before watching any launch or relaunch, including foreign repos, write `surface.json` there in the conductor with
+   `slate`, `run_id`, `nonce`, `lane`, `branch`, `repo` (owner/repo) and the actual
+   `agent` from `.name` and `workspace`, `tab`, `pane` IDs from `herdr agent list`.
 2. **Tabs, panes, and limits:** One named Herdr tab per local PR-owning lane
    is the default; use a pane split for side-by-side helper jobs or
    operator-requested layout overrides, and never create a persistent tab for a
@@ -1913,7 +1911,7 @@ lane is planned, fenced and claimed like any other.
 
 ## Persistent supervision
 
-Watching is the standing mode, not a one-shot step.
+Arm the watcher with the command `resume` prints.
 Consume the watcher's output unfiltered; never hide events for a lane still in
 the current plan, including an idle handed-off lane. No noise reduction is
 shipped.
@@ -1949,7 +1947,7 @@ iteration limit. For an early harness monitor-stop (Claude Code: `TaskStop` on
 that monitor's task), follow the process-ending convention above.
 Pass the watcher the latest `{{deadline}}` among the slate's live lanes, never the earliest: `lane-watch.sh` takes one deadline, so the earliest would stop supervising every later lane and make each re-arm exit at once. A lane past its own deadline is capped by the dispatch-time clock check below, not by the watcher, and its spec leaves the watcher only if it has no open delivery PR. Keep both session and PR observation for retained lanes past that deadline.
 A `WALLCLOCK run: deadline <deadline> reached` event caps implementation time, not supervision of lanes with open delivery PRs: record their capped transitions and render their blockers before re-arming timed lanes with a later deadline. PR-only specs are re-armed regardless of that deadline until `PR-MERGED`, `PR-CLOSED`, or `PR-UNREADABLE`; an exit with outstanding active PR-only specs is an expiry to re-arm. `WATCH-COMPLETE run: no active specs` confirms that none remain. PR-only polling uses `--pr-interval-seconds` (default 300 seconds); timed lanes retain the fast cadence. `RATE-LIMITED github: until=<epoch>` pauses GitHub reads for the primary reset or secondary retry interval while local supervision continues. `PR-UNREADABLE <spec>: #<number> reason=<reason>` retires only that PR-only spec after six consecutive polls return definitive identity/access failures (NOT_FOUND, HTTP 404, or Could not resolve to a PullRequest or Repository). Temporary 5xx, timeout and transport failures stay degraded and keep polling at the PR-only cadence; they never retire a PR-only spec. A timed spec whose degradation window is exhausted keeps its existing `lane-watch: <label>` diagnostic and retires for the current process only. Other active specs keep polling; if none remain active, the watcher exits 1. The next re-arm with the same state file reads that timed spec again and resumes supervision once the read heals; a still-failing read retires it again in that process. Surface stderr on exit 1 and re-arm only after the failing read is reconciled. An exhausted shared Herdr-list episode retires the affected local specs for that process; other specs continue. Reconcile a `PR-UNREADABLE` spec’s access or identity before explicitly starting a new watch state. This event is never readiness.
-
+After the degradation window, Herdr failures retire only unbound local specs while `--pane` lanes keep watching GitHub and retrying the failed read.
 Harness monitor primitives may run their command under a non-Bash shell, so
 always invoke the file as
 `bash <skill-dir>/assets/lane-watch.sh --state-file <git-common-dir>/dev-flow-v2/slates/<slate>/lane-watch.state --registry
@@ -2000,8 +1998,7 @@ The watcher also emits these supervision events:
   changes reset the timer; a terminal report or pane sentinel suppresses it.
 - `OBSERVATION-DEGRADED <lane>: <detail>` fires once per failure episode when a
   Herdr or `gh` read fails (`herdr` names the shared agent-list read). A failed
-  read is never absence or health: investigate the endpoint, and expect the
-  affected timed specs to retire for this process if it keeps failing.
+  read proves neither absence nor health. Investigate `OBSERVATION-DEGRADED <agent>: no usable listing for <N>m` at listing expiry.
 - `HEARTBEAT <lane>: state=<state> age=<seconds>s pr=<state>; ...` summarizes
   every lane after `--heartbeat-minutes` (default 15), including cloud lanes.
   Cloud age measures branch/PR changes; unavailable local progress has age
@@ -2104,7 +2101,7 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
   1. Slate bar (code-fenced plain characters, no emoji): slate id,
      `done`-of-total bar (never `merged`), working lanes and in-flight issues
      against the plan caps, elapsed time, the slate's charged Codex cycles, and
-     the watcher's health with the age of its last heartbeat. `stale` or `unknown`
+     watcher health, heartbeat age and `pane not watched`. `stale` or `unknown`
      means that no stall, pane prompt or usage limit can be shown, which Needs you
      says as well while a lane works: re-arm the watcher.
   2. Lane table (nine fixed columns: `Lane`, `Model`, `Stage`, `Track`, `PR`,
