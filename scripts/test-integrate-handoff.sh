@@ -76,6 +76,7 @@ if (process.argv.length > 3) {
 }
 const first = ['f', 'status', 'resume', 'exits']
 const active = new Set()
+const completed = []
 // An interruption stops scheduling, fails the run and stops worker groups within
 // seconds. We remove their folders once writers stop. Detached probes run to
 // their own limits and can still write after the group is gone.
@@ -121,7 +122,7 @@ for (const [requested, limit, expected] of [[4, '2', 2], [4, '1', 1], [4, undefi
 }
 
 async function runSuite() {
-  const completed = []
+  let peak = 0
   await supervise(Number(jobs), process.env, async part => {
     const started = performance.now(), seen = [], output = []
     let root, since = started
@@ -131,6 +132,7 @@ async function runSuite() {
         detached: true, env: { ...process.env, TMPDIR: root, HANDOFF_SUPERVISED: '1' }, stdio: ['ignore', 'pipe', 'inherit'],
       })
       if (child.pid) active.add(child.pid)
+      peak = Math.max(peak, active.size)
       const closed = new Promise(resolve => {
         child.on('error', err => resolve('with error: ' + err.message))
         child.on('close', () => active.delete(child.pid))
@@ -163,9 +165,11 @@ async function runSuite() {
       }
     }
   })
-  if (!process.exitCode) check(inventory.sort(), completed.sort())
+  const limit = process.env.DEVFLOW_GATE_WORKERS
+  if (/^0*[1-9]\d*$/.test(limit)) assert.ok(peak <= Number(limit), `peak ${peak} exceeds DEVFLOW_GATE_WORKERS=${limit}`)
 }
 await runSuite()
+if (!process.exitCode) check(inventory.sort(), completed.sort())
 SUPERVISOR
 exec 2>&1
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"

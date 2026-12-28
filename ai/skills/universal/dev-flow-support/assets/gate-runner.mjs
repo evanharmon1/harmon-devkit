@@ -28,6 +28,8 @@
 //                            named, usable directory gives reserved mode.
 //   DEVFLOW_GATE_KEEP_FREE   Share of memory kept free, 0 up to but not 1. Default 0.25.
 //   DEVFLOW_GATE_COST_RUNS   Green runs before memory may fall below the estimate (1–32, default 5).
+//   TASK_CONCURRENCY         The caller can lower the worker count with a positive whole number.
+//   DEVFLOW_GATE_WORKERS     The runner overwrites this with the admitted worker count.
 //   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot it runs in,
 //                            or `none`. A runner started inside does not wait.
 //   DEVFLOW_GATE_PROBE_ROOT  Tests only: the root that /proc and /sys are under.
@@ -702,14 +704,13 @@ async function run(opts) {
       const need = { ...estimate, memory_mb: reading?.memory_mb ?? estimate.memory_mb };
       allotment = Math.min(need.cores, machine.capacity.cores ?? need.cores);
       workers = Math.min(allotment, caller);
-      const line = `${gate} is ${cost.class} (${cost.source}): ${need.cores} core(s), ${need.memory_mb} MB (${reading?.source ?? "class estimate"}), ${workers} worker(s)`;
+      let line = `${gate} is ${cost.class} (${cost.source}): ${need.cores} core(s), ${need.memory_mb} MB (${reading?.source ?? "class estimate"}), ${workers} worker(s)`;
+      if (dir.path !== null && machine.unread.length === 0 &&
+          (need.cores >= machine.capacity.cores || need.memory_mb >= machine.capacity.memory_mb))
+        line += `\n${gate} takes this whole machine (${machine.capacity.cores} core(s), ${machine.capacity.memory_mb} MB usable): it runs alone`;
       if (line !== announced) {
-        say(line);
+        line.split("\n").forEach(say);
         announced = line;
-        if (dir.path !== null && machine.unread.length === 0 &&
-            (need.cores >= machine.capacity.cores || need.memory_mb >= machine.capacity.memory_mb)) {
-          say(`${gate} takes this whole machine (${machine.capacity.cores} core(s), ${machine.capacity.memory_mb} MB usable): it runs alone`);
-        }
       }
       const no = countedRefusal(count, ledger.held) ?? refusal(need, machine, ledger, first);
       if (no === null && dir.path !== null) slot = takeSlot(dir.path, gate, cost, need, tags);
@@ -735,9 +736,8 @@ async function run(opts) {
     await sleep(busy > 0 ? 200 : Math.max(0, Math.min(opts.poll * 1000, deadline - now)));
   }
   say(`admitted ${gate} after ${Math.round((performance.now() - started) / 1000)} s`);
-  const env = { ...process.env, DEVFLOW_GATE_SLOT: slot === null ? "none" : slot.file,
-    TASK_CONCURRENCY: String(workers), DEVFLOW_GATE_WORKERS: String(workers) };
-  return runGate(gate, opts.args, slot, env, finish, costs, workers < allotment);
+  return runGate(gate, opts.args, slot, { ...process.env, DEVFLOW_GATE_SLOT: slot === null ? "none" : slot.file,
+    TASK_CONCURRENCY: String(workers), DEVFLOW_GATE_WORKERS: String(workers) }, finish, costs, workers < allotment);
 }
 
 // The attempts of the issue of a run: how many, how the last one ended, an

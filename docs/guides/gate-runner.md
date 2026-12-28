@@ -207,8 +207,10 @@ At admission the runner sets `TASK_CONCURRENCY` and `DEVFLOW_GATE_WORKERS`
 for the gate and its children. Both get the smallest of the class's cores,
 the machine's known cores and the caller's positive whole `TASK_CONCURRENCY`.
 An empty, zero or malformed value adds no limit. A caller can request serial
-execution with `TASK_CONCURRENCY=1`. The slot still reserves the class's full
-cores. Nested gates inherit the outer counts.
+execution with `TASK_CONCURRENCY=1`. The runner does not read `.taskrc.yml`,
+so set `TASK_CONCURRENCY` to preserve a lower limit from that file inside a gate.
+The slot still reserves the class's full cores. Nested gates inherit the outer
+counts.
 
 Task limits how many tasks it runs at once. The handoff test limits its
 own pool to the smaller of `DEVFLOW_GATE_WORKERS` and `HANDOFF_TEST_JOBS`
@@ -245,6 +247,8 @@ ignored. Without readable process data or usable history the class estimates app
 Linked worktrees and clones reusing the same physical Git common directory path share history.
 Set the target below to print its folder. When no affected gate is running, remove that folder
 or all of `costs` to restore class estimates without touching slots, attempts or repository files.
+After moving a gate to a class with more cores, remove that gate's folder because
+the old peaks were measured with fewer workers.
 
 ```sh
 target=check

@@ -481,6 +481,8 @@ machine 30000 0 32768 8
 hold_record "$(slot 1)" '{"format":1,"cores":6,"memory_mb":1}'
 DEVFLOW_GATE_DIR="$gates" launch resize run verify --poll 0.1
 wait_for "the heavy gate to wait" said resize.err "1 held slot(s) take 6 of 8 core(s)"
+printf '400000 100000\n' >"$machine_root/sys/fs/cgroup/cpu.max"
+wait_for "the whole-machine warning at the same worker count" said resize.err "verify takes this whole machine (4 core(s), 24576 MB usable)"
 printf '200000 100000\n' >"$machine_root/sys/fs/cgroup/cpu.max"
 wait_for "the new quota" said resize.err "2 worker(s)"
 let_go
