@@ -32,7 +32,7 @@ Run in the target clone (or name it with --repo-dir). Control paths derive from
 its common Git directory: dev-flow-v2/runs/RUN and integrate-codex/OWNER/REPO/N.json.
 The run's resolved policy supplies trigger timing, carry and integration limits.
 Carry is attempted first unless its policy is fresh. Otherwise wait for the
-handoff gate's required checks (reporting advisory failures) when
+review-checks classification (including Actions on Checks denial) when
 required, reserve and capture, broker-trigger, check to a bounded observation,
 then capture attach.
 No automatic retry trigger: exit 12 returns control to the owner, who may invoke
@@ -190,12 +190,15 @@ wait_for_checks() {
             exit 4
         }
         rc=0
-        result="$("$timeout_bin" -k 1 "$remaining" "$script_dir/readiness-gate.sh" checks \
+        result="$("$timeout_bin" -k 1 "$remaining" "$script_dir/readiness-gate.sh" review-checks \
             --repo "$repo" --pr "$pr" --head "$head")" || rc=$?
         printf '%s\n' "$result" >&2
         if [ "$rc" -eq 0 ]; then
             jq -se --arg head "$head" 'length == 1 and (.[0] |
-              .head == $head and .status == "pass" and .condition == "checks-passed")' \
+              .head == $head and ((.status == "pass" and .condition == "checks-passed") or
+                (.status == "review-only" and .condition == "actions-settled" and
+                 (.checks | type == "array" and any(.bucket == "pass") and
+                  all(.bucket == "pass" or .bucket == "skipping")))))' \
                 <<<"$result" >/dev/null || refuse 'invalid checks verdict'
             return 0
         fi

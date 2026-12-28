@@ -1358,20 +1358,20 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   `review_trigger` ordering, capture the primary rollup read's stdout, exit
   status and stderr. A checks read is a recognised permission denial when its stderr contains
   `Resource not accessible by` (any token kind) or it reports HTTP 403.
-  Only that denial selects the exact-head, fully paginated Actions helper
-  below, where skipped runs never count as pending; every other read failure
-  stays indeterminate.
-
-  ```sh
-  "$support_dir/settle-wait.sh" checks --repo "$repo" --pr <n> \
-      --head <headRefOid> --timeout-seconds 1800 --interval-seconds 30 \
-      --format checks-json
-  ```
-
-  Apply integrator §3: on permission fallback, reserve nothing and trigger
-  nothing, return `pending` with `status=blocked`, `codex_cycle:null` and
-  `finder_cycles:[]`, preserve failing run IDs, and report the checks-read
-  blocker (see #1502); promotion still requires the readiness gate's complete evidence.
+  Only that denial selects the review scheduling fallback. Every other read failure
+  stays indeterminate. Preserve the configured `review_trigger` ordering.
+  For `with-push`, request reviews immediately. For `after-ci`, run
+  `readiness-gate.sh review-checks --repo "$repo" --pr <n> --head <head>`.
+  It uses the fully paginated Actions helper (`settle-wait.sh checks`
+  with `--format checks-json`) on a denied check-runs read. Superseded runs
+  are filtered and skipped runs never count as pending. Require at least one
+  passing run and coverage of every known required context by completed jobs.
+  Exit 0 with `status: review-only` and `condition: actions-settled` on this
+  head authorizes review requests only. A normal `pass` remains valid.
+  Record `checks_evidence: "actions-only"` and `status: blocked` on fallback.
+  Preserve the actual cycles and any findings. If neither result is available,
+  leave the draft blocked and preserve failing run IDs. Even after a review,
+  promotion still requires the readiness gate's complete evidence (#1502).
   On primary success use `readiness-gate.sh checks --repo "$repo" --pr <n> --head <head>`
   for the same required check classification as handoff. Preserve the full
   rollup in `checks[]` and report advisory failures and cancellations to the
@@ -1937,7 +1937,7 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
 
   - **`status: "blocked"` is terminal for the stage**, regardless of verdict,
     cycle presence or review timing. Surface the integrator's §9 blocker
-    report (for the permission fallback, the token cannot read the checks
+    report (for an unresolved permission fallback, the token cannot read the checks
     rollup; see #1502), preserve any failing-run findings it carries, do not
     re-dispatch, and leave the PR draft. This rule takes precedence over every
     pending-result retry below.
@@ -1957,7 +1957,7 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
     finder required: such a result may enter the ordinary receipt and
     adjudication path. Preserve terminal required-CI failure information in a
     required-finder blocker report, leave the PR draft, and do not submit that
-    report for receipt or adjudication. Pending checks and permission-fallback
+    report for receipt or adjudication. Pending checks and unresolved permission-fallback
     results stay in the prior blocked/pending paths.
   - `codex_cycle: null` with verdict `clean` or `findings` when Codex is not
     required (including cap 0), or

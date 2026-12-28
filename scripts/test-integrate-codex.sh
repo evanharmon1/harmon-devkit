@@ -157,8 +157,14 @@ STUB
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' ci >>"$DRIVER_LOG"
-[ "$*" = "checks --repo another/project --pr 37 --head $DRIVER_HEAD" ] || exit 95
+[ "$*" = "review-checks --repo another/project --pr 37 --head $DRIVER_HEAD" ] || exit 95
 case "$DRIVER_CASE" in
+actions-ci)
+    printf '{"status":"review-only","condition":"actions-settled","head":"%s","checks":[{"bucket":"pass"}]}\n' "$DRIVER_HEAD"
+    exit 0 ;;
+empty-actions)
+    printf '{"status":"review-only","condition":"actions-settled","head":"%s","checks":[]}\n' "$DRIVER_HEAD"
+    exit 0 ;;
 failed-ci) exit 7 ;;
 slow-ci) sleep 3 ;;
 required-failed)
@@ -468,6 +474,10 @@ STUB
     assert_driver 8 $'trigger-timing\nci\nreserve'
     run_driver_case failed-ci
     assert_driver 7 $'trigger-timing\nci'
+    run_driver_case actions-ci
+    assert_driver 0 "$clean_steps"
+    run_driver_case empty-actions
+    assert_driver 2 $'trigger-timing\nci'
     run_driver_case advisory-ci
     assert_driver 0 "$clean_steps"
     grep -Fq 'macos-bash-compat' "$driver_tmp/output" || exit 1
