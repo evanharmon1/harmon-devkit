@@ -103,6 +103,15 @@
       "default": { "policy": "breadth.max_in_flight" }
     },
     {
+      "id": "agent-runs",
+      "group": "capacity",
+      "question": "How many agent runs may each issue use?",
+      "explanation": "This limits agent runs per issue. Each issue has its own budget.",
+      "options": [{ "value": "default", "label": "The policy's limit" }],
+      "count": true,
+      "default": { "policy": "breadth.max_agent_runs" }
+    },
+    {
       "id": "full-gates-per-issue",
       "group": "capacity",
       "question": "How many full gate runs may each issue use?",

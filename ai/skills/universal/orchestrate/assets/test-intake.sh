@@ -191,29 +191,38 @@ try {
     } finally { rmSync(outside, { recursive: true }) }
   })
 
-  check('the card marks what differs, and a lane count the policy cannot express', () => {
+  check('numbers are independent and retain their sources, even at the default', () => {
     const text = ok('card', ...answers({ rigor: 'deep', 'parallel-lanes': 2, retro: false, 'board-minutes': 'default', 'always-ask': ['family-fallback', 'cap-overrides', 'scope-changes'] }))
     assert.match(text, /^\* rigor: deep \(default standard\)$/m)
-    assert.match(text, /^\* parallel-lanes: 2 \(default 4\); below the policy's limit, so the orchestrator keeps this one itself$/m)
-    for (const same of ['in-flight: 4', 'retro: no', 'board-minutes: 45', 'dispatch-order: smallest']) assert.match(text, new RegExp(`^  ${same}$`, 'm'))
+    assert.match(text, /^\* parallel-lanes: 2 \(default 4, source operator\)$/m)
+    assert.match(text, /^  in-flight: 4 \(default 4, source profile\)$/m)
+    assert.match(text, /^  agent runs per issue: 20 \(default 20, source profile\)$/m)
+    for (const same of ['retro: no', 'board-minutes: 45', 'dispatch-order: smallest']) assert.match(text, new RegExp(`^  ${same}$`, 'm'))
     assert.equal(text.match(/^\* \S+:/gm).length, 2, 'an answer equal to its default is not marked')
-    // An envelope also sets the agent runs, so it is named only to raise a limit.
-    assert.match(ok('card', ...answers({ 'parallel-lanes': 5, 'in-flight': 15 })), /parallel-lanes: 5 .*needs the policy's fleet envelope, which also sets the agent runs to 30 \(now 6\)/)
-    // Two envelopes have 4 and 4; the one that costs no agent runs is named.
-    assert.match(ok('card', ...answers({ 'parallel-lanes': 4, 'in-flight': 4 })), /needs the policy's deep envelope, which also sets the agent runs to 20 \(now 6\)/)
-    // A lane count alone raises the in-flight limit with it, asked or not, and the pins record both.
     for (const mode of ['customize', 'unattended']) {
-      assert.match(ok('card', ...answers({ 'parallel-lanes': 4 }, mode)), /^\* in-flight: 4 \(default 3\); raised with the lane count; needs the policy's deep envelope, /m)
-      const recorded = pinsFor({ 'parallel-lanes': 4 }, mode)
-      assert.deepEqual(recorded.slice(1), ['intake parallel-lanes = {"answer":4,"default":3}', 'intake in-flight = {"answer":4,"default":3}'])
+      refused(/in-flight 3 is below parallel-lanes 4/, 'card', ...answers({ 'parallel-lanes': 4 }, mode))
+      const pair = answers({ 'parallel-lanes': 2, 'in-flight': 6 }, mode)
+      const recorded = JSON.parse(ok('pins', ...pair))
+      assert.deepEqual(recorded.slice(1), [
+        'intake parallel-lanes = {"answer":2,"default":3,"source":"operator"}',
+        'intake in-flight = {"answer":6,"default":3,"source":"operator"}',
+        'intake agent-runs = {"answer":6,"default":6,"source":"profile"}'])
+      const flags = ['--breadth', 'standard', '--lanes', '2', '--max-in-flight', '6']
+      assert.deepEqual(JSON.parse(ok('args', ...pair)), flags)
       slate('lanes-only', '2026-01-03T00:00:00Z', recorded)
-      assert.match(ok('resume', '--slate', 'lanes-only'), /^\* in-flight: 4 \(default 3\)$/m)
+      underPolicy('schema_version = 3', () => assert.deepEqual(JSON.parse(ok('args', '--slate', 'lanes-only')), flags))
+      assert.match(ok('resume', '--slate', 'lanes-only'), /agent runs per issue: 6 .*source profile/)
     }
-    for (const lower of [{ rigor: 'deep', 'parallel-lanes': 1, 'in-flight': 1 }, { rigor: 'forensic', 'parallel-lanes': 4, 'in-flight': 4 }]) {
-      const kept = ok('card', ...answers(lower))
-      assert.doesNotMatch(kept, /envelope/)
-      assert.equal(kept.match(/below the policy's limit/g).length, 2)
+    for (const [lanes, flight] of [[5, 15], [4, 4], [5, 6], [7, 40], [1, 1], [2, 9]]) {
+      const card = ok('card', ...answers({ 'parallel-lanes': lanes, 'in-flight': flight }))
+      assert.doesNotMatch(card, /envelope|below the policy/)
+      assert.match(card, /agent runs per issue: 6 .*source profile/)
     }
+    assert.match(ok('card', ...answers({ 'agent-runs': 6 })), /^  agent runs per issue: 6 .*source operator/m)
+    assert.match(ok('card', ...answers({ 'agent-runs': 101 }), '--breadth', 'deep'), /agent runs per issue: 101 .*default 20, source operator/)
+    assert.deepEqual(JSON.parse(ok('args', ...answers({ 'agent-runs': 1 }))), ['--breadth', 'standard', '--max-agent-runs', '1'])
+    assert.deepEqual(JSON.parse(ok('args', '--unattended')), [])
+    assert.doesNotMatch(ok('card', '--unattended'), /agent runs per issue|source profile/)
     assert.equal(ok('card', ...answers({}, 'defaults')).match(/^\* \S+:/gm), null)
   })
 
@@ -232,7 +241,10 @@ try {
     assert.match(text, /^Session card: defaults accepted, run profile standardize-repo, 2026-12-22$/m)
     assert.match(text, /^ {2}parallel-lanes: 5\n {2}in-flight: 15$/m)
     const recorded = JSON.parse(ok('pins', ...answers({ 'parallel-lanes': 2 }), ...fleet))
-    assert.deepEqual(recorded, ['intake recorded = {"at":"2026-12-22","mode":"customize","run":"standardize-repo"}', 'intake parallel-lanes = {"answer":2,"default":5}'])
+    assert.deepEqual(recorded, ['intake recorded = {"at":"2026-12-22","mode":"customize","run":"standardize-repo","limit_args":["--run","standardize-repo","--lanes","2"]}',
+      'intake parallel-lanes = {"answer":2,"default":5,"source":"operator"}',
+      'intake in-flight = {"answer":15,"default":15,"source":"profile"}',
+      'intake agent-runs = {"answer":30,"default":30,"source":"profile"}'])
     slate('fleet', '2026-01-04T00:00:00Z', recorded)
     assert.match(ok('resume', '--slate', 'fleet'), /^Session card: customized, run profile standardize-repo, 2026-12-22$/m)
     // The reader refuses another rigor or envelope beside a profile, so neither is offered.
@@ -241,7 +253,9 @@ try {
     assert.equal(JSON.parse(ok('pins', ...answers({ rigor: 'standard' }), ...fleet)).length, 1)
     refused(/answer to rigor: must be one of: standard$/m, 'pins', ...answers({ rigor: 'deep' }), ...fleet)
     refused(/run profile "standardize-repo" conflicts with explicit operator rigor "deep"/, 'questions', '--rigor', 'deep', ...fleet)
-    refused(/6 lanes with 15 in flight is above .*, and run profile standardize-repo takes no other envelope$/m, 'pins', ...answers({ 'parallel-lanes': 6 }), ...fleet)
+    const higher = answers({ 'parallel-lanes': 6 })
+    assert.deepEqual(JSON.parse(ok('args', ...higher, ...fleet)), [...fleet, '--lanes', '6'])
+    assert.match(ok('card', ...higher, ...fleet), /parallel-lanes: 6 .*source operator.*\n  in-flight: 15 .*source profile.*\n  agent runs per issue: 30 .*source profile/)
     for (const command of [['questions'], ['card', '--unattended'], ['pins', '--unattended']]) refused(/run profile "unknown" has no \[run\.unknown\] table/, ...command, '--run', 'unknown')
     assert.equal(run('resume', '--slate', 'fleet', ...fleet).status, 2)
     for (const profile of ['', 3, null]) {
@@ -253,10 +267,9 @@ try {
   check('answers outside the policy limits are refused', () => {
     for (const [pattern, given] of [
       [/in-flight 3 is below parallel-lanes 4/, { 'parallel-lanes': 4, 'in-flight': 3 }], [/in-flight 3 is below parallel-lanes 4/, { 'parallel-lanes': 4, 'in-flight': 'default' }],
-      [/5 lanes with 5 in flight is above .* envelopes that allow it: forensic \(6 lanes, 6 in flight\), fleet \(5 lanes, 15 in flight\)/, { 'parallel-lanes': 5 }],
-      [/whole number/, { 'parallel-lanes': 0 }], [/whole number/, { 'in-flight': '4' }],
-      [/5 lanes with 6 in flight is above the policy's limit of 3 lanes and 3 in flight, and no envelope has it; envelopes that allow it: forensic \(6 lanes, 6 in flight\), fleet \(5 lanes, 15 in flight\)/, { 'parallel-lanes': 5, 'in-flight': 6 }],
-      [/above the policy's limit .* envelopes that allow it: fleet/, { 'in-flight': 9 }], [/envelopes that allow it: none/, { 'parallel-lanes': 7, 'in-flight': 40 }],
+      [/in-flight 3.*parallel-lanes 5.*raise in-flight to 5 or lower parallel-lanes to 3/, { 'parallel-lanes': 5 }],
+      [/integer/, { 'parallel-lanes': 0 }], [/integer/, { 'in-flight': '4' }], [/integer/, { 'agent-runs': 1.5 }],
+      [/whole number/, { 'full-gates-per-issue': 101 }],
       [/mandatory human approvals/, { 'always-ask': ['scope-changes'] }],
       [/branches = true when worktrees = false/, { teardown: { branches: true, worktrees: false, tabs: true } }],
       ...[{ branches: false }, { worktrees: false }, 'none', null].map((teardown) => [/teardown: must name all of: branches, worktrees, tabs/, { teardown }]),
@@ -310,16 +323,22 @@ try {
 
   check('a resumed slate prints its card from the pins and asks nothing', () => {
     const recorded = pinsFor({ rigor: 'deep', slate: 'issues 12, 13', 'parallel-lanes': 2, retro: true })
-    assert.equal(recorded[0], 'intake recorded = {"at":"2026-12-22","mode":"customize"}')
+    assert.equal(recorded[0], 'intake recorded = {"at":"2026-12-22","mode":"customize","limit_args":["--breadth","deep","--lanes","2"]}')
     slate('resumed', '2026-02-01T00:00:00Z', ['a hand-written pin', ...recorded])
     assert.deepEqual(JSON.parse(ok('questions', '--slate', 'resumed')), { status: 'planned', questions: [] })
     const text = ok('resume', '--slate', 'resumed')
-    for (const line of ['* rigor: deep (default standard)', '* slate: issues 12, 13 (default milestone-in-flight)', '* parallel-lanes: 2 (default 4); below the policy\'s limit, so the orchestrator keeps this one itself', '* retro: yes (default no)']) assert.ok(text.includes(`${line}\n`), line)
+    for (const line of ['* rigor: deep (default standard)', '* slate: issues 12, 13 (default milestone-in-flight)', '* parallel-lanes: 2 (default 4, source operator)', '* retro: yes (default no)']) assert.ok(text.includes(`${line}\n`), line)
     slate('raised', '2026-02-01T00:00:00Z', pinsFor({ 'parallel-lanes': 5, 'in-flight': 15, 'board-minutes': 15 }))
     assert.doesNotMatch(ok('resume', '--slate', 'raised'), /below the policy's limit/)
     assert.match(text, /Every other setting was at its default on 2026-12-22; a policy change since then is not shown\. Do not ask again\./)
     slate('unasked', '2026-02-02T00:00:00Z', ['a hand-written pin'])
     assert.match(ok('resume', '--slate', 'unasked'), /^Slate unasked was never asked/)
+    assert.deepEqual(JSON.parse(ok('args', '--slate', 'unasked')), [])
+    slate('legacy', '2026-01-01T00:00:00Z', ['intake recorded = {"at":"2026-01-01","mode":"customize"}', 'intake parallel-lanes = {"answer":1,"default":3}'])
+    assert.match(ok('resume', '--slate', 'legacy'), /below the policy's limit/)
+    assert.deepEqual(JSON.parse(ok('args', '--slate', 'legacy')), [])
+    slate('bad-args', '2026-01-01T00:00:00Z', [recorded[0].replace('--lanes', '--rigor')])
+    refused(/malformed intake limit arguments/, 'args', '--slate', 'bad-args')
     assert.deepEqual(JSON.parse(ok('questions', '--slate', 'unasked')).questions, [])
     refused(/has no plan/, 'resume', '--slate', 'missing')
     // A damaged plan is refused; taken for no plan, it would make the session ask again.
@@ -358,10 +377,12 @@ try {
     assert.equal(mixedPins[0], 'intake recorded = {"at":"2026-12-22","mode":"last-slate","from":"last","changes":["rigor","retro"]}')
     slate('mixed', '2026-01-02T00:00:00Z', mixedPins)
     assert.ok(ok('resume', '--slate', 'mixed').startsWith(`${title}\n`))
-    // A new lane count alone does not keep the last in-flight limit; the same count, or an answer, does.
+    // Reuse explicit limits independently and re-resolve the others.
     slate('limits', '2026-03-05T00:00:00Z', pinsFor({ rigor: 'deep', 'parallel-lanes': 2, 'in-flight': 3 }))
     const again = (given) => ok('card', ...answers(given, 'last-slate'))
-    assert.match(again({ 'parallel-lanes': 4 }), /, with changes to parallel-lanes, in-flight, 2026-12-22\n[^]*^ {2}parallel-lanes: 4\n {2}in-flight: 4$/m)
+    refused(/in-flight 3 is below parallel-lanes 4/, 'card', ...answers({ 'parallel-lanes': 4 }, 'last-slate'))
+    assert.match(again({ 'parallel-lanes': 4, 'in-flight': 'default' }), /in-flight: 4 .*source profile/)
+    assert.match(again({ rigor: 'standard' }), /agent runs per issue: 6 .*source profile/)
     assert.match(again({ 'parallel-lanes': 2 }), /^Session card: same as the last slate \(limits\), [^]*^\* in-flight: 3 /m)
     assert.match(again({ 'parallel-lanes': 1, 'in-flight': 3 }), /, with changes to parallel-lanes, 2026-12-22\n[^]*^\* in-flight: 3 /m)
     // Defaults are not recorded, so a slate under another run profile is not the same: the answer is withdrawn.
