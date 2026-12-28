@@ -1854,11 +1854,23 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
      returned JSON envelope to an owner-owned output file outside the sandbox:
 
      ```sh
+     case "$(codex exec --help)" in
+       *--effort*) set -- --effort '<effort>' ;;
+       *) set -- -c 'model_reasoning_effort="<effort>"' ;;
+     esac
      codex -a never exec -s read-only -C "<checkout>" \
        --model "<operator-chosen-model>" \
-       -c 'model_reasoning_effort="<effort>"' \
-       -o "<result-file>" - < "<snapshot-brief-file>"
+       "$@" -o "<result-file>" - < "<snapshot-brief-file>" 2> "<stderr-file>"
      ```
+
+     The owner keeps `<stderr-file>` beside the result outside the sandbox and
+     reads the level that Codex reports in its startup banner: the lines above
+     the first `user` line that begin with `reasoning effort:`. If the banner
+     does not report exactly one level, or that level differs from the requested
+     level, discard the result, record no receipt, and report the blocker to
+     the operator with the requested level and the reported level or levels
+     (or `missing`). When the level is missing, also report the path of
+     `<stderr-file>` and its error lines.
 
      Stamp `producer` as `{harness: "codex-cli", model: "<operator-chosen-model>", tier: "<resolved tier>"}`.
      The collector follows `ai/agents/integrator.md` ("Read-only snapshot
