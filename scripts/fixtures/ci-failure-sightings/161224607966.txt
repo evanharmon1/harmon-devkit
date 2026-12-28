@@ -1,0 +1,4 @@
+2026-12-27T16:44:23.3884459Z ##[group]Run ./scripts/devcontainer-smoke.sh .devcontainer/agent/devcontainer.json
+2026-12-27T16:46:26.5593157Z curl: (22) The requested URL returned error: 403
+2026-12-27T16:46:26.5607956Z ASSERT FAIL: an allowlisted host (api.github.com) is not reachable from the agent container
+2026-12-27T16:46:26.8389521Z ##[error]Process completed with exit code 1.

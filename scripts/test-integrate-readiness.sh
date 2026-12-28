@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Hermetic regression tests for the integration-stage readiness gate and the
-# read-only gh wrapper (ai/skills/universal/integrate/assets/readiness-gate.sh,
-# gh-ro.sh) — formerly the shepherd stage's; renamed with the stage, see
-# specs/dev-flow-v2.md.
+# Regression tests for the integration-stage readiness gate, CI failure
+# sightings and read-only gh wrapper (ai/skills/universal/integrate/assets/
+# readiness-gate.sh, ci-failure-sightings.mjs and gh-ro.sh).
 #
 # The point of the gate is that no condition can be printed-and-promoted past:
 # every fixture below asserts an exit code AND the machine token naming the
@@ -143,6 +142,35 @@ cat >"${bin_dir}/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$GH_LOG"
+
+if [ -n "${SIGHTINGS_DIR:-}" ]; then
+    # Only the two fixed GET shapes are accepted. Never route a fixture to GitHub.
+    [[ "$1 $2 $3" == "api --method GET" ]] || exit 90
+    shift 3
+    allow_color=false
+    if [[ "${1:-}" == --allow-escape-sequences ]]; then
+        allow_color=true
+        shift
+        [[ "$1" == */logs ]] || exit 91
+    fi
+    [[ "$#" == 1 && "$1" == repos/example/repo/actions/* ]] || exit 92
+    route=${1#repos/example/repo/actions/}
+    route=${route//\//_}
+    if [[ "$route" == workflows_* ]]; then
+        [[ "$1" == "repos/example/repo/actions/workflows/7/runs?created=$SIGHTINGS_PERIOD&per_page=100&page="* ]] || exit 93
+        route="runs_${route##*page=}"
+    elif [[ "$route" == runs_*_jobs\?filter=all* ]]; then
+        route="${route%%\?*}_${route##*page=}"
+    fi
+    if [[ -f "$SIGHTINGS_DIR/slow-$route" ]]; then sleep 1; fi
+    if [[ -f "$SIGHTINGS_DIR/wait-$route" ]]; then
+        until [[ -f "$SIGHTINGS_DIR/done-$(<"$SIGHTINGS_DIR/wait-$route")" ]]; do sleep 0.02; done
+    fi
+    if [[ "$allow_color" == false ]] && grep -q $'\033' "$SIGHTINGS_DIR/$route"; then exit 94; fi
+    cat "$SIGHTINGS_DIR/$route"
+    touch "$SIGHTINGS_DIR/done-$route"
+    exit 0
+fi
 
 if [ "${1:-}" = pr ] && [ "${2:-}" = view ] &&
     [[ "$*" = *"--json baseRefOid --jq .baseRefOid"* ]]; then
@@ -384,6 +412,370 @@ chmod +x "${bin_dir}/sleep"
 export PATH="${bin_dir}:$PATH"
 export GH_FIXTURES="$fixtures"
 export GH_LOG="$log"
+
+echo "==> CI failure sightings across branches, attempts and job moves"
+python3 - "$assets" "$source_root/scripts/fixtures/ci-failure-sightings" "$test_tmp" <<'SIGHTINGS'
+from datetime import datetime, timedelta
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import mkdtemp
+from urllib.parse import quote
+
+assets, samples, tmp = map(Path, sys.argv[1:])
+helper = assets / "ci-failure-sightings.mjs"
+log = Path(os.environ["GH_LOG"])
+start = "2026-12-15T00:00:00Z"
+end = "2026-12-28T00:00:00Z"
+step = dict(conclusion="failure", started_at=start, completed_at=end, name="Test")
+run = dict(id=20, workflow_id=7, head_branch="feature", head_sha="a"*40, created_at=start, status="completed",
+           run_attempt=1, conclusion="failure")
+job = dict(id=30, run_id=20, run_attempt=1, name="new-job", completed_at=end,
+           head_sha=run["head_sha"], steps=[step], conclusion="failure")
+prior = dict(run, id=10, head_branch="main", run_attempt=2, conclusion="success")
+old = dict(job, id=11, run_id=10, name="old-job", completed_at="2026-12-22T01:00:00Z")
+green = dict(old, id=12, run_attempt=2, conclusion="success")
+
+
+def page(key, items, count=None):
+    return {key: items, "total_count": len(items) if count is None else count}
+
+
+def sample(number):
+    return (samples / f"{number}.txt").read_text()
+
+
+def lines(*text):
+    return "".join(f"2026-12-22T00:00:00.000Z {line}\n" for line in text)
+
+
+def case(label, code, subject, history=None, *, days=None, program=helper, agent=False, **override):
+    routes = Path(mkdtemp(dir=tmp, prefix="sightings-"))
+    data = dict(jobs_30=job, runs_20=run, jobs_30_logs=subject, runs_20_jobs_1=page("jobs", [job]),
+                runs_1=page("workflow_runs", [run, prior]), runs_10_jobs_1=page("jobs", [green, old]),
+                jobs_11_logs=history if history is not None else lines("unidentified failure"))
+    data.update(override)
+    for name, value in data.items():
+        path = routes / name
+        if value is not None:
+            path.write_text(value if isinstance(value, str) else json.dumps(value))
+    log.write_text("")
+    args = ["node", program, "--repo", "example/repo", "--job", "30"]
+    if days is not None:
+        args.extend(["--days", str(days)])
+    since = datetime.strptime(end, "%Y-%m-%dT%H:%M:%SZ") - timedelta(days=14 if days is None else days)
+    proc = subprocess.run(args, env=dict(os.environ, SIGHTINGS_DIR=str(routes),
+                          SIGHTINGS_PERIOD=quote(f"{since:%Y-%m-%dT%H:%M:%SZ}..{end}"),
+                          FOREMAN_DEVCONTAINER="agent" if agent else "dev"),
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == code, (label, proc.returncode, proc.stdout, proc.stderr)
+    result = json.loads(proc.stdout)
+    assert result["status"] == ["first-sighting", "seen-before", "could-not-tell"][code], (label, result)
+    calls = log.read_text().splitlines()
+    for call in calls:
+        prefix = "api --method GET " + ("--allow-escape-sequences " if call.endswith("/logs") and not agent else "")
+        assert call.startswith(prefix + "repos/example/repo/actions/"), (label, call)
+    if code != 2:
+        assert len(calls) == result["requests"] and result["logs"] >= 1, label
+        assert any("workflows/7/runs?created=" in c and "&per_page=100&page=1" in c for c in calls)
+        assert any("runs/10/jobs?filter=all&per_page=100&page=1" in c for c in calls)
+    return result
+
+
+# The fifteen sanitized excerpts retain job IDs and timestamps. Match each
+# repeated signature to its predecessor, including the green second attempts.
+families = {
+    "test:setup-remote": [156121979021, 156573789702, 157177246238, 157761830462, 159532851858, 159610672031],
+    "Test": [152276955873, 161141939068, 161224607966],
+    "test:gate-runner": [160717289163, 160910642936],
+}
+for target, ids in families.items():
+    previous = None
+    for number in ids:
+        current = sample(number)
+        result = case(number, int(previous is not None), current, previous)
+        assert result["test"] == target and len(result["failures"]) == 1, result
+        previous = current
+both = sample(159906736971)
+case("unittest summary", 0, both, lines("FAILED (failures=1)"))
+error = "ERROR: test_success_and_step_summary (__main__.ConcurrentFixture.test_success_and_step_summary)"
+case("unittest error", 1, lines(error, "Traceback", "FAILED (errors=1)"), lines(error))
+case("only unittest summary", 2, lines("FAILED (errors=1)"))
+heading = "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+unclear = case("repeated heading", 2, lines(heading, "1 !== 2"), lines(heading, "3 !== 4"))
+assert unclear["failures"][0]["ambiguous"][0]["line"] == heading and "colon" in unclear["reason"]
+case("new heading", 0, lines(heading))
+assert case("C owns the failing task chain", 0, both, sample(159918949983))["test"] == "test:verify-ci-parity"
+assert case("D also appears in C's job", 1, sample(159918949983), both)["test"] == "test:consumer-pin-audit"
+assert case("named closure failure", 0, sample(160343693545))["test"] == "test:dev-flow-exit"
+diff = case("format diff before exit", 0, sample(160497939319))
+assert diff["failures"][0]["line"] == "# commit made between that moment and the start of the gate (here: when the"
+
+a = sample(159532851858)
+b = sample(156121979021)
+first = [run] + [dict(run, id=100+i, conclusion="success") for i in range(99)]
+pages = dict(runs_1=page("workflow_runs", first, 101), runs_2=page("workflow_runs", [prior], 101))
+result = case("1.60 vs 1.58 on page two", 1, a, b, **pages)
+assert result["from"] == "2026-12-14T00:00:00.000Z"
+assert result["failures"][0]["matches"] == [
+    dict(run=10, job=11, name="old-job", branch="main", date=old["completed_at"], attempt=1, sha=run["head_sha"])]
+case("no dependence on previous target or group", 1, a, lines("  AssertionError: hook   waited 7 s instead of returning at the short deadline"))
+case("unnamed previous failure", 0, a, sample(160497939319))
+case("truncated output in test name", 1, a, lines("PASS log truncated at newline") + b)
+case("different assertion", 0, a, b.replace("short deadline", "long deadline"))
+case("same PR, cancelled parent", 1, a, b, runs_1=page("workflow_runs", [run, dict(prior, head_branch="feature", conclusion="cancelled")]))
+interrupted = dict(old, id=160977766191, name="test-skills", conclusion="cancelled",
+                   steps=[dict(step, conclusion="cancelled")], completed_at="2026-12-27T05:51:28Z")
+result = case("failure before cancellation", 1, lines("TEST FAIL: timed out waiting for the third runner to look twice more"),
+              jobs_30=dict(job, name="test-skills"), runs_1=page("workflow_runs", [run, dict(prior, conclusion="cancelled")]),
+              runs_10_jobs_1=page("jobs", [interrupted]), jobs_160977766191_logs=sample(160977766191))
+assert result["failures"][0]["matches"][0]["job"] == 160977766191
+case("timeout under another name", 1, a, b, runs_10_jobs_1=page("jobs", [dict(old, conclusion="timed_out")]))
+skip = [interrupted, dict(old, name=job["name"], conclusion="cancelled", steps=[]),
+        dict(old, id=13, conclusion="timed_out", steps=[])]
+assert case("other cancellation or no steps", 0, a, b, runs_10_jobs_1=page("jobs", skip))["logs"] == 1
+case("unreadable cancelled log", 2, a, jobs_30=dict(job, name="test-skills"), runs_10_jobs_1=page("jobs", [interrupted]))
+case("nested timestamps", 1, lines("2026-12-29T12:10:10Z FAIL check"), lines("2026-12-20T07:05:01Z FAIL check"))
+case("newer failure excluded", 0, a, b, runs_10_jobs_1=page("jobs", [green, dict(old, completed_at="2026-12-29T00:00:00Z")]))
+consumer = lines("FAIL suite.case expected HTTP 403", "FAIL suite.case waited 2s")
+result = case("several lines without Task", 1, consumer, lines("FAIL suite.case waited 3s"))
+assert result["test"] == step["name"] and [x["status"] for x in result["failures"]] == ["first-sighting", "seen-before"]
+case("all new", 0, consumer)
+result = case("semantic numbers", 2, consumer, lines("FAIL suite.case expected HTTP 500"))
+assert "403" in result["failures"][0]["line"] and "500" in result["failures"][0]["ambiguous"][0]["line"]
+case("units", 2, lines("FAIL case 12 lines in 8 MiB"), lines("FAIL case 42 lines in 1 MiB"))
+case("percentage", 2, lines("FAIL got 5%"), lines("FAIL got 6%"))
+case("compound duration", 1, lines("FAIL case waited 1m02s"), lines("FAIL case waited 3m45s"))
+case("decorated previous line", 1, a, lines("##[error]\x1b[31mAssertionError: hook waited 2s instead of returning at the short deadline\x1b[0m"))
+case("same run, earlier attempt", 1, a, b, runs_20=dict(run, run_attempt=2),
+     jobs_30=dict(job, run_attempt=2), runs_1=page("workflow_runs", [dict(run, run_attempt=2), prior]),
+     runs_20_jobs_1=page("jobs", [dict(job, run_attempt=2), dict(old, id=17, run_id=20)]),
+     jobs_17_logs=b, jobs_11_logs=lines("other failure"))
+siblings = [dict(old, id=i, conclusion="skipped") for i in range(1000, 1099)]
+case("job page two", 1, a, b, runs_10_jobs_1=page("jobs", [green] + siblings, 101),
+     runs_10_jobs_2=page("jobs", [old], 101))
+case("outside failed step", 2, a, jobs_30=dict(job, steps=[dict(step, started_at="2026-12-27T00:00:00Z")]))
+case("exit only", 2, lines("FAIL: exit status 1"))
+case("step without a target", 0, lines("AssertionError: no identifier"))
+case("exit annotation alone", 2, lines("##[error]Process completed with exit code 1."))
+case("missing step name", 2, consumer, jobs_30=dict(job, steps=[dict(step, name="")]))
+case("temp paths", 1, lines("FAIL read /tmp/work.aBd891/file"), lines("FAIL read /tmp/work.PQ3456/file"))
+case("commit IDs", 1, lines("FAIL sha a123456"), lines("FAIL sha " + "98bd"*10))
+case("ordinary hex words", 0, lines("FAIL abcdefa"), lines("FAIL abcdefb"))
+case("number only", 2, lines("FAIL 1234567"), lines("FAIL 1234568"))
+case("duration", 1, lines("FAIL took 980ms"), lines("FAIL took 1m00.2s"))
+case("duration crosses a second", 1, lines("FAIL after 980ms"), lines("FAIL after 1.02s"))
+case("dot folders", 0, lines("FAIL /repo/.claude/file"), lines("FAIL /repo/.agents/file"))
+case("temporary component", 1, lines("FAIL /tmp/name-a1B2c3/out"), lines("FAIL /tmp/name-z9Y8x7/out"))
+case("runner temporary component", 1, lines("FAIL /work/_temp/one/out"), lines("FAIL /work/_temp/two/out"))
+case("different files", 0, lines("FAIL /tmp/one/a/out"), lines("FAIL /tmp/two/b/log"))
+case("64 digit ID", 1, lines("FAIL " + "abcd1234"*8), lines("FAIL " + "9876dcba"*8))
+curl = lines("download", "curl: (56) connection reset", "##[error]Process completed with exit code 56.")
+case("plain curl", 1, curl, lines("curl: (56) connection reset"))
+case("cleanup in the same second", 1, curl + lines("Post job cleanup."), lines("curl: (56) connection reset"))
+inner = lines('task: Failed to run task "inner": exit status 1', '::group::outer', '##[group]nested',
+              'FAIL before', '##[endgroup]', 'FAIL after', '::endgroup::', 'FAIL unrelated',
+              'task: Failed to run task "suite": task: Failed to run task "outer": exit status 1')
+chosen = case("inner Task", 1, inner, lines("FAIL before"))
+assert chosen["test"] == "outer" and [f["line"] for f in chosen["failures"]] == ["FAIL before", "FAIL after"]
+case("stacked marks", 1, lines("##[error]✗ ✖ check failed"), lines("::error title=test:suite::check failed"))
+stacked = lines("##[error]other", "::error title=suite::##[error]✗ real failure", "tail")
+assert [f["line"] for f in case("annotated cross", 1, stacked, lines("real failure"))["failures"]] == ["real failure"]
+case("workflow annotation", 1, lines("::error title=suite::real failure", "tail"), lines("real failure"))
+trailer = 'task: Failed to run task "suite": exit status 1'
+case("empty group", 1, lines("::group::suite", "::endgroup::", trailer, "connection reset"), lines("connection reset"))
+case("status group", 1, lines("connection reset", "::group::suite", "exit 1", "::endgroup::", trailer), lines("connection reset"))
+case("Task trailer", 1, lines("connection reset", trailer), lines("connection reset"))
+case("only Task status", 2, lines('task: "suite" failed: exit status 1'))
+cancelled = dict(prior, conclusion="cancelled", head_branch=None)
+result = case("cancelled last attempt", 1, a, b, runs_1=page("workflow_runs", [run, cancelled]),
+              runs_10_jobs_1=page("jobs", [old]))
+assert result["failures"][0]["matches"][0]["branch"] == "unknown"
+case("jobless first attempt", 0, a, runs_10_jobs_1=page("jobs", [green]))
+case("jobless last attempt", 0, a, runs_10_jobs_1=page("jobs", [old]))
+network = lines("##[error]download failed with HTTP 502", "##[error]Process completed with exit code 1.")
+result = case("network", 1, network, network, jobs_30=dict(job, steps=[dict(step, name="Download")]))
+assert result["test"] == "Download" and [r["line"] for r in result["failures"]] == ["download failed with HTTP 502"]
+marks = lines("✖ other", "FAILED one", "--- FAIL: TestFoo (0.02s)", "##[error]secondary")
+assert len(case("marks before annotations", 0, marks)["failures"]) == 3
+case("BOM and start skew", 1, lines("setup", "\ufeffFAIL check").replace("\n2026", "\n\ufeff2026"),
+     lines("FAIL check"), jobs_30=dict(job, steps=[dict(step, started_at="2026-12-22T00:00:01Z")]))
+case("empty jobs", 0, a, runs_10_jobs_1=page("jobs", []))
+case("active run with new attempt", 0, a, runs_1=page("workflow_runs", [run, dict(prior, status="in_progress", conclusion=None)]),
+     runs_10_jobs_1=page("jobs", [dict(old, status="requested", conclusion=None)]))
+case("non-failure conclusion", 0, a, b, runs_10_jobs_1=page("jobs", [green, dict(old, conclusion="startup_failure")]))
+case("same outage", 0, a, runs_20_jobs_1=page("jobs", [job, dict(old, id=17, run_id=20)]), jobs_17_logs=b)
+assert not any("/jobs/17/logs" in call for call in log.read_text().splitlines())
+hostile = "FAIL suite.case \x1b[34m$(bad)\x1b[0m\t" + "x"*400
+result = case("untrusted text", 0, lines(hostile))
+shown = result["failures"][0]["line"]
+assert len(shown) == 300 and shown.startswith("FAIL suite.case $(bad) ") and "$(bad)" not in log.read_text()
+dirty = "\x1b[34m" + "z"*400 + "\x1b[0m"
+evidence = case("job metadata", 1, a, b, runs_1=page("workflow_runs", [run, dict(prior, head_branch=dirty)]),
+                runs_10_jobs_1=page("jobs", [green, dict(old, name=dirty)]))["failures"][0]["matches"][0]
+assert evidence["branch"] == evidence["name"] == "z"*300
+case("compare beyond display limit", 0, lines(hostile), lines(hostile + " different"))
+
+for label, changed in [
+    ("missing job", {"jobs_30": None}), ("missing run", {"runs_20": None}),
+    ("missing subject name", {"jobs_30": dict(job, name=None)}),
+    ("cancelled", {"jobs_30": dict(job, conclusion="cancelled")}),
+    ("timeout", {"jobs_30": dict(job, conclusion="timed_out")}),
+    ("obsolete attempt", {"runs_20": dict(run, run_attempt=2)}),
+    ("expired current", {"jobs_30_logs": None}), ("expired prior", {"jobs_11_logs": None}),
+    ("truncated", {"jobs_11_logs": b[:-1]}),
+    ("empty log", {"jobs_11_logs": ""}), ("not a log", {"jobs_11_logs": "access denied\n"}),
+    ("bad JSON", {"runs_1": "?"}), ("wrong workflow", {"runs_1": page("workflow_runs", [run, dict(prior, workflow_id=8)])}),
+    ("page unavailable", {**pages, "runs_2": None}),
+    ("count changed", {**pages, "runs_2": page("workflow_runs", [prior], 102)}),
+    ("duplicate", {**pages, "runs_2": page("workflow_runs", [run], 101)}),
+    ("short page", {"runs_1": page("workflow_runs", [run], 2)}),
+    ("search ceiling", {"runs_1": page("workflow_runs", first, 1000)}),
+    ("no current run", {"runs_1": page("workflow_runs", [prior])}),
+    ("job list unavailable", {"runs_10_jobs_1": None}),
+    ("job page missing", {"runs_10_jobs_1": page("jobs", [old], 2)}),
+    ("no second job page", {"runs_10_jobs_1": page("jobs", [green] + siblings, 101), "runs_10_jobs_2": None}),
+    ("wrong run", {"runs_10_jobs_1": page("jobs", [green, job])}),
+    ("missing date", {"runs_10_jobs_1": page("jobs", [green, dict(old, completed_at=None)])}),
+]:
+    result = case(label, 2, a, lines("other failure"), **changed)
+    assert result["reason"], label
+    if label == "timeout":
+        assert result["reason"] == "timed out, no failure line"
+
+
+def skills_log(*body, final):
+    return lines("##[error]other job", "::group::suite", *body, "::endgroup::",
+                 'task: Failed to run task "suite": exit status 1', "== test-skills groups ==", final)
+
+
+node = skills_log("AssertionError [ERR_ASSERTION]: missing row", "at test.js:42", final="1s finished test:one")
+same = skills_log("AssertionError [ERR_ASSERTION]: missing row", "at test.js:17", final="3s finished test:two")
+case("Node mark", 1, node, same.replace("other job", "another job"))
+different = skills_log("AssertionError [ERR_ASSERTION]: wrong flag", final="3s finished test:two")
+assert case("different tables", 0, different, node)["failures"][0]["line"].startswith("AssertionError [")
+case("bare assertion", 1, skills_log("AssertionError", "at file", final="done"), lines("AssertionError"))
+case("scoped annotation", 1, skills_log("##[error]HTTP 502", "at file", final="done"), lines("HTTP 502"))
+assert case("scoped tail", 1, skills_log("}", final="1s finished test:one"), lines("}"))["failures"][0]["line"] == "}"
+case("outside error ignored", 0, skills_log("unexpected EOF", final="done"), lines("other job", "done"))
+case("nested temp", 1, lines("FAIL /tmp/a-x1/tmp.Q9/run.json"), lines("FAIL /tmp/b-x2/tmp.R8/run.json"))
+case("nested runner temp", 1, lines("FAIL /_temp/one/two/file"), lines("FAIL /_temp/three/file"))
+case("temporary file only", 1, lines("FAIL /tmp/random.123"), lines("FAIL /tmp/random.456"))
+
+other = dict(run, id=15)
+beside = dict(runs_1=page("workflow_runs", [run, prior, other]), runs_10_jobs_1=page("jobs", [green]),
+              runs_15_jobs_1=page("jobs", [dict(old, id=16, run_id=15)]), jobs_16_logs=b)
+assert not case("jobless attempt beside match", 1, a, **beside)["gaps"]
+case("page gap beside match", 1, a, **{**beside, "runs_10_jobs_1": None})
+case("missing middle page", 1, a, b, runs_1=page("workflow_runs", first, 201), runs_2=None,
+     runs_3=page("workflow_runs", [prior], 201))
+case("missing first page", 1, a, b, runs_1=None, runs_2=page("workflow_runs", [prior], 101))
+case("partial job page", 1, a, b, runs_10_jobs_1=page("jobs", [old], 2))
+
+ordered = [dict(old, id=40+i, completed_at=f"2026-12-22T00:00:0{i}Z") for i in range(5)]
+after_gap = dict(runs_10_jobs_1=page("jobs", [green, *[dict(old, id=i) for i in range(44, 39, -1)]]), jobs_44_logs=None,
+                 jobs_43_logs="", jobs_42_logs=lines("other"), jobs_41_logs=lines("other"), jobs_40_logs=b)
+result = case("log gap before later batch", 1, a, **after_gap)
+assert result["failures"][0]["matches"][0]["job"] == 40
+assert all(str(i)+"/logs" in result["reason"] for i in (43, 44))
+after_gap["jobs_40_logs"] = lines("other")
+result = case("multiple gaps without match", 2, a, **after_gap)
+assert all(str(i)+"/logs" in result["reason"] for i in (43, 44))
+after_gap.update(runs_10_jobs_1=page("jobs", [green, *ordered]), jobs_44_logs=b, jobs_43_logs=b, jobs_40_logs=b)
+result = case("newest first", 1, a, **after_gap)
+assert [m["job"] for m in result["failures"][0]["matches"]] == [44, 43, 40]
+
+# The first batch contains a match. The second batch is unreadable.
+many = [old, green] + [dict(old, id=i) for i in range(40, 44)]
+late = case("late error", 1, a, b, runs_10_jobs_1=page("jobs", many),
+            jobs_40_logs=b, jobs_41_logs=b, jobs_42_logs=b, jobs_43_logs=None)
+assert late["failures"][0]["matches"] and "43/logs" in late["reason"]
+assert late["failures"][0]["status"] == "seen-before" and "incomplete" in late["reason"]
+mixed = case("same batch error", 1, a, b, runs_10_jobs_1=page("jobs", [green, many[2], old]), jobs_40_logs=None)
+assert mixed["failures"][0]["matches"][0]["job"] == 11 and "40/logs" in mixed["reason"]
+mixed = case("exact and ambiguous", 1, consumer, lines("FAIL suite.case expected HTTP 500") + consumer)
+assert mixed["failures"][0]["status"] == "seen-before" and "numbers" in mixed["reason"]
+assert "incomplete" in mixed["reason"]
+
+# Make alternate job lists finish last in a batch of four. All three earlier
+# jobs have the same timestamp, so inserting them in arrival order would show.
+extra = [dict(run, id=i) for i in (21, 22)]
+inputs = dict(runs_1=page("workflow_runs", [run, prior, *extra]))
+for r in extra:
+    i = r["id"]
+    inputs[f"runs_{i}_jobs_1"] = page("jobs", [dict(old, id=i, run_id=i)])
+    inputs[f"jobs_{i}_logs"] = b
+answers = []
+for slow, fast in [(10, 22), (22, 10)]:
+    wait = {f"wait-runs_{slow}_jobs_1": f"runs_{fast}_jobs_1"}
+    answers.append(case("concurrent job lists", 1, a, b, **inputs, **wait))
+assert answers[0] == answers[1] and len(answers[0]["failures"][0]["matches"]) == 3
+for days in (0, 31):
+    case("invalid days", 2, a, days=days)
+    assert not log.read_text()
+assert case("30-day search", 0, a, days=30)["from"] == "2026-11-28T00:00:00.000Z"
+
+# Shrink each ceiling in an isolated copy so time and memory bounds are
+# deterministic on shared runners. The production helper has no test flags.
+copy = assets / "probe.mjs"
+source = helper.read_text()
+for limit, reduced in [("searchMs", 0), ("callMs", 0), ("requests", 6), ("logs", 1),
+                       ("perLog", len(a)), ("total", len(a) + len(b))]:
+    marker = "const deadline ="
+    copy.write_text(source.replace(marker, f"limits.{limit} = {reduced}\n{marker}"))
+    case(limit, 2, a, b, program=copy)
+copy.write_text(source.replace(marker, f"limits.callMs = 500\n{marker}"))
+slow = case("slow read", 2, a, b, program=copy, **{"slow-jobs_30": ""})
+assert "jobs/30" in slow["reason"]
+copy.write_text(source.replace(marker, f"limits.requests = 7\nlimits.logs = 2\n{marker}"))
+case("inclusive request and log limits", 1, a, b, program=copy)
+copy.write_text(source.replace(marker, f"limits.logs = 2\n{marker}"))
+result = case("newest inside budget", 1, a, program=copy, **after_gap)
+assert [m["job"] for m in result["failures"][0]["matches"]] == [44] and "log count" in result["reason"]
+preferred = [dict(j, name=job["name"]) if j["id"] in (40, 43) else j for j in ordered]
+result = case("same name first inside budget", 1, a, program=copy,
+              **{**after_gap, "runs_10_jobs_1": page("jobs", preferred)})
+assert [m["job"] for m in result["failures"][0]["matches"]] == [43], result
+copy.unlink()
+
+# Replace only the installed absolute wrapper path, never call the live one.
+wrapper = tmp / "agent-get"
+wrapper.write_text('#!/bin/bash\n[[ $# == 1 && $1 != -* ]] || exit 2\nexec gh api --method GET "$@"\n')
+wrapper.chmod(0o755)
+assert subprocess.run([wrapper, "--allow-escape-sequences", "repos/example/repo/actions/jobs/30/logs"]).returncode == 2
+copy.write_text(source.replace("/usr/local/bin/gh-api-read", str(wrapper)))
+case("agent GET only", 1, a, b, program=copy, agent=True)
+case("agent refuses color", 2, lines("\x1b[31mFAIL test\x1b[0m"), program=copy, agent=True)
+wrapper.write_text('#!/bin/bash\nexit 2\n')
+case("agent refusal", 2, a, program=copy, agent=True)
+assert not log.read_text()
+copy.unlink()
+
+_, header, body = (assets.parent / "SKILL.md").read_text().split("---", 2)
+assert "Bash(node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs:*)" in header
+assert body.count(helper.name) == 1 and "flaked job only under the CI failure check below" in body
+before, rule = body.split("- **CI failure check.**")
+rule, after = rule.split("\n- ", 1)
+assert "Diagnose every failed workflow" in before and "CI failure check above" in after
+for phrase in ("If the PR could have caused the failure, fix it without a lookup and never re-run it",
+               "Record any re-run in a PR comment naming the job ID and failing test", "where `orchestrate` specifies",
+               "Check that record first", "Without the helper's JSON output, treat any exit status as 2",
+               "A recorded re-run or sighting of the same failure rules out a re-run", "Before any other re-run",
+               "If a read failed and the helper returned 2, you may repeat the lookup once",
+               "every failed or timed-out job", "only report others' results", "databaseId",
+               'gh run view <run-id> --repo "$repo" --json jobs',
+               'node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs --repo "$repo" --job <job-id>',
+               "Only 0 for every such job permits one re-run", "On 1, never re-run. File and fix the flake",
+               "On 2, no qualifying jobs, or an answer that omits a test you see failing, do not re-run",
+               "Report what could not be read alongside the failure"):
+    assert phrase in rule, phrase
+orchestrate = (assets.parents[1] / "orchestrate/SKILL.md").read_text()
+assert helper.name not in orchestrate and "Before any re-run, apply the CI failure check in `integrate`." in orchestrate
+assert "Re-run a CI job once | Only under the CI failure check and workflow safety check in `integrate`" in orchestrate
+print("CI failure sightings: PASS")
+SIGHTINGS
 
 head_sha="1111111111111111111111111111111111111111"
 asset_base_sha=$(git -C "$repo_root" rev-parse HEAD)

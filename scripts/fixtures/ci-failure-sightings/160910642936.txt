@@ -1,0 +1,12 @@
+2026-12-27T02:08:57.9799850Z ::group::test:gate-runner
+2026-12-27T02:08:57.9909246Z   PASS: a counted run ends 0 only when its attempt reads as green: one clean commit from call to end, the record's gate, no stop sent on, its own result
+2026-12-27T02:08:57.9910210Z TEST FAIL: status does not show the slate of the held slot
+2026-12-27T02:08:57.9911198Z ##[endgroup]
+2026-12-27T02:41:02.6965553Z task: Failed to run task "test:project:skills": task: Failed to run task "test:gate-runner": exit status 1
+2026-12-27T02:41:02.6977406Z == test-skills groups: 37m29s elapsed; slowest: test:skills 35m54s, test:integrate-handoff 22m17s, test:post-evidence 8m41s ==
+2026-12-27T02:41:02.6984805Z      1m18s  failed      test:gate-runner
+2026-12-27T02:41:02.6997421Z      0m00s  finished    test:slate-input
+2026-12-27T02:41:02.6997837Z      0m00s  finished    test:shared-issue-assets
+2026-12-27T02:41:02.6998260Z      0m00s  finished    test:lane-brief-p3
+2026-12-27T02:41:02.6998681Z      0m00s  finished    test:skill-index-lifecycle
+2026-12-27T02:41:02.7025376Z ##[error]Process completed with exit code 201.

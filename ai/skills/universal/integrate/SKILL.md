@@ -10,7 +10,7 @@ description: >-
   .devflow.toml's review policy). Use when a draft PR exists and the dev loop
   calls for integrating it to ready-for-review. Invoke as /integrate [PR # or
   URL].
-allowed-tools: Read, Glob, Grep, Bash(git status:*), Bash(git branch --show-current), Bash(git remote), Bash(git remote get-url:*), Bash(gh pr view:*), Bash(gh pr checks:*), Bash(gh pr list:*), Bash(gh run view:*), Bash(gh run list:*), Bash(${CLAUDE_SKILL_DIR}/assets/gh-ro.sh:*), Bash(${CLAUDE_SKILL_DIR}/assets/readiness-gate.sh:*), Bash(${CLAUDE_SKILL_DIR}/../dev-flow-support/assets/settle-wait.sh checks:*), Bash(.claude/skills/dev-flow-support/assets/settle-wait.sh checks:*), Bash(ai/skills/universal/dev-flow-support/assets/settle-wait.sh checks:*)
+allowed-tools: Read, Glob, Grep, Bash(git status:*), Bash(git branch --show-current), Bash(git remote), Bash(git remote get-url:*), Bash(gh pr view:*), Bash(gh pr checks:*), Bash(gh pr list:*), Bash(gh run view:*), Bash(gh run list:*), Bash(${CLAUDE_SKILL_DIR}/assets/gh-ro.sh:*), Bash(node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs:*), Bash(${CLAUDE_SKILL_DIR}/assets/readiness-gate.sh:*), Bash(${CLAUDE_SKILL_DIR}/../dev-flow-support/assets/settle-wait.sh checks:*), Bash(.claude/skills/dev-flow-support/assets/settle-wait.sh checks:*), Bash(ai/skills/universal/dev-flow-support/assets/settle-wait.sh checks:*)
 ---
 
 # Integrate
@@ -920,7 +920,7 @@ land here — carried in the PR description, per step 2 — alongside whatever
 the PR reviewers raise. Nothing is waved through for being minor: every
 finding is fixed, declined with reasoning in its thread, or filed as a
 follow-up issue. An orchestrator settles them, replies in threads, re-runs a
-flaked job once, and posts reviewer triggers without asking the maintainer, as
+flaked job only under the CI failure check below, and posts reviewer triggers without asking the maintainer, as
 `orchestrate` § Orchestrator autonomy contract and `track-work`
 § Orchestrator-owned slate writes state; nothing here restates those rows.
 
@@ -968,7 +968,7 @@ adjudication cycle follows the same numbered entry rule.
 
 Only write-incapable reads are pre-approved (`git log`/`diff`/`show` accept
 `--output=<file>`, `git fetch` accepts `--upload-pack=<cmd>` — those prompt),
-plus exactly two of this skill's asset scripts by skill-directory path:
+plus the CI failure check below and these two scripts by skill-directory path:
 `assets/gh-ro.sh`, the GET-only front door for the raw `gh api` reads below,
 and `assets/readiness-gate.sh`, which reads GitHub and — beyond the transient
 advisory lock its own `--codex-recheck` path takes beside that flag's state
@@ -2205,9 +2205,20 @@ noise behind the reviewer:
   (`task <target>`, a heavy one through the gate runner) rather than the whole
   `task ci`: it contains a full `verify` that nobody counts. If there is a reasonable fix — a real lint/test/build issue,
   a missing wiring step, a broken workflow file — fix it in this round.
+- **CI failure check.** If the PR could have caused the failure, fix it without a lookup and never re-run it.
+  Record any re-run in a PR comment naming the job ID and failing test or, for an orchestrated run, where `orchestrate` specifies.
+  Check that record first. A recorded re-run or sighting of the same failure rules out a re-run.
+  Before any other re-run, check every failed or timed-out job except those that only report others' results.
+  Use each `databaseId` from `gh run view <run-id> --repo "$repo" --json jobs` in
+  `node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs --repo "$repo" --job <job-id>`.
+  Without the helper's JSON output, treat any exit status as 2.
+  Only 0 for every such job permits one re-run for untouched files. On 1, never re-run. File and fix the flake under the second sighting rule.
+  On 2, no qualifying jobs, or an answer that omits a test you see failing, do not re-run. Report what could not be read alongside the failure.
+  If a read failed and the helper returned 2, you may repeat the lookup once.
 - Distinguish unfixable failures: external-service quotas, runner or
   infra outages, and permissions/secrets only the maintainer controls are
   **not** yours to fix. One re-run for a plainly transient infra failure
+  allowed by the CI failure check above on this head and attempt
   is fine — but only after checking the **whole workflow graph** is safe
   to repeat: a run whose earlier jobs mutated external state is unsafe,
   and so is one where a newly-passing job would unleash a downstream

@@ -1,0 +1,6 @@
+2026-12-25T05:21:32.7897366Z ##[group]test:consumer-pin-audit
+2026-12-25T05:21:34.9391469Z   ✓ the scan catches a planted violation: reads-policy demo/assets/decoder.py
+2026-12-25T05:21:34.9392789Z   ✗ skill assets decode the policy outside the reader: reads-policy dev-flow-support/assets/gate-runner.mjs
+2026-12-25T05:21:34.9394169Z   ✓ dev-flow-support/assets/dev-flow-exit.mjs reaches the policy through the stage entry
+2026-12-25T05:40:44.7359358Z task: Failed to run task "ci:repo-guards": task: Failed to run task "test:suite": task: Failed to run task "test:consumer-pin-audit": exit status 1
+2026-12-25T05:40:44.7417810Z ##[error]Process completed with exit code 201.

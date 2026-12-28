@@ -156,9 +156,7 @@ In a repository whose `.devflow.toml` has no `[tier.matrix]`, a classified
 issue whose Tier the **derived rung would decide** resolves indeterminate
 (exit 3) and keeps its profile tier. That means no operator tier, no honored
 pin, no `tier:implementer:*` label and no chosen rigor. When one of those
-decides instead, it applies with exit 0; do not stop that run. This includes
-harmon-devkit until its template update to the release carrying
-harmon-init#1475. Disclose it; never guess a Tier.
+decides instead, it applies with exit 0; do not stop that run. Disclose it; never guess a Tier.
 
 **Under a schema v3 policy, rigor follows the issue's Risk as of the
 orchestration's start** (harmon-devkit#2262). When the orchestration starts,
@@ -1623,7 +1621,7 @@ always the tab/pane ID recorded when the orchestrator created the surface.
 | Delete a stale local branch, or unset a stale upstream | The remote branch is gone (live read) and, for a deletion, `assets/delete-merged-branch.sh` accepts it: the local tip is the merged PR's head or an ancestor of it; local only |
 | Add or remove `parked`, `blocked`, `merge-ready`, `stage:integration` | Its condition changed; the label transition table decides which; a `blocked` label links its reason; route `review-entry`, `review-clear`, `fix-round`, `park`, `unpark`, `promote`, `unpromote`, `block`, `unblock`, `resume` and `close` through `track-work/assets/lifecycle-labels.sh` without `--record-file`; `claim` restoration stays with `/claim` and `plan-revise.mjs reactivate` (see the paragraph that coordinates these labels) |
 | Reply in review threads with the adjudication; resolve settled threads | The finding is adjudicated and the reply carries the evidence; resolve only a thread the reviewer acknowledged or the agent answered last |
-| Re-run a CI job once | Flake policy: the failing file is untouched by the PR; record the re-run; the second sighting is filed, never re-run |
+| Re-run a CI job once | Only under the CI failure check and workflow safety check in `integrate` |
 | Post a Codex or Greptile trigger comment; post the stage ledger | The `/integrate` cadence calls for it on the current head |
 | Record a fence expansion | The file is inside the lane's repository and issue scope and no other live fence overlaps (§ File-scope fences) |
 | Release the slate lock | Every slate issue is `done` |
@@ -2272,6 +2270,7 @@ the issue or any delivery PR) and fires `unpromote` on gate failures;
 promoted PR; and `claim/assets/claim-transaction.sh --approve-review-pullback`
 fires `fix-round`.
 
+Before any re-run, apply the CI failure check in `integrate`.
 For a failure in a file the PR does not touch, permit one recorded re-run.
 On the second sighting, file and fix the flake; never re-run it again. Follow
 [AGENTS.md § Flake policy](https://github.com/evanharmon1/harmon-devkit/blob/main/AGENTS.md#flake-policy)
