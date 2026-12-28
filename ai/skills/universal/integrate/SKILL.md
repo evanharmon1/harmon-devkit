@@ -2195,12 +2195,13 @@ noise behind the reviewer:
   a missing wiring step, a broken workflow file — fix it in this round.
 - **CI failure check.** If the PR could have caused the failure, fix it without a lookup and never re-run it.
   Record any re-run in a PR comment or, for an orchestrated run, where `orchestrate` specifies.
-  Check that record first. A recorded re-run or sighting rules out a re-run.
+  Check that record first. A recorded re-run or sighting of the same failure rules out a re-run.
   Before any other re-run, check every failed or timed-out job except those that only report others' results.
   Use each `databaseId` from `gh run view <run-id> --repo "$repo" --json jobs` in
   `node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs --repo "$repo" --job <job-id>`.
   Only 0 for every such job permits one re-run for untouched files. On 1, never re-run. File and fix the flake under the second sighting rule.
   On 2, no qualifying jobs, or an answer that omits a test you see failing, do not re-run. Report what could not be read alongside the failure.
+  If a read failed and the helper returned 2, you may repeat the lookup once.
 - Distinguish unfixable failures: external-service quotas, runner or
   infra outages, and permissions/secrets only the maintainer controls are
   **not** yours to fix. One re-run for a plainly transient infra failure

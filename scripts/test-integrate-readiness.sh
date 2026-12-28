@@ -518,6 +518,18 @@ case("unnamed previous failure", 0, a, sample(160497939319))
 case("truncated output in test name", 1, a, lines("PASS log truncated at newline") + b)
 case("different assertion", 0, a, b.replace("short deadline", "long deadline"))
 case("same PR, cancelled parent", 1, a, b, runs_1=page("workflow_runs", [run, dict(prior, head_branch="feature", conclusion="cancelled")]))
+interrupted = dict(old, id=160977766191, name="test-skills", conclusion="cancelled",
+                   steps=[dict(step, conclusion="cancelled")], completed_at="2026-12-27T05:51:28Z")
+result = case("failure before cancellation", 1, lines("TEST FAIL: timed out waiting for the third runner to look twice more"),
+              jobs_30=dict(job, name="test-skills"), runs_1=page("workflow_runs", [run, dict(prior, conclusion="cancelled")]),
+              runs_10_jobs_1=page("jobs", [interrupted]), jobs_160977766191_logs=sample(160977766191))
+assert result["failures"][0]["matches"][0]["job"] == 160977766191
+case("timeout under another name", 1, a, b, runs_10_jobs_1=page("jobs", [dict(old, conclusion="timed_out")]))
+skip = [interrupted, dict(old, name=job["name"], conclusion="cancelled", steps=[]),
+        dict(old, id=13, conclusion="timed_out", steps=[])]
+assert case("other cancellation or no steps", 0, a, b, runs_10_jobs_1=page("jobs", skip))["logs"] == 1
+case("unreadable cancelled log", 2, a, jobs_30=dict(job, name="test-skills"), runs_10_jobs_1=page("jobs", [interrupted]))
+case("nested timestamps", 1, lines("2026-12-29T12:10:10Z FAIL check"), lines("2026-12-20T07:05:01Z FAIL check"))
 case("newer failure excluded", 0, a, b, runs_10_jobs_1=page("jobs", [green, dict(old, completed_at="2026-12-29T00:00:00Z")]))
 consumer = lines("FAIL suite.case expected HTTP 403", "FAIL suite.case waited 2s")
 result = case("several lines without Task", 1, consumer, lines("FAIL suite.case waited 3s"))
@@ -600,6 +612,7 @@ case("compare beyond display limit", 0, lines(hostile), lines(hostile + " differ
 
 for label, changed in [
     ("missing job", {"jobs_30": None}), ("missing run", {"runs_20": None}),
+    ("missing subject name", {"jobs_30": dict(job, name=None)}),
     ("cancelled", {"jobs_30": dict(job, conclusion="cancelled")}),
     ("timeout", {"jobs_30": dict(job, conclusion="timed_out")}),
     ("obsolete attempt", {"runs_20": dict(run, run_attempt=2)}),
@@ -710,6 +723,10 @@ case("inclusive request and log limits", 1, a, b, program=copy)
 copy.write_text(source.replace(marker, f"limits.logs = 2\n{marker}"))
 result = case("newest inside budget", 1, a, program=copy, **after_gap)
 assert [m["job"] for m in result["failures"][0]["matches"]] == [44] and "log count" in result["reason"]
+preferred = [dict(j, name=job["name"]) if j["id"] in (40, 43) else j for j in ordered]
+result = case("same name first inside budget", 1, a, program=copy,
+              **{**after_gap, "runs_10_jobs_1": page("jobs", preferred)})
+assert [m["job"] for m in result["failures"][0]["matches"]] == [43], result
 copy.unlink()
 
 # Replace only the installed absolute wrapper path, never call the live one.
@@ -733,7 +750,8 @@ rule, after = rule.split("\n- ", 1)
 assert "Diagnose every failed workflow" in before and "CI failure check above" in after
 for phrase in ("If the PR could have caused the failure, fix it without a lookup and never re-run it",
                "Record any re-run in a PR comment", "where `orchestrate` specifies", "Check that record first",
-               "A recorded re-run or sighting rules out a re-run", "Before any other re-run",
+               "A recorded re-run or sighting of the same failure rules out a re-run", "Before any other re-run",
+               "If a read failed and the helper returned 2, you may repeat the lookup once",
                "every failed or timed-out job", "only report others' results", "databaseId",
                'gh run view <run-id> --repo "$repo" --json jobs',
                'node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs --repo "$repo" --job <job-id>',

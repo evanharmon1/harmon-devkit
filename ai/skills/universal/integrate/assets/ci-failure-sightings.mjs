@@ -1,6 +1,7 @@
 // node ci-failure-sightings.mjs --repo OWNER/REPO --job ID [--days 14]
-// One workflow, all branches, by run creation. Single-attempt green runs
-// are skipped, so failures masked by a green workflow are outside this search.
+// One workflow, all branches, by run creation. Skips single-attempt green runs
+// and failures in cancelled jobs with a different name from the subject.
+// Outside agent mode, log reads require gh api with --allow-escape-sequences.
 import { ok as requireRead } from 'node:assert'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -78,7 +79,7 @@ async function* batches(items, fetch) {
   }
 }
 
-const stamp = /^\d{4}-\d\d-\d\dT[\d:.]+Z /
+const stamp = /^(?:\d{4}-\d\d-\d\dT[\d:.]+Z +)+/
 const prefix = /^(?:(?:##\[error\]|::error(?: .*?)?::|[✗✘✖❌])\s*)+/
 const plain = raw => stripVTControlCharacters(raw).replace(stamp, '').replace(/[\p{Cc}\p{Cf}\p{Z}]+/gu, ' ').trim()
 const clean = raw => plain(raw).replace(prefix, '')
@@ -95,7 +96,7 @@ function subject(rows, job) {
   requireRead(step && !extra, 'expected one failed step')
   const from = Date.parse(step.started_at) - 1000, until = Date.parse(step.completed_at) + 1000
   const lines = rows.filter(row => {
-    const time = Date.parse(row.match(stamp)?.[0].trim())
+    const time = Date.parse(row.match(stamp)?.[0].split(' ', 1)[0])
     return time >= from && time < until
   }).map(plain)
   const exit = lines.findLastIndex(line => /^##\[error\]Process completed with exit code \d+\.?$/i.test(line))
@@ -139,7 +140,7 @@ async function search() {
   requireRead(current.conclusion !== 'timed_out', 'timed out, no failure line')
   const end = Date.parse(current.completed_at)
   requireRead(current.id === Number(job) && validId(current.run_id) && current.conclusion === 'failure' &&
-    validId(current.run_attempt) && Number.isFinite(end), 'invalid or non-failing subject')
+    validId(current.run_attempt) && Number.isFinite(end) && typeof current.name === 'string' && current.name, 'invalid or non-failing subject')
   const owner = await read(`runs/${current.run_id}`)
   requireRead(owner.id === current.run_id && validId(owner.workflow_id) && owner.run_attempt === current.run_attempt &&
     current.head_sha && current.head_sha === owner.head_sha, 'stale or inconsistent subject attempt')
@@ -158,6 +159,7 @@ async function search() {
   const runs = await list(`workflows/${owner.workflow_id}/runs?created=${period}`, 'workflow_runs')
   check(runs.get(owner.id)?.run_attempt === owner.run_attempt, 'subject missing or changed')
   const candidates = new Map()
+  const sameName = j => j.name === current.name
   const pending = [...runs.values()].filter(run => check(run.workflow_id === owner.workflow_id &&
     validId(run.run_attempt) && run.head_sha && Date.parse(run.created_at) >= Date.parse(from) &&
     Date.parse(run.created_at) <= end, `invalid run ${run.id}`) &&
@@ -165,11 +167,13 @@ async function search() {
   for await (const [run, jobs] of batches(pending, r => list(`runs/${r.id}/jobs?filter=all`, 'jobs'))) {
     for (const j of jobs.values()) {
       if (!check(j.run_id === run.id && validId(j.run_attempt) && j.run_attempt <= run.run_attempt, `invalid job ${j.id}`)) continue
-      if (j.conclusion !== 'failure' || (run.id === owner.id && j.run_attempt === current.run_attempt)) continue
+      if (run.id === owner.id && j.run_attempt === current.run_attempt) continue
+      const interrupted = j.conclusion === 'timed_out' || (j.conclusion === 'cancelled' && sameName(j))
+      if (j.conclusion !== 'failure' && !(interrupted && j.steps?.length)) continue
       const date = Date.parse(j.completed_at)
       if (!check(Number.isFinite(date) && typeof j.name === 'string' && j.name && !candidates.has(j.id), `missing evidence for job ${j.id}`)) continue
       if (date >= end) continue
-      candidates.set(j.id, { run: run.id, job: j.id, name: display(clean(j.name)), attempt: j.run_attempt,
+      candidates.set(j.id, { run: run.id, job: j.id, name: j.name, attempt: j.run_attempt,
         branch: display(clean(typeof run.head_branch === 'string' && run.head_branch || 'unknown')), date: j.completed_at, sha: run.head_sha })
     }
     if (run.id === owner.id) {
@@ -179,8 +183,9 @@ async function search() {
     }
   }
 
-  const earlier = [...candidates.values()].sort((a, b) => b.date.localeCompare(a.date))
+  const earlier = [...candidates.values()].sort((a, b) => sameName(b) - sameName(a) || b.date.localeCompare(a.date))
   for await (const [evidence, rows] of batches(earlier, j => read(`jobs/${j.job}/logs`, true))) {
+    evidence.name = display(clean(evidence.name))
     const found = new Set()
     for (const raw of rows) {
       const line = normalize(raw)
