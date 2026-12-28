@@ -4581,8 +4581,7 @@ const LEGACY_OPTIONS = new Set(["policy", "registry", "merge-base-policy", "merg
 const BOOLEAN_OPTIONS = new Set(["json", "merge-base-policy-absent", "pin-marker-trusted", "pin-value-trusted", "risk-at-start-trusted"]);
 const TIER_VALUE_OPTIONS = new Set(["rigor-source", "strategy-source", "tier-overrides", "tier-labels", "risk", "complexity", "stored-tier", "pinned-tier"]);
 const TIER_BOOLEAN_OPTIONS = new Set(["pin-marker-trusted", "pin-value-trusted"]);
-// Schema v3 orchestration selections (harmon-devkit#2261); strict and once-only
-// like the tier inputs, and refused against a policy that is not v3.
+// Only --profile and --lanes auto require v3. Numeric limits also work in v2 and the built-in fallback.
 const V3_OPTIONS = ["profile", "lanes", "max-in-flight", "max-agent-runs"];
 // The schema v3 rigor inputs (harmon-devkit#2262): the orchestration-scope
 // operator instruction, the Risk at the orchestration's start with its setter
@@ -5663,9 +5662,7 @@ function tryDelegateToClosure(argv) {
       return 1;
     }
   }
-  // The same hazard for the schema v3 orchestration options
-  // (harmon-devkit#2261): a reader written before them would drop --profile,
-  // --lanes or --max-in-flight, or reject them, and only the marker tells.
+  // Check the closure reader supports profile and numeric limit options before delegating.
   const wantsV3Options = passthrough.some((a) => V3_OPTIONS.some((flag) => a === `--${flag}` || a.startsWith(`--${flag}=`)));
   if (wantsV3Options) {
     let trustedSource = "";

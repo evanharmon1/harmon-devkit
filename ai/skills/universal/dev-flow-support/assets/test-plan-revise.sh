@@ -1114,10 +1114,26 @@ for (const answers of [{ 'parallel-lanes': 2, 'in-flight': 6 }, { 'agent-runs': 
       .replace(/(\[breadth\.standard\][^[]*?max_parallel_agents\s*=\s*)3/, '$12'))
     assert.deepEqual(counts(resolve('--rigor', 'deep', ...named)), [2, 6, 8])
     writeFileSync(authored, original)
+    for (const profile of [['--breadth', 'standard'], ['--run', 'standardize-repo']]) {
+      const g = fixture()
+      const askNamed = cmd => read('../../orchestrate/assets/intake.mjs', cmd, '--answers', file, ...profile)
+      const selected = askNamed('args')
+      const policy = planPolicy(resolve(...selected), { operatorPins: askNamed('pins') })
+      g.ok('genesis', { input: { ...g.plan, policy, lane_profiles: [{ lane: 'l1', policy }],
+        dispatcher: { ...g.plan.dispatcher, parallel_cap: 2 } } })
+      const path = join(g.repo, 'named.json')
+      const add = { input: resolvedAddition(2), flags: ['--policy', path] }
+      writeFileSync(path, JSON.stringify(resolve('--rigor', 'deep', ...selected.slice(2))))
+      g.refuse('add-issue', add, /l2.*max_agent_runs.*20.*(?:6|30)/)
+      writeFileSync(path, JSON.stringify(resolve(...selected)))
+      g.ok('add-issue', add)
+    }
   }
   assert.deepEqual(replay, flags)
   writeFileSync(policyPath, JSON.stringify(resolve('--rigor', 'deep', ...replay)))
   const next = f.ok('add-issue', opts)
+  const runPins = policy => policy.operator_pins.filter(pin => pin.startsWith('intake agent-runs = '))
+  assert.deepEqual(runPins(next.lane_profiles[1].policy), answers['agent-runs'] ? runPins(session) : [])
   const runs = answers['agent-runs'] ?? 20
   assert.deepEqual(next.lane_profiles.map(({ policy }) => counts(policy)), [expected, [expected[0], expected[1], runs]])
   const projected = lanePolicyProjection(next, next.lanes[1], policyPath)

@@ -88,7 +88,7 @@
       "id": "parallel-lanes",
       "group": "capacity",
       "question": "How many lanes work at the same time?",
-      "explanation": "More lanes finish sooner but use more quota and collide more often. Look at the overlap preview first.",
+      "explanation": "More lanes finish sooner but use more quota and collide more often. Look at the overlap preview first. A strategy that runs workers side by side needs at least as many lanes as its min_agents value. One lane therefore excludes orchestrate.",
       "options": [{ "value": "default", "label": "The policy's limit" }],
       "count": true,
       "default": { "policy": "breadth.max_parallel_agents" }

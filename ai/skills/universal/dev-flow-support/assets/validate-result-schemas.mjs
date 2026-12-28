@@ -2910,13 +2910,22 @@ function checkPlanCoherence(document, errors, previousPlan) {
   const limits = [...sourcedLimits(document.policy).values()]
   if (limits.length) {
     if (limits.length !== SESSION_LIMITS.length) errors.push('$plan.policy: incomplete or duplicate sourced limits')
+    const prefix = 'intake recorded = '
+    const marker = document.policy.operator_pins.find(pin => pin.startsWith(prefix))
+    let named = false
+    if (marker) {
+      try {
+        const { breadth, run } = JSON.parse(marker.slice(prefix.length))
+        named = breadth !== undefined || run !== undefined
+      } catch { errors.push('$plan.policy: invalid intake marker') }
+    }
     const profiles = [...(document.lane_profiles ?? []), ...retained.map(({ lane, policy }) => ({ lane: lane.lane, policy }))]
     for (const [id, field] of SESSION_LIMITS) {
       const expected = document.policy.breadth[field]
       const pin = limits.find((entry) => entry.id === id)
       if (!pin || !['operator', 'profile'].includes(pin.source) || !Number.isSafeInteger(pin.default) || pin.answer !== expected ||
           (pin.source === 'profile' && pin.default !== expected)) errors.push(`$plan.policy: ${field} ${expected} has invalid intake pin ${pin?.answer}`)
-      if (id === 'agent-runs' && pin?.source === 'profile') continue
+      if (id === 'agent-runs' && pin?.source === 'profile' && !named) continue
       for (const { lane, policy } of profiles) {
         const actual = policy.breadth[field]
         if (actual !== expected) errors.push(`$plan: lane ${lane} has ${field} ${actual}, slate requires ${expected}`)

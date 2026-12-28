@@ -473,6 +473,7 @@ try {
     assert.deepEqual([...anew.matchAll(/`([^`]+)`/g)].map((match) => match[1]).sort(),
       catalogue.questions.filter(({ per_slate }) => per_slate).map(({ id }) => id).sort(), 'the text names every question of one slate')
     assert.match(byId['agent-runs'].explanation, /agent runs per issue/)
+    assert.match(byId['parallel-lanes'].explanation, /min_agents.*one lane.*orchestrate/i)
     assert.match(skill, /Breadth profiles are named defaults\.[^]*--breadth standard --max-in-flight 6/)
     assert.match(section, /agent runs per issue/)
     const named = [...section.matchAll(/^\| (`[^|]+`) \|/gm)].flatMap((row) => [...row[1].matchAll(/`([^`]+)`/g)].map((match) => match[1]))

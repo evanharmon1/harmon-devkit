@@ -144,7 +144,7 @@ function readPlanPolicy(policyFile, operatorPins = []) {
 // pull request disclose them. The slate's answers about rigor and the gate budget stay out, also
 // where a profile copied them: each lane's own resolution discloses both, and the slate's would
 // claim a value the lane may not have. A gate pin already in the profile is the lane's own.
-const RESOLVED_PIN = /^intake (?:rigor|full-gates-per-issue|full-gates-at-once) = /
+const RESOLVED_PIN = /^intake (?:(?:rigor|full-gates-per-issue|full-gates-at-once) = |agent-runs = .*"source":"profile")/
 function withSlatePins(plan, policy) {
   if (![policy, plan.policy].every((entry) => Array.isArray(entry.operator_pins))) return policy // refused by the plan schema
   const own = policy.operator_pins.filter((pin) => !RESOLVED_PIN.test(pin))
