@@ -1,0 +1,32 @@
+{
+  "schema": 2,
+  "role": "implementer",
+  "status": "completed",
+  "head": "2293c1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6",
+  "produced_at": "2026-12-27T08:00:00Z",
+  "producer": {
+    "harness": "claude-code",
+    "model": "claude-opus-5-6",
+    "tier": "frontier"
+  },
+  "run": {
+    "run_id": "run-2293-fix-tests-bad-name",
+    "initiated_by": "human"
+  },
+  "payload": {
+    "summary": "Fixed the confirmed finding of the round.",
+    "handoff": "Push with the named test.",
+    "ac_test_map": [
+      {
+        "criterion": "The push broker refuses a missing name",
+        "tests": [
+          "test-round-push.sh"
+        ]
+      }
+    ],
+    "human_tasks": [],
+    "fix_tests": [
+      "--taskfile=other.yml"
+    ]
+  }
+}

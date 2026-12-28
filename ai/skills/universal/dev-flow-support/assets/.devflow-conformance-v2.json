@@ -106,7 +106,7 @@
       }
     },
     {
-      "name": "matrix-corner-xs-trivial-derives-local",
+      "name": "matrix-corner-xs-trivial-derives-micro",
       "basis": "branch",
       "issue": {
         "risk": "trivial",
@@ -117,13 +117,13 @@
         "result": {
           "tiers": {
             "implementer": {
-              "value": "local",
+              "value": "micro",
               "source": "derived"
             }
           },
           "issue_tier": {
             "status": "derived",
-            "value": "local",
+            "value": "micro",
             "cache": "absent"
           },
           "disclosures": [
@@ -748,7 +748,7 @@
       }
     },
     {
-      "name": "derived-tier-below-rigor-label",
+      "name": "derived-tier-above-rigor-label",
       "basis": "branch",
       "authorized_labels": ["rigor:light"],
       "issue": {
@@ -766,13 +766,235 @@
           },
           "tiers": {
             "implementer": {
-              "value": "economy",
-              "source": "profile"
+              "value": "apex",
+              "source": "derived"
             }
           },
           "issue_tier": {
             "status": "derived",
             "value": "apex"
+          },
+          "disclosures": [
+            {
+              "code": "off-profile-tier",
+              "role": "implementer"
+            },
+            {
+              "code": "role-tier-floor",
+              "role": "orchestrator"
+            },
+            {
+              "code": "role-tier-floor",
+              "role": "challenger"
+            },
+            {
+              "code": "role-tier-floor",
+              "role": "reviewer"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "derived-tier-above-operator-rigor",
+      "basis": "branch",
+      "overrides": ["rigor=standard"],
+      "issue": {
+        "risk": "critical",
+        "complexity": "xl"
+      },
+      "expect": {
+        "exit": 0,
+        "result": {
+          "selections": {
+            "rigor": {
+              "value": "standard",
+              "source": "explicit"
+            }
+          },
+          "tiers": {
+            "implementer": {
+              "value": "apex",
+              "source": "derived"
+            }
+          },
+          "issue_tier": {
+            "status": "derived",
+            "value": "apex"
+          },
+          "disclosures": [
+            {
+              "code": "off-profile-tier",
+              "role": "implementer"
+            },
+            {
+              "code": "role-tier-floor",
+              "role": "orchestrator"
+            },
+            {
+              "code": "role-tier-floor",
+              "role": "challenger"
+            },
+            {
+              "code": "role-tier-floor",
+              "role": "reviewer"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "derived-tier-above-run-profile",
+      "basis": "branch",
+      "cli_options": ["--run", "standardize-repo"],
+      "issue": {
+        "risk": "critical",
+        "complexity": "xl"
+      },
+      "expect": {
+        "exit": 0,
+        "result": {
+          "selections": {
+            "rigor": {
+              "value": "standard",
+              "chosen_by": "operator"
+            }
+          },
+          "tiers": {
+            "implementer": {
+              "value": "apex",
+              "source": "derived"
+            }
+          },
+          "issue_tier": {
+            "status": "derived",
+            "value": "apex"
+          },
+          "disclosures": [
+            {
+              "code": "off-profile-tier",
+              "role": "implementer"
+            },
+            {
+              "code": "role-tier-floor",
+              "role": "orchestrator"
+            },
+            {
+              "code": "role-tier-floor",
+              "role": "challenger"
+            },
+            {
+              "code": "role-tier-floor",
+              "role": "reviewer"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "derived-tier-lowers-the-implementer-under-forensic-rigor",
+      "basis": "branch",
+      "overrides": ["rigor=forensic"],
+      "issue": {
+        "risk": "low",
+        "complexity": "xs"
+      },
+      "expect": {
+        "exit": 0,
+        "result": {
+          "selections": {
+            "rigor": {
+              "value": "forensic",
+              "source": "explicit"
+            }
+          },
+          "tiers": {
+            "implementer": {
+              "value": "micro",
+              "source": "derived"
+            }
+          },
+          "issue_tier": {
+            "status": "derived",
+            "value": "micro"
+          },
+          "disclosures": [
+            {
+              "code": "off-profile-tier",
+              "role": "implementer"
+            }
+          ]
+        },
+        "warning_diagnostics": [
+          {
+            "code": "tier-unachievable",
+            "subject": "implementer"
+          }
+        ]
+      }
+    },
+    {
+      "name": "role-label-above-derived-tier-under-a-chosen-rigor",
+      "basis": "branch",
+      "authorized_labels": ["rigor:deep", "tier:implementer:economy"],
+      "issue": {
+        "risk": "critical",
+        "complexity": "xl"
+      },
+      "expect": {
+        "exit": 0,
+        "result": {
+          "selections": {
+            "rigor": {
+              "value": "deep",
+              "source": "label"
+            }
+          },
+          "tiers": {
+            "implementer": {
+              "value": "economy",
+              "source": "label"
+            }
+          },
+          "issue_tier": {
+            "status": "derived",
+            "value": "apex"
+          },
+          "disclosures": [
+            {
+              "code": "off-profile-tier",
+              "role": "implementer"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "chosen-rigor-decides-when-the-tier-cannot-be-computed",
+      "basis": "branch",
+      "authorized_labels": ["rigor:cursory"],
+      "issue": {
+        "risk": "conflict",
+        "complexity": "xl"
+      },
+      "expect": {
+        "exit": 0,
+        "result": {
+          "selections": {
+            "rigor": {
+              "value": "cursory",
+              "source": "label"
+            }
+          },
+          "tiers": {
+            "implementer": {
+              "value": "economy",
+              "source": "profile"
+            }
+          },
+          "issue_tier": {
+            "status": "indeterminate",
+            "value": null
           },
           "disclosures": []
         }
@@ -958,7 +1180,7 @@
       }
     },
     {
-      "name": "matrix-cell-xs-low-derives-local",
+      "name": "matrix-cell-xs-low-derives-micro",
       "basis": "branch",
       "issue": {
         "risk": "low",
@@ -969,13 +1191,13 @@
         "result": {
           "tiers": {
             "implementer": {
-              "value": "local",
+              "value": "micro",
               "source": "derived"
             }
           },
           "issue_tier": {
             "status": "derived",
-            "value": "local",
+            "value": "micro",
             "cache": "absent"
           },
           "disclosures": [
@@ -1049,7 +1271,7 @@
       }
     },
     {
-      "name": "matrix-cell-s-trivial-derives-local",
+      "name": "matrix-cell-s-trivial-derives-micro",
       "basis": "branch",
       "issue": {
         "risk": "trivial",
@@ -1060,13 +1282,13 @@
         "result": {
           "tiers": {
             "implementer": {
-              "value": "local",
+              "value": "micro",
               "source": "derived"
             }
           },
           "issue_tier": {
             "status": "derived",
-            "value": "local",
+            "value": "micro",
             "cache": "absent"
           },
           "disclosures": [
@@ -1692,7 +1914,7 @@
         "result": {
           "tiers": {
             "implementer": {
-              "value": "local",
+              "value": "micro",
               "source": "derived"
             }
           },
@@ -1735,7 +1957,7 @@
         "result": {
           "tiers": {
             "implementer": {
-              "value": "local",
+              "value": "micro",
               "source": "derived"
             }
           },
@@ -1993,7 +2215,7 @@
       },
       "config_replacements": [
         [
-          "[tier.matrix]\nxs = { trivial = \"local\",    low = \"local\",    medium = \"economy\",  high = \"standard\", critical = \"frontier\" }\ns  = { trivial = \"local\",    low = \"economy\",  medium = \"standard\", high = \"standard\", critical = \"frontier\" }\nm  = { trivial = \"economy\",  low = \"standard\", medium = \"standard\", high = \"frontier\", critical = \"apex\" }\nl  = { trivial = \"standard\", low = \"standard\", medium = \"frontier\", high = \"frontier\", critical = \"apex\" }\nxl = { trivial = \"frontier\", low = \"frontier\", medium = \"frontier\", high = \"apex\",     critical = \"apex\" }",
+          "[tier.matrix]\nxs = { trivial = \"micro\",    low = \"micro\",    medium = \"economy\",  high = \"standard\", critical = \"frontier\" }\ns  = { trivial = \"micro\",    low = \"economy\",  medium = \"standard\", high = \"standard\", critical = \"frontier\" }\nm  = { trivial = \"economy\",  low = \"standard\", medium = \"standard\", high = \"frontier\", critical = \"apex\" }\nl  = { trivial = \"standard\", low = \"standard\", medium = \"frontier\", high = \"frontier\", critical = \"apex\" }\nxl = { trivial = \"frontier\", low = \"frontier\", medium = \"frontier\", high = \"apex\",     critical = \"apex\" }",
           ""
         ]
       ]
@@ -2693,12 +2915,685 @@
               "pool": null
             },
             "integration": {
-              "finders": ["codex-cloud"],
+              "finders": ["codex-cloud", "claude", "greptile", "coderabbit-cloud", "gemini"],
               "finder_fallbacks": [],
               "pool": null,
               "review_trigger": "after-ci"
             }
           }
+        }
+      }
+    },
+    {
+      "name": "previous-ladder-with-local-is-accepted-unchanged",
+      "basis": "branch",
+      "config_replacements": [
+        [
+          "tier_order = [\"micro\", \"economy\", \"standard\", \"frontier\", \"apex\"]",
+          "tier_order = [\"local\", \"economy\", \"standard\", \"frontier\", \"apex\"]"
+        ],
+        [
+          "xs = { trivial = \"micro\",    low = \"micro\",    medium = \"economy\"",
+          "xs = { trivial = \"local\",    low = \"local\",    medium = \"economy\""
+        ],
+        ["s  = { trivial = \"micro\",", "s  = { trivial = \"local\","]
+      ],
+      "registry_replacements": [
+        ["\"tier\": \"micro\"", "\"tier\": \"local\""],
+        ["\"tier\": \"micro\"", "\"tier\": \"local\""]
+      ],
+      "issue": {
+        "risk": "trivial",
+        "complexity": "xs"
+      },
+      "expect": {
+        "exit": 0,
+        "warning_diagnostics": [
+          {
+            "code": "tier-unachievable",
+            "subject": "implementer"
+          }
+        ],
+        "result": {
+          "tiers": {
+            "implementer": {
+              "value": "local",
+              "source": "derived"
+            }
+          },
+          "issue_tier": {
+            "status": "derived",
+            "value": "local",
+            "cache": "absent"
+          }
+        }
+      }
+    },
+    {
+      "name": "tier-order-naming-both-spellings-is-refused",
+      "basis": "branch",
+      "config_replacements": [
+        [
+          "tier_order = [\"micro\", \"economy\", \"standard\", \"frontier\", \"apex\"]",
+          "tier_order = [\"micro\", \"local\", \"economy\", \"standard\", \"frontier\", \"apex\"]"
+        ]
+      ],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [
+          {
+            "code": "invalid_tier_order",
+            "subject": "tier_order"
+          }
+        ]
+      }
+    },
+    {
+      "name": "tier-order-with-local-off-the-bottom-is-refused",
+      "basis": "branch",
+      "config_replacements": [
+        [
+          "tier_order = [\"micro\", \"economy\", \"standard\", \"frontier\", \"apex\"]",
+          "tier_order = [\"economy\", \"local\", \"standard\", \"frontier\", \"apex\"]"
+        ]
+      ],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [
+          {
+            "code": "invalid_tier_order",
+            "subject": "tier_order"
+          }
+        ]
+      }
+    },
+    {
+      "name": "tier-order-with-micro-off-the-bottom-is-refused",
+      "basis": "branch",
+      "config_replacements": [
+        [
+          "tier_order = [\"micro\", \"economy\", \"standard\", \"frontier\", \"apex\"]",
+          "tier_order = [\"economy\", \"standard\", \"frontier\", \"apex\", \"micro\"]"
+        ]
+      ],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [
+          {
+            "code": "invalid_tier_order",
+            "subject": "tier_order"
+          }
+        ]
+      }
+    },
+    {
+      "name": "local-role-tier-resolves-as-micro",
+      "basis": "branch",
+      "config_replacements": [
+        ["[role.integrator]\ntier      = \"economy\"", "[role.integrator]\ntier      = \"local\""],
+        [
+          "implementer_tier  = \"standard\"\nchallenger_tier   = \"frontier\"\nreviewer_tier     = \"standard\"\nintegrator_tier   = \"economy\"\ntier_escalation   = true",
+          "implementer_tier  = \"standard\"\nchallenger_tier   = \"frontier\"\nreviewer_tier     = \"standard\"\nintegrator_tier   = \"local\"\ntier_escalation   = true"
+        ]
+      ],
+      "registry_replacements": [
+        [
+          "\"claude-code\": \"claude-haiku-5-5\"\n          },\n          \"tier\": \"economy\"",
+          "\"claude-code\": \"claude-haiku-5-5\"\n          },\n          \"tier\": \"micro\""
+        ]
+      ],
+      "expect": {
+        "exit": 0,
+        "warning_diagnostics": [
+          {
+            "code": "tier-alias",
+            "subject": "role.integrator"
+          }
+        ],
+        "result": {
+          "tiers": {
+            "integrator": {
+              "value": "micro",
+              "source": "profile"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "local-matrix-cell-resolves-as-micro",
+      "basis": "branch",
+      "config_replacements": [
+        [
+          "xs = { trivial = \"micro\",    low = \"micro\",    medium = \"economy\"",
+          "xs = { trivial = \"local\",    low = \"micro\",    medium = \"economy\""
+        ]
+      ],
+      "issue": {
+        "risk": "trivial",
+        "complexity": "xs"
+      },
+      "expect": {
+        "exit": 0,
+        "warning_diagnostics": [
+          {
+            "code": "tier-alias",
+            "subject": "tier.matrix.xs.trivial"
+          },
+          {
+            "code": "tier-unachievable",
+            "subject": "implementer"
+          }
+        ],
+        "result": {
+          "tiers": {
+            "implementer": {
+              "value": "micro",
+              "source": "derived"
+            }
+          },
+          "issue_tier": {
+            "status": "derived",
+            "value": "micro"
+          }
+        }
+      }
+    },
+    {
+      "name": "local-registry-model-tier-serves-micro",
+      "basis": "branch",
+      "registry_replacements": [["\"tier\": \"micro\"", "\"tier\": \"local\""]],
+      "issue": {
+        "risk": "trivial",
+        "complexity": "xs"
+      },
+      "expect": {
+        "exit": 0,
+        "warning_diagnostics": [
+          {
+            "code": "tier-alias",
+            "subject": "registry.qwen/coder-30b"
+          },
+          {
+            "code": "tier-unachievable",
+            "subject": "implementer"
+          }
+        ],
+        "result": {
+          "tiers": {
+            "implementer": {
+              "value": "micro",
+              "source": "derived"
+            }
+          },
+          "issue_tier": {
+            "status": "derived",
+            "value": "micro"
+          }
+        }
+      }
+    },
+    {
+      "name": "stored-tier-local-label-resolves-as-micro",
+      "basis": "branch",
+      "authorized_labels": ["tier:local"],
+      "issue": {
+        "risk": "trivial",
+        "complexity": "xs"
+      },
+      "expect": {
+        "exit": 0,
+        "warning_diagnostics": [
+          {
+            "code": "tier-alias",
+            "subject": "issue.tier"
+          },
+          {
+            "code": "tier-unachievable",
+            "subject": "implementer"
+          }
+        ],
+        "result": {
+          "tiers": {
+            "implementer": {
+              "value": "micro",
+              "source": "derived"
+            }
+          },
+          "issue_tier": {
+            "status": "derived",
+            "value": "micro",
+            "cache": "match"
+          }
+        }
+      }
+    },
+    {
+      "name": "role-tier-local-label-resolves-as-micro",
+      "basis": "branch",
+      "authorized_labels": ["tier:integrator:local"],
+      "expect": {
+        "exit": 0,
+        "warning_diagnostics": [
+          {
+            "code": "tier-alias",
+            "subject": "tier:integrator"
+          },
+          {
+            "code": "tier-unachievable",
+            "subject": "integrator"
+          }
+        ],
+        "result": {
+          "tiers": {
+            "integrator": {
+              "value": "micro",
+              "source": "label"
+            }
+          },
+          "disclosures": [
+            {
+              "code": "off-profile-tier",
+              "role": "integrator"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "session-defaults-present-table",
+      "basis": "branch",
+      "config_replacements": [
+        [
+          "dispatch_order               = \"orchestrator-choice\"",
+          "dispatch_order               = \"highest-impact\""
+        ],
+        ["refill_freed_slot            = true", "refill_freed_slot            = false"],
+        [
+          "always_ask                   = [\"scope-changes\", \"cap-overrides\"]",
+          "always_ask                   = [\"scope-changes\", \"cap-overrides\", \"fence-expansions\"]"
+        ],
+        [
+          "teardown_after_merge         = { branches = true, worktrees = true, tabs = true }",
+          "teardown_after_merge         = { branches = false, worktrees = false, tabs = true }"
+        ],
+        ["status_board_cadence_minutes = 30", "status_board_cadence_minutes = 15"],
+        [
+          "status_board_style           = \"combined\"",
+          "status_board_style           = \"table-only\""
+        ]
+      ],
+      "expect": {
+        "exit": 0,
+        "result": {
+          "config_schema_version": 2,
+          "session_defaults": {
+            "dispatch_order": "highest-impact",
+            "refill_freed_slot": false,
+            "mid_session_additions": "same-milestone",
+            "on_usage_limit": "pause-until-reset",
+            "follow_up_filing": "required-only",
+            "always_ask": ["scope-changes", "cap-overrides", "fence-expansions"],
+            "lane_permission_prompts": "single-approval-only",
+            "escalation_channel": "push-notification",
+            "teardown_after_merge": {
+              "branches": false,
+              "worktrees": false,
+              "tabs": true
+            },
+            "run_retro": true,
+            "status_board_cadence_minutes": 15,
+            "status_board_style": "table-only"
+          }
+        }
+      }
+    },
+    {
+      "name": "session-defaults-absent-table",
+      "basis": "branch",
+      "config_replacements": [
+        [
+          "[session_defaults]\ndispatch_order               = \"orchestrator-choice\"\nrefill_freed_slot            = true\nmid_session_additions        = \"same-milestone\"\non_usage_limit               = \"pause-until-reset\"\nfollow_up_filing             = \"required-only\"\nalways_ask                   = [\"scope-changes\", \"cap-overrides\"]   # (all-of)\nlane_permission_prompts      = \"single-approval-only\"\nescalation_channel           = \"push-notification\"\nteardown_after_merge         = { branches = true, worktrees = true, tabs = true }\nrun_retro                    = true\nstatus_board_cadence_minutes = 30\nstatus_board_style           = \"combined\"",
+          ""
+        ]
+      ],
+      "expect": {
+        "exit": 0,
+        "result": {
+          "config_schema_version": 2,
+          "session_defaults": {
+            "dispatch_order": "orchestrator-choice",
+            "refill_freed_slot": true,
+            "mid_session_additions": "same-milestone",
+            "on_usage_limit": "pause-until-reset",
+            "follow_up_filing": "required-only",
+            "always_ask": ["scope-changes", "cap-overrides"],
+            "lane_permission_prompts": "single-approval-only",
+            "escalation_channel": "push-notification",
+            "teardown_after_merge": {
+              "branches": true,
+              "worktrees": true,
+              "tabs": true
+            },
+            "run_retro": true,
+            "status_board_cadence_minutes": 30,
+            "status_board_style": "combined"
+          }
+        }
+      }
+    },
+    {
+      "name": "session-defaults-absent-policy-defaults",
+      "basis": "absent",
+      "expect": {
+        "exit": 0,
+        "result": {
+          "config_schema_version": 2,
+          "config_source": "built-in-fallback",
+          "session_defaults": {
+            "dispatch_order": "orchestrator-choice",
+            "refill_freed_slot": true,
+            "mid_session_additions": "same-milestone",
+            "on_usage_limit": "pause-until-reset",
+            "follow_up_filing": "required-only",
+            "always_ask": ["scope-changes", "cap-overrides"],
+            "lane_permission_prompts": "single-approval-only",
+            "escalation_channel": "push-notification",
+            "teardown_after_merge": {
+              "branches": true,
+              "worktrees": true,
+              "tabs": true
+            },
+            "run_retro": true,
+            "status_board_cadence_minutes": 30,
+            "status_board_style": "combined"
+          }
+        }
+      }
+    },
+    {
+      "name": "session-defaults-merge-base-governs",
+      "basis": "merge-base",
+      "config_replacements": [
+        [
+          "dispatch_order               = \"orchestrator-choice\"",
+          "dispatch_order               = \"smallest\""
+        ]
+      ],
+      "merge_base_replacements": [
+        [
+          "dispatch_order               = \"orchestrator-choice\"",
+          "dispatch_order               = \"highest-impact\""
+        ]
+      ],
+      "expect": {
+        "exit": 0,
+        "result": {
+          "config_schema_version": 2,
+          "config_source": "merge-base",
+          "session_defaults": {
+            "dispatch_order": "highest-impact"
+          }
+        }
+      }
+    },
+    {
+      "name": "session-defaults-unknown-key-is-refused",
+      "basis": "branch",
+      "config_replacements": [
+        [
+          "status_board_style           = \"combined\"",
+          "status_board_style           = \"combined\"\nsurprise_key                 = true"
+        ]
+      ],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [
+          {
+            "code": "unsupported_key",
+            "subject": "[session_defaults].surprise_key"
+          }
+        ]
+      }
+    },
+    {
+      "name": "session-defaults-out-of-range-cadence-is-refused",
+      "basis": "branch",
+      "config_replacements": [
+        ["status_board_cadence_minutes = 30", "status_board_cadence_minutes = 1441"]
+      ],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [
+          {
+            "code": "invalid_value",
+            "subject": "[session_defaults].status_board_cadence_minutes"
+          }
+        ]
+      }
+    },
+    {
+      "name": "session-defaults-mandatory-always-ask-refused-when-removed",
+      "basis": "branch",
+      "config_replacements": [
+        [
+          "always_ask                   = [\"scope-changes\", \"cap-overrides\"]",
+          "always_ask                   = [\"scope-changes\"]"
+        ]
+      ],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [
+          {
+            "code": "invalid_value",
+            "subject": "[session_defaults].always_ask"
+          }
+        ]
+      }
+    },
+    {
+      "name": "session-defaults-teardown-branches-without-worktrees-refused",
+      "basis": "branch",
+      "config_replacements": [
+        [
+          "teardown_after_merge         = { branches = true, worktrees = true, tabs = true }",
+          "teardown_after_merge         = { branches = true, worktrees = false, tabs = true }"
+        ]
+      ],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [
+          {
+            "code": "invalid_value",
+            "subject": "[session_defaults].teardown_after_merge"
+          }
+        ]
+      }
+    },
+    {
+      "name": "gate-budget-defaults-absent-resolve-null",
+      "basis": "branch",
+      "expect": {
+        "exit": 0,
+        "result": {
+          "config_schema_version": 2,
+          "rounds": {
+            "full_gate_runs": null
+          },
+          "gates": {
+            "max_concurrent_full_gates": null
+          }
+        }
+      }
+    },
+    {
+      "name": "gate-budget-absent-policy-defaults-null",
+      "basis": "absent",
+      "expect": {
+        "exit": 0,
+        "result": {
+          "config_schema_version": 2,
+          "config_source": "built-in-fallback",
+          "rounds": {
+            "full_gate_runs": null
+          },
+          "gates": {
+            "max_concurrent_full_gates": null
+          }
+        }
+      }
+    },
+    {
+      "name": "gate-budget-present-values-resolve",
+      "basis": "branch",
+      "config_replacements": [
+        ["[rounds.standard]\n", "[rounds.standard]\nfull_gate_runs = 1\n"],
+        ["\n[gates]\n", "\n[gates]\nmax_concurrent_full_gates = 2\n"]
+      ],
+      "expect": {
+        "exit": 0,
+        "result": {
+          "config_schema_version": 2,
+          "rounds": {
+            "full_gate_runs": 1
+          },
+          "gates": {
+            "max_concurrent_full_gates": 2
+          }
+        }
+      }
+    },
+    {
+      "name": "gate-budget-upper-bound-100-accepted",
+      "basis": "branch",
+      "config_replacements": [
+        ["[rounds.standard]\n", "[rounds.standard]\nfull_gate_runs = 100\n"],
+        ["\n[gates]\n", "\n[gates]\nmax_concurrent_full_gates = 100\n"]
+      ],
+      "expect": {
+        "exit": 0,
+        "result": {
+          "config_schema_version": 2,
+          "rounds": {
+            "full_gate_runs": 100
+          },
+          "gates": {
+            "max_concurrent_full_gates": 100
+          }
+        }
+      }
+    },
+    {
+      "name": "gate-budget-merge-base-governs",
+      "basis": "merge-base",
+      "config_replacements": [
+        ["[rounds.standard]\n", "[rounds.standard]\nfull_gate_runs = 50\n"],
+        ["\n[gates]\n", "\n[gates]\nmax_concurrent_full_gates = 50\n"]
+      ],
+      "merge_base_replacements": [
+        ["[rounds.standard]\n", "[rounds.standard]\nfull_gate_runs = 1\n"],
+        ["\n[gates]\n", "\n[gates]\nmax_concurrent_full_gates = 2\n"]
+      ],
+      "expect": {
+        "exit": 0,
+        "result": {
+          "config_schema_version": 2,
+          "config_source": "merge-base",
+          "rounds": {
+            "full_gate_runs": 1
+          },
+          "gates": {
+            "max_concurrent_full_gates": 2
+          }
+        }
+      }
+    },
+    {
+      "name": "gate-budget-full-gate-runs-zero-refused",
+      "basis": "branch",
+      "config_replacements": [["[rounds.standard]\n", "[rounds.standard]\nfull_gate_runs = 0\n"]],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [
+          {
+            "code": "invalid_value",
+            "subject": "[rounds.standard].full_gate_runs"
+          }
+        ]
+      }
+    },
+    {
+      "name": "gate-budget-full-gate-runs-above-max-refused",
+      "basis": "branch",
+      "config_replacements": [["[rounds.standard]\n", "[rounds.standard]\nfull_gate_runs = 101\n"]],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [
+          {
+            "code": "invalid_value",
+            "subject": "[rounds.standard].full_gate_runs"
+          }
+        ]
+      }
+    },
+    {
+      "name": "gate-budget-max-concurrent-zero-refused",
+      "basis": "branch",
+      "config_replacements": [["\n[gates]\n", "\n[gates]\nmax_concurrent_full_gates = 0\n"]],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [
+          {
+            "code": "invalid_value",
+            "subject": "[gates].max_concurrent_full_gates"
+          }
+        ]
+      }
+    },
+    {
+      "name": "gate-budget-max-concurrent-above-max-refused",
+      "basis": "branch",
+      "config_replacements": [["\n[gates]\n", "\n[gates]\nmax_concurrent_full_gates = 101\n"]],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [
+          {
+            "code": "invalid_value",
+            "subject": "[gates].max_concurrent_full_gates"
+          }
+        ]
+      }
+    },
+    {
+      "name": "gate-budget-cli-operator-override-disclosed",
+      "basis": "branch",
+      "cli_options": ["--full-gate-runs", "1", "--max-concurrent-full-gates", "2"],
+      "expect": {
+        "exit": 0,
+        "result": {
+          "config_schema_version": 2,
+          "rounds": {
+            "full_gate_runs": 1
+          },
+          "gates": {
+            "max_concurrent_full_gates": 2
+          },
+          "disclosures": [
+            {
+              "code": "gate-budget-override",
+              "setting": "full_gate_runs",
+              "value": "1",
+              "baseline": "unbounded",
+              "source": "operator"
+            },
+            {
+              "code": "gate-budget-override",
+              "setting": "max_concurrent_full_gates",
+              "value": "2",
+              "baseline": "unbounded",
+              "source": "operator"
+            }
+          ]
         }
       }
     }

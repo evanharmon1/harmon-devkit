@@ -47,7 +47,7 @@ top-level documents, never as an envelope's `payload`.
 A confidence-stage pass for a `labelled-text` finder — all of the Codex
 finders today — is assembled by the `challenger`/`reviewer` role agent from the
 finder's badged output. A local-CLI finder **runner** in `--envelope` mode
-(`scripts/codex-review.sh`, `scripts/finder-review.sh`; harmon-devkit#941) is
+(`scripts/codex-review.sh`, `ai/skills/universal/dev-flow-support/assets/finder-review.sh`, harmon-devkit#941) is
 an additional producer for a finder whose runner can publish, and needs no
 role agent, so any harness that can run the task can use it. The runner asks
 the finder for the role's payload, with the payload schema in its prompt
@@ -1369,6 +1369,7 @@ ai/schemas/fixtures/
   finder-normalization/<finder-slug>/{args.json,raw.json,expected.json}
   finder-normalization/greptile/summary-comment.json
   devflow-conformance/{policy.toml,agent-registry.json,task-targets.json}
+  devflow-conformance/{corpus-policy.toml,corpus-registry.json}
 ```
 
 `finder-normalization/` is one directory per **`github-review-json` finder**
@@ -2054,8 +2055,10 @@ status, or call the bare script when the precise exit code matters.
 `--risk`/`--complexity` and the stored `--stored-tier`, `--pinned-tier` with
 `--pin-marker-trusted`/`--pin-value-trusted`, `--tier-labels`,
 `--tier-overrides`, and `--rigor-source` — and resolves the implementer tier
-operator > pinned Tier > `rigor:*`/`tier:<role>:*` > derived Tier
-(`[tier.matrix]`, Risk × Complexity) > `default_rigor` (ADR 2026-09-30 D5).
+operator > pinned Tier > `tier:implementer:*` > derived Tier
+(`[tier.matrix]`, Risk × Complexity) > the resolved rigor's profile (ADR
+2026-09-30 D5, as amended by harmon-init's ADR 2026-12-26). Choosing a rigor
+never displaces the derived Tier.
 It reports `tier_matrix`, `issue_tier`, `pin`, `disclosures`, `warnings`,
 `rigor.chosen_by`, and each role's `profile_tier`. Under a policy with no
 `[tier.matrix]`, a classified issue's `issue_tier` is indeterminate, never
@@ -2068,9 +2071,10 @@ resolution of harmon-init#1475, ported rather than copied (the two readers are
 sibling forks; convergence is harmon-init#1484), so the contract is
 harmon-init's own corpus, vendored byte-identical with its runner:
 `ai/skills/universal/dev-flow-support/assets/.devflow-conformance-v2.json`,
-`scripts/test-devflow-conformance.py`, and the base policy and registry
-under `ai/schemas/fixtures/devflow-conformance/`, all blob-pinned to
-harmon-init `81bbe787` and run by `scripts/test-devflow-conformance.sh`
+`scripts/test-devflow-conformance.py`, and the corpus base policy and registry
+(`corpus-policy.toml`, `corpus-registry.json`) under
+`ai/schemas/fixtures/devflow-conformance/`, all blob-pinned to harmon-init
+`c01f8707` and run by `scripts/test-devflow-conformance.sh`
 (`task test:devflow-conformance`, wired into `task verify`). Label parsing
 and label conflicts stay out of the reader: the stage skills translate an
 issue's labels with `dev-flow-support/assets/tier-inputs.mjs`.

@@ -27,12 +27,15 @@
 //   DEVFLOW_GATE_DIR         The machine directory the operator named. Only a
 //                            named, usable directory gives reserved mode.
 //   DEVFLOW_GATE_KEEP_FREE   Share of memory kept free, 0 up to but not 1. Default 0.25.
+//   DEVFLOW_GATE_COST_RUNS   Green runs before memory may fall below the estimate (1–32, default 5).
+//   TASK_CONCURRENCY         The caller can lower the worker count with a positive whole number.
+//   DEVFLOW_GATE_WORKERS     The runner overwrites this with the admitted worker count.
 //   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot it runs in,
 //                            or `none`. A runner started inside does not wait.
 //   DEVFLOW_GATE_PROBE_ROOT  Tests only: the root that /proc and /sys are under.
-import { closeSync, fchmodSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -47,7 +50,7 @@ const USAGE =
   "       gate-runner.mjs reopen --record DIR";
 // The slot record is a contract between releases: runners of other
 // repositories, at other versions, share the directory. It states what the
-// gate's class needs, and every reader counts that against its own machine.
+// gate reserves, and every reader counts that against its own machine.
 // Decisions read `cores` and `memory_mb` only, and unknown keys are ignored.
 const FORMAT = 1;
 // The runner looks at, and deletes, nothing in `slots` but files named so.
@@ -160,6 +163,125 @@ function costClass(gate) {
   }
 }
 
+const userGates = () => join(homedir(), ".local", "state", "dev-flow", "gates");
+function costRuns() {
+  const raw = process.env.DEVFLOW_GATE_COST_RUNS ?? "5";
+  if (!/^(?:[1-9]|[12]\d|3[0-2])$/.test(raw)) throw new Refusal("DEVFLOW_GATE_COST_RUNS must be an integer from 1 to 32");
+  return Number(raw);
+}
+
+// Field 2 (comm) can contain spaces and parentheses. Start at field 3 (state).
+// Fields 16 and 17 include CPU ticks of children waited for by task.
+const fields = (text) => text.slice(text.lastIndexOf(")") + 2).split(" ");
+function memorySample(proc, leader) {
+  const children = new Map(), members = new Set();
+  for (const pid of readdirSync(proc)) {
+    if (!/^\d+$/.test(pid)) continue;
+    const stat = readText(join(proc, pid, "stat"));
+    if (!stat) continue; // gone between list and read
+    const [, parent, , session] = fields(stat);
+    if (!session) return NaN;
+    if (Number(session) === leader) members.add(pid);
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(pid);
+  }
+  // Set iteration visits additions too, including children in a new session.
+  let total = 0;
+  for (const pid of members) {
+    for (const next of children.get(pid) ?? []) members.add(next);
+    const status = readText(join(proc, pid, "status"));
+    // An exiting task can still report state R after releasing its memory.
+    if (!status) continue;
+    const anon = /^RssAnon:\s+(\d+) kB$/m.exec(status), shared = /^RssShmem:\s+(\d+) kB$/m.exec(status);
+    if (anon && shared) total += Number(anon[1]) + Number(shared[1]);
+  }
+  return total;
+}
+
+function gateCosts(gate, estimate, threshold) {
+  let proc, dir, warned = false;
+  try {
+    proc = dirname(realpathSync(join(process.env.DEVFLOW_GATE_PROBE_ROOT || "/", "proc/self")));
+    if (!readText(join(proc, "self/stat"))) return null;
+    const git = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" });
+    if (git.status !== 0) return null;
+    const key = createHash("sha256").update(realpathSync(git.stdout.trimEnd())).update("\0").update(gate).digest("hex");
+    dir = join(userGates(), "costs", key);
+  } catch { return null; }
+  const warn = (e) => {
+    if (!warned) say(`cost history unavailable for ${gate}: ${e.code ?? e.message}`);
+    warned = true;
+  };
+  const files = () => {
+    for (const path of [userGates(), dirname(dir), dir]) {
+      mkdirSync(path, { recursive: true, mode: 0o700 });
+      const st = lstatSync(path);
+      if (!st.isDirectory() || st.uid !== process.getuid() || (path !== userGates() && (st.mode & 0o777) !== 0o700)) throw new Error("unsafe or read-only directory");
+    }
+    accessSync(dir, fsConstants.W_OK);
+    return readdirSync(dir).filter(name => /^\d{13}-[a-f0-9-]{36}\.json$/.test(name)).sort().reverse().map(name => join(dir, name));
+  };
+  function reservation() {
+    try {
+      const runs = [];
+      for (const file of files().slice(0, 32)) {
+        let st;
+        try { st = lstatSync(file); } catch { continue; }
+        if (!st.isFile() || st.size > 1024 || st.uid !== process.getuid()) continue;
+        const run = readJson(file);
+        if (Number.isSafeInteger(run?.peak_kb) && run.peak_kb > 0 && Number.isSafeInteger(run.cpu_ms) && run.cpu_ms >= 0
+          && Number.isSafeInteger(run.samples) && run.samples >= 2 && typeof run.green === "boolean") runs.push(run);
+      }
+      const greens = runs.filter(run => run.green);
+      const ready = greens.length >= threshold, oldest = greens[Math.max(8, threshold) - 1];
+      const window = oldest ? runs.slice(0, runs.indexOf(oldest) + 1) : runs;
+      const peak = Math.max(0, ...window.map(run => run.peak_kb));
+      const memory_mb = Math.max(1024, ready ? estimate / 2 : estimate, Math.ceil(1.2 * peak / 1024));
+      const source = ready || memory_mb > estimate ? `measured: ${Math.ceil(peak / 1024)} MB highest of ${window.length} runs` : `class estimate: ${greens.length} of ${threshold} green runs`;
+      return { memory_mb, source };
+    } catch (e) { warn(e); return null; }
+  }
+  function observe() {
+    const ticks = () => {
+      const stat = fields(readText(join(proc, "self/stat")) ?? "");
+      return Number(stat[13]) + Number(stat[14]);
+    };
+    const start = ticks();
+    let timer, samples = 0, peak_kb = 0;
+    function sweep() {
+      const before = process.cpuUsage();
+      try {
+        const kb = memorySample(proc, child.pid);
+        if (kb > 0) { samples++; peak_kb = Math.max(peak_kb, kb); }
+      } catch { /* Skip this sweep and try again. */ }
+      const { user, system } = process.cpuUsage(before);
+      // CPU microseconds / 20 gives milliseconds at 2% of one core.
+      timer = setTimeout(sweep, Math.max(250, Math.ceil((user + system) / 20)));
+    }
+    timer = setTimeout(sweep, 250);
+    return () => {
+      clearTimeout(timer);
+      const cpu_ms = Math.max(0, (ticks() - start) * 10) || 0; // Linux USER_HZ is 100.
+      if (samples >= 2) return { peak_kb, cpu_ms, samples };
+    };
+  }
+  function save(reading, exit, signal, end, callerLimited) {
+    try {
+      if (!reading || (signal && signal !== "SIGKILL") || stopSent || end?.outcome === "unknown") return;
+      say(`${gate} peak ${reading.peak_kb} KiB, CPU ${reading.cpu_ms} ms over ${reading.samples} samples`);
+      if (callerLimited) return; // A smaller pool cannot predict the usual peak.
+      const time = Math.max(Date.now(), Number(basename(files()[0] ?? "0").slice(0, 13)) + 1);
+      const file = join(dir, `${time}-${randomUUID()}.json`), temp = file + ".tmp";
+      const fd = openSync(temp, "wx", 0o600);
+      try { writeFileSync(fd, JSON.stringify({ ...reading, green: exit === 0 })); renameSync(temp, file); }
+      catch (e) { remove(temp); throw e; }
+      finally { closeSync(fd); }
+      files().slice(32).forEach(remove);
+    } catch (e) { warn(e); }
+  }
+  return { reservation, observe, save };
+}
+
 // Try to take a kernel lock on an open file through flock(1), which Node
 // lacks; never waits. The lock is exclusive, or shared for a reader that only
 // asks whether a runner holds the exclusive one. The lock belongs to the open file, which this
@@ -226,7 +348,7 @@ function ledgerDirectory(machine) {
     if (why === null) return { ...result, mode: "reserved", path: named };
     reason = `the named directory ${JSON.stringify(named)} cannot be used: ${why}`;
   }
-  const own = join(homedir(), ".local", "state", "dev-flow", "gates");
+  const own = userGates();
   const why = unusable(own, true);
   if (why === null) return { ...result, path: own, reason };
   return { ...result, reason: `${reason}; no slots are taken, because ${own} cannot be used: ${why}` };
@@ -309,14 +431,14 @@ function refusal(need, machine, ledger, first) {
   if (ledger.blocked.length > 0) return ["record", `a held slot record cannot be read: ${ledger.blocked.join(", ")}`];
   const held = (key) => ledger.held.reduce((sum, slot) => sum + slot[key], 0);
   // The ledger: the held slots plus this gate fit inside this machine. A
-  // dimension the class fills is taken whole, so such a gate runs alone.
+  // dimension the gate fills is taken whole, so such a gate runs alone.
   for (const [key, unit] of [["cores", "core(s)"], ["memory_mb", "MB"]]) {
     if (capacity[key] !== null && held(key) + Math.min(need[key], capacity[key]) > capacity[key]) {
       return ["slots", `${ledger.held.length} held slot(s) take ${held(key)} of ${capacity[key]} ${unit}`];
     }
   }
   // The live readings, which see work that took no slot. Each asks for what
-  // the class needs, but never for more than half of the machine: no machine
+  // the gate reserves, but never for more than half of the machine: no machine
   // is ever found all free. Every gate also takes off what all held slots
   // reserve, since gates that start together have not used that yet. A gate
   // that already uses what it reserved is counted twice then, on the safe side.
@@ -460,10 +582,12 @@ function onStop(signal) {
 // `finish` writes a counted attempt's end down and reads the attempt back,
 // before the slot is given back. A counted run ends 0 only when that reads as
 // green, and its last line says how the attempt ended.
-function runGate(gate, args, slot, env, finish = null) {
+function runGate(gate, args, slot, env, finish = null, costs = null, callerLimited = false) {
+  const measured = args.length ? null : costs?.observe();
   child = spawn("task", args.length > 0 ? [gate, "--", ...args] : [gate], { stdio: "inherit", detached: true, env });
-  const release = (exit, signal) => {
+  const release = (exit, signal, reading) => {
     const end = finish === null ? null : finish(exit, signal, stopSent);
+    costs?.save(reading, exit, signal, end, callerLimited);
     if (slot !== null) {
       remove(slot.file);
       closeSync(slot.fd);
@@ -477,7 +601,7 @@ function runGate(gate, args, slot, env, finish = null) {
     process.exit(e.code === "ENOENT" ? 127 : 126);
   });
   child.on("exit", (code, signal) => {
-    const green = release(code, signal);
+    const green = release(code, signal, measured?.());
     if (signal === null) process.exit(code === 0 && !green ? 125 : code);
     // Die by the gate's own signal, so the caller sees the same wait status.
     process.removeAllListeners(signal);
@@ -491,6 +615,7 @@ async function run(opts) {
   const { gate } = opts;
   if (gate === undefined || !GATE_RE.test(gate)) throw new Refusal(`${JSON.stringify(gate)} is not a Taskfile target\n${USAGE}`);
   const share = keepFree();
+  const threshold = costRuns();
   for (const signal of STOP_SIGNALS) process.on(signal, () => onStop(signal));
   const count = counted(opts);
   if (count !== null && count.gate !== gate) throw new Refusal(`--record counts the full gate of its run only (${count.gate}), not ${gate}`);
@@ -512,7 +637,7 @@ async function run(opts) {
     return runGate(gate, opts.args, null, process.env);
   }
   const cost = count === null ? costClass(gate) : { class: "heavy", source: "the run's record: its full gate" };
-  const need = CLASSES[cost.class];
+  const estimate = CLASSES[cost.class];
   const first = readMachine(share);
   const dir = ledgerDirectory(first);
   // An outer gate admitted where no slots are taken says `none`. It counts only
@@ -530,10 +655,11 @@ async function run(opts) {
   };
   kept();
   say(statement(dir, first));
-  say(`${gate} is ${cost.class} (${cost.source}): ${need.cores} core(s), ${need.memory_mb} MB`);
-  if (dir.path !== null && (need.cores >= first.capacity.cores || need.memory_mb >= first.capacity.memory_mb)) {
-    say(`${gate} takes this whole machine (${first.capacity.cores} core(s), ${first.capacity.memory_mb} MB usable): it runs alone`);
-  }
+  const costs = gateCosts(gate, estimate.memory_mb, threshold);
+  const limit = process.env.TASK_CONCURRENCY;
+  const caller = /^0*[1-9]\d*$/.test(limit) ? Number(limit) : Infinity;
+  let workers, allotment;
+  let announced;
   // The deadline is fixed here, on the monotonic clock, and nothing moves it.
   // The first attempt always decides; a later one starts only before it.
   // The same deadline on the wall clock, taken first so that it is never the
@@ -574,6 +700,18 @@ async function run(opts) {
       // While it waits it only looks whether its attempt is still free.
       if (count?.ledger.taken(ask.attempt)) throw lost();
       const ledger = dir.path === null ? { held: [], blocked: [] } : scan(dir.path);
+      const reading = costs?.reservation();
+      const need = { ...estimate, memory_mb: reading?.memory_mb ?? estimate.memory_mb };
+      allotment = Math.min(need.cores, machine.capacity.cores ?? need.cores);
+      workers = Math.min(allotment, caller);
+      let line = `${gate} is ${cost.class} (${cost.source}): ${need.cores} core(s), ${need.memory_mb} MB (${reading?.source ?? "class estimate"}), ${workers} worker(s)`;
+      if (dir.path !== null && machine.unread.length === 0 &&
+          (need.cores >= machine.capacity.cores || need.memory_mb >= machine.capacity.memory_mb))
+        line += `\n${gate} takes this whole machine (${machine.capacity.cores} core(s), ${machine.capacity.memory_mb} MB usable): it runs alone`;
+      if (line !== announced) {
+        line.split("\n").forEach(say);
+        announced = line;
+      }
       const no = countedRefusal(count, ledger.held) ?? refusal(need, machine, ledger, first);
       if (no === null && dir.path !== null) slot = takeSlot(dir.path, gate, cost, need, tags);
       if (no !== null || count === null || (finish = count.ledger.start(ask.attempt, here, { ...tags, permission: opts.permission })) !== null) return no;
@@ -598,7 +736,8 @@ async function run(opts) {
     await sleep(busy > 0 ? 200 : Math.max(0, Math.min(opts.poll * 1000, deadline - now)));
   }
   say(`admitted ${gate} after ${Math.round((performance.now() - started) / 1000)} s`);
-  return runGate(gate, opts.args, slot, { ...process.env, DEVFLOW_GATE_SLOT: slot === null ? "none" : slot.file }, finish);
+  return runGate(gate, opts.args, slot, { ...process.env, DEVFLOW_GATE_SLOT: slot === null ? "none" : slot.file,
+    TASK_CONCURRENCY: String(workers), DEVFLOW_GATE_WORKERS: String(workers) }, finish, costs, workers < allotment);
 }
 
 // The attempts of the issue of a run: how many, how the last one ended, an
@@ -610,6 +749,7 @@ function issueStatus(opts) {
 }
 
 function status(opts) {
+  costRuns();
   const machine = readMachine(keepFree());
   const dir = ledgerDirectory(machine);
   // null when another runner is deciding at this moment.

@@ -1,0 +1,1484 @@
+{
+  "$schema": "./agent-registry.schema.json",
+  "schema_version": 3,
+  "trusted_orchestrator_actor_ids": [37220977, 269859446],
+  "labels": {
+    "claim": {
+      "prefix": "claim",
+      "axis": "model",
+      "scopes": ["family", "model"],
+      "arming": false
+    }
+  },
+  "effort_ladder": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+  "families": [
+    {
+      "slug": "claude",
+      "display_name": "Claude",
+      "legacy_claim_labels": ["agent:claude-code"],
+      "models": [
+        {
+          "slug": "fable",
+          "display_name": "Fable",
+          "cli_ids": {
+            "claude-code": "claude-fable-5-2"
+          },
+          "tier": "apex",
+          "versions": [
+            {
+              "slug": "5.2",
+              "display_name": "Fable 5.2",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "default_effort": "medium"
+            },
+            {
+              "slug": "5.1",
+              "display_name": "Fable 5.1",
+              "status": "superseded"
+            }
+          ]
+        },
+        {
+          "slug": "opus",
+          "display_name": "Opus",
+          "cli_ids": {
+            "claude-code": "claude-opus-5-6"
+          },
+          "tier": "frontier",
+          "versions": [
+            {
+              "slug": "5.6",
+              "display_name": "Opus 5.6",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "default_effort": "medium"
+            },
+            {
+              "slug": "5.5",
+              "display_name": "Opus 5.5",
+              "status": "superseded",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "default_effort": "medium"
+            }
+          ]
+        },
+        {
+          "slug": "sonnet",
+          "display_name": "Sonnet",
+          "cli_ids": {
+            "claude-code": "claude-sonnet-5-6"
+          },
+          "tier": "standard",
+          "versions": [
+            {
+              "slug": "5.6",
+              "display_name": "Sonnet 5.6",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "default_effort": "medium"
+            },
+            {
+              "slug": "5.5",
+              "display_name": "Sonnet 5.5",
+              "status": "superseded",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "default_effort": "medium"
+            }
+          ]
+        },
+        {
+          "slug": "haiku",
+          "display_name": "Haiku",
+          "cli_ids": {
+            "claude-code": "claude-haiku-5-5"
+          },
+          "tier": "economy",
+          "versions": [
+            {
+              "slug": "5.5",
+              "display_name": "Haiku 5.5",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "default_effort": "medium"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "gpt",
+      "display_name": "GPT",
+      "legacy_claim_labels": ["agent:codex"],
+      "models": [
+        {
+          "slug": "astra",
+          "display_name": "Astra",
+          "cli_ids": {
+            "codex-cli": "gpt-6.3-astra"
+          },
+          "tier": "apex",
+          "versions": [
+            {
+              "slug": "6.3",
+              "display_name": "Astra 6.3",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+              "default_effort": "medium"
+            },
+            {
+              "slug": "6.2",
+              "display_name": "Astra 6.2",
+              "status": "superseded",
+              "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+              "default_effort": "low"
+            },
+            {
+              "slug": "6",
+              "display_name": "Astra 6",
+              "status": "superseded",
+              "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+              "default_effort": "medium"
+            }
+          ]
+        },
+        {
+          "slug": "sol",
+          "display_name": "Sol",
+          "cli_ids": {
+            "codex-cli": "gpt-6.2-sol"
+          },
+          "tier": "frontier",
+          "versions": [
+            {
+              "slug": "6.2",
+              "display_name": "Sol 6.2",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+              "default_effort": "low"
+            },
+            {
+              "slug": "6.1",
+              "display_name": "Sol 6.1",
+              "status": "superseded",
+              "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+              "default_effort": "low"
+            },
+            {
+              "slug": "5.6",
+              "display_name": "Sol 5.6",
+              "status": "retired",
+              "retired": true
+            }
+          ]
+        },
+        {
+          "slug": "terra",
+          "display_name": "Terra",
+          "cli_ids": {
+            "codex-cli": "gpt-6.1-terra"
+          },
+          "tier": "standard",
+          "versions": [
+            {
+              "slug": "6.1",
+              "display_name": "Terra 6.1",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+              "default_effort": "low"
+            },
+            {
+              "slug": "5.6",
+              "display_name": "Terra 5.6",
+              "status": "retired",
+              "retired": true
+            }
+          ]
+        },
+        {
+          "slug": "luna",
+          "display_name": "Luna",
+          "cli_ids": {
+            "codex-cli": "gpt-6-luna"
+          },
+          "tier": "economy",
+          "versions": [
+            {
+              "slug": "6",
+              "display_name": "Luna 6",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "default_effort": "medium"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "mai",
+      "display_name": "MAI",
+      "models": [
+        {
+          "slug": "code",
+          "display_name": "Code",
+          "tier": "frontier",
+          "versions": [
+            {
+              "slug": "2",
+              "display_name": "Code-2",
+              "status": "current"
+            }
+          ]
+        },
+        {
+          "slug": "thinking",
+          "display_name": "Thinking",
+          "tier": "standard",
+          "versions": [
+            {
+              "slug": "1",
+              "display_name": "Thinking-1",
+              "status": "current"
+            }
+          ]
+        },
+        {
+          "slug": "code-flash",
+          "display_name": "Code Flash",
+          "tier": "economy",
+          "versions": [
+            {
+              "slug": "2",
+              "display_name": "Code-2-Flash",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max"]
+            },
+            {
+              "slug": "1.1",
+              "display_name": "Code-1.1-Flash",
+              "status": "retired",
+              "retired": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "qwen",
+      "display_name": "Qwen",
+      "legacy_claim_labels": ["agent:qwen-code"],
+      "models": [
+        {
+          "slug": "max",
+          "display_name": "Max",
+          "cli_ids": {
+            "claude-code-qwen": "qwen4-max",
+            "qwen-code": "qwen4-max"
+          },
+          "tier": "frontier",
+          "versions": [
+            {
+              "slug": "4",
+              "display_name": "4 Max",
+              "status": "current",
+              "efforts": ["low", "high", "xhigh"],
+              "default_effort": "high"
+            },
+            {
+              "slug": "3.8",
+              "display_name": "3.8 Max",
+              "status": "superseded"
+            }
+          ]
+        },
+        {
+          "slug": "plus",
+          "display_name": "Plus",
+          "cli_ids": {
+            "claude-code-qwen": "qwen3.7-plus",
+            "qwen-code": "qwen3.7-plus"
+          },
+          "tier": "standard",
+          "default": true,
+          "versions": [
+            {
+              "slug": "3.7",
+              "display_name": "3.7 Plus",
+              "status": "current"
+            }
+          ]
+        },
+        {
+          "slug": "coder-plus",
+          "display_name": "Coder Plus",
+          "cli_ids": {
+            "claude-code-qwen": "qwen3-coder-plus"
+          },
+          "tier": "standard",
+          "versions": [
+            {
+              "slug": "3",
+              "display_name": "3 Coder Plus",
+              "status": "current"
+            }
+          ]
+        },
+        {
+          "slug": "coder",
+          "display_name": "Coder",
+          "tier": "economy",
+          "versions": [
+            {
+              "slug": "3",
+              "display_name": "3 Coder",
+              "status": "current"
+            }
+          ]
+        },
+        {
+          "slug": "flash",
+          "display_name": "Flash",
+          "cli_ids": {
+            "claude-code-qwen": "qwen3.8-flash"
+          },
+          "tier": "economy",
+          "default": true,
+          "versions": [
+            {
+              "slug": "3.8",
+              "display_name": "3.8 Flash",
+              "status": "current"
+            }
+          ]
+        },
+        {
+          "slug": "coder-next",
+          "display_name": "Coder Next",
+          "tier": "standard",
+          "versions": [
+            {
+              "slug": "3",
+              "display_name": "3 Coder Next",
+              "status": "current"
+            }
+          ]
+        },
+        {
+          "slug": "coder-30b",
+          "display_name": "Coder 30B",
+          "tier": "micro",
+          "versions": [
+            {
+              "slug": "3",
+              "display_name": "3 Coder 30B",
+              "status": "current"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "deepseek",
+      "display_name": "DeepSeek",
+      "models": [
+        {
+          "slug": "flash",
+          "display_name": "Flash",
+          "cli_ids": {
+            "claude-code-deepseek": "deepseek-flash"
+          },
+          "tier": "standard",
+          "default": true,
+          "versions": [
+            {
+              "slug": "4.1",
+              "display_name": "V4.1 Flash",
+              "status": "current",
+              "efforts": ["low", "high", "max"],
+              "default_effort": "high"
+            },
+            {
+              "slug": "4",
+              "display_name": "V4 Flash",
+              "status": "retired",
+              "retired": true,
+              "tier": "economy"
+            }
+          ]
+        },
+        {
+          "slug": "pro",
+          "display_name": "Pro",
+          "cli_ids": {
+            "claude-code-deepseek": "deepseek-v4-pro"
+          },
+          "tier": "standard",
+          "versions": [
+            {
+              "slug": "4",
+              "display_name": "V4 Pro",
+              "status": "current",
+              "efforts": ["low", "high", "max"],
+              "default_effort": "high"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "glm",
+      "display_name": "GLM",
+      "models": [
+        {
+          "slug": "glm",
+          "display_name": "GLM",
+          "cli_ids": {
+            "claude-code-glm": "glm-5.4"
+          },
+          "tier": "standard",
+          "default": true,
+          "versions": [
+            {
+              "slug": "5.4",
+              "display_name": "5.4",
+              "status": "current",
+              "efforts": ["low", "high", "max"],
+              "default_effort": "max"
+            },
+            {
+              "slug": "5.3",
+              "display_name": "5.3",
+              "status": "superseded",
+              "efforts": ["low", "high", "max"],
+              "default_effort": "max"
+            },
+            {
+              "slug": "5.2",
+              "display_name": "5.2",
+              "status": "superseded"
+            }
+          ]
+        },
+        {
+          "slug": "flash",
+          "display_name": "Flash",
+          "cli_ids": {
+            "claude-code-glm": "glm-5.3-flash"
+          },
+          "tier": "economy",
+          "default": true,
+          "versions": [
+            {
+              "slug": "5.3",
+              "display_name": "5.3 Flash",
+              "status": "current",
+              "efforts": ["low", "high", "max"],
+              "default_effort": "max"
+            },
+            {
+              "slug": "4.7",
+              "display_name": "4.7 Flash",
+              "status": "retired",
+              "retired": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "kimi",
+      "display_name": "Kimi",
+      "legacy_claim_labels": ["agent:kimi-k2"],
+      "models": [
+        {
+          "slug": "k-pro",
+          "display_name": "K Pro",
+          "cli_ids": {
+            "claude-code-kimi": "kimi-k3.1-pro"
+          },
+          "tier": "frontier",
+          "versions": [
+            {
+              "slug": "3.1",
+              "display_name": "K3.1 Pro",
+              "status": "current",
+              "efforts": ["low", "high", "max"],
+              "default_effort": "max"
+            }
+          ]
+        },
+        {
+          "slug": "k",
+          "display_name": "K",
+          "cli_ids": {
+            "claude-code-kimi": "kimi-k3"
+          },
+          "tier": "standard",
+          "versions": [
+            {
+              "slug": "3",
+              "display_name": "K3",
+              "status": "current",
+              "efforts": ["low", "high", "max"],
+              "default_effort": "max"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "minimax",
+      "display_name": "MiniMax",
+      "models": [
+        {
+          "slug": "m",
+          "display_name": "M",
+          "cli_ids": {
+            "claude-code-minimax": "MiniMax-M4"
+          },
+          "tier": "standard",
+          "versions": [
+            {
+              "slug": "4",
+              "display_name": "M4",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "default_effort": "max"
+            },
+            {
+              "slug": "3",
+              "display_name": "M3",
+              "status": "superseded"
+            }
+          ]
+        },
+        {
+          "slug": "flash",
+          "display_name": "Flash",
+          "cli_ids": {
+            "claude-code-minimax": "MiniMax-M3.1-Flash"
+          },
+          "tier": "economy",
+          "versions": [
+            {
+              "slug": "3.1",
+              "display_name": "M3.1 Flash",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "default_effort": "max"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "gemini",
+      "display_name": "Gemini",
+      "legacy_claim_labels": ["agent:gemini-cli"],
+      "models": [
+        {
+          "slug": "carbon",
+          "display_name": "Carbon",
+          "cli_ids": {
+            "antigravity": "gemini-4-carbon"
+          },
+          "tier": "apex",
+          "versions": [
+            {
+              "slug": "4",
+              "display_name": "4 Carbon",
+              "status": "current",
+              "efforts": ["low", "medium", "high"],
+              "default_effort": "medium"
+            }
+          ]
+        },
+        {
+          "slug": "neon",
+          "display_name": "Neon",
+          "cli_ids": {
+            "antigravity": "gemini-4-neon"
+          },
+          "tier": "frontier",
+          "default": true,
+          "versions": [
+            {
+              "slug": "4",
+              "display_name": "4 Neon",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh"],
+              "default_effort": "medium"
+            }
+          ]
+        },
+        {
+          "slug": "argon",
+          "display_name": "Argon",
+          "tier": "frontier",
+          "versions": [
+            {
+              "slug": "4",
+              "display_name": "4 Argon",
+              "status": "current"
+            }
+          ]
+        },
+        {
+          "slug": "pro",
+          "display_name": "Pro",
+          "cli_ids": {
+            "antigravity": "gemini-3.1-pro-preview"
+          },
+          "tier": "frontier",
+          "versions": [
+            {
+              "slug": "3.1",
+              "display_name": "3.1 Pro",
+              "status": "current",
+              "efforts": ["low", "high"],
+              "default_effort": "high"
+            }
+          ]
+        },
+        {
+          "slug": "helium",
+          "display_name": "Helium",
+          "cli_ids": {
+            "antigravity": "gemini-helium"
+          },
+          "tier": "standard",
+          "default": true,
+          "versions": [
+            {
+              "slug": "1",
+              "display_name": "Helium",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh"],
+              "default_effort": "high"
+            }
+          ]
+        },
+        {
+          "slug": "hydrogen",
+          "display_name": "Hydrogen",
+          "cli_ids": {
+            "antigravity": "gemini-4-hydrogen"
+          },
+          "tier": "standard",
+          "versions": [
+            {
+              "slug": "4",
+              "display_name": "4 Hydrogen",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh"],
+              "default_effort": "medium"
+            }
+          ]
+        },
+        {
+          "slug": "flash",
+          "display_name": "Flash",
+          "cli_ids": {
+            "antigravity": "gemini-3.8-flash"
+          },
+          "tier": "economy",
+          "default": true,
+          "versions": [
+            {
+              "slug": "3.8",
+              "display_name": "3.8 Flash",
+              "status": "current",
+              "efforts": ["low", "medium", "high"],
+              "default_effort": "medium"
+            },
+            {
+              "slug": "3.7",
+              "display_name": "3.7 Flash",
+              "status": "retired",
+              "retired": true,
+              "tier": "standard"
+            },
+            {
+              "slug": "3.6",
+              "display_name": "3.6 Flash",
+              "status": "retired",
+              "retired": true,
+              "tier": "standard"
+            }
+          ]
+        },
+        {
+          "slug": "flash-lite",
+          "display_name": "Flash-Lite",
+          "tier": "economy",
+          "versions": [
+            {
+              "slug": "3.5",
+              "display_name": "3.5 Flash-Lite",
+              "status": "current",
+              "efforts": ["minimal", "low", "medium", "high"],
+              "default_effort": "minimal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "mistral",
+      "display_name": "Mistral",
+      "models": [
+        {
+          "slug": "large",
+          "display_name": "Large",
+          "tier": "frontier",
+          "default": true,
+          "versions": [
+            {
+              "slug": "4",
+              "display_name": "Large 4",
+              "status": "current",
+              "efforts": ["low", "medium", "high"],
+              "default_effort": "high"
+            }
+          ]
+        },
+        {
+          "slug": "medium",
+          "display_name": "Medium",
+          "tier": "frontier",
+          "versions": [
+            {
+              "slug": "3.5",
+              "display_name": "Medium 3.5",
+              "status": "current"
+            }
+          ]
+        },
+        {
+          "slug": "small",
+          "display_name": "Small",
+          "tier": "standard",
+          "default": true,
+          "versions": [
+            {
+              "slug": "4",
+              "display_name": "Small 4",
+              "status": "current"
+            }
+          ]
+        },
+        {
+          "slug": "flash",
+          "display_name": "Flash",
+          "tier": "standard",
+          "versions": [
+            {
+              "slug": "5",
+              "display_name": "Mistral 5 Flash",
+              "status": "current"
+            }
+          ]
+        },
+        {
+          "slug": "nano",
+          "display_name": "Nano",
+          "tier": "economy",
+          "versions": [
+            {
+              "slug": "5",
+              "display_name": "Mistral 5 Nano",
+              "status": "current"
+            }
+          ]
+        },
+        {
+          "slug": "devstral-small",
+          "display_name": "Devstral Small",
+          "tier": "standard",
+          "versions": [
+            {
+              "slug": "2",
+              "display_name": "Devstral Small 2",
+              "status": "current"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slug": "meta",
+      "display_name": "Meta",
+      "models": [
+        {
+          "slug": "muse-wonder",
+          "display_name": "Muse Wonder",
+          "tier": "frontier",
+          "versions": [
+            {
+              "slug": "1.0",
+              "display_name": "Muse Wonder 1.0",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "default_effort": "max"
+            }
+          ]
+        },
+        {
+          "slug": "muse-spark",
+          "display_name": "Muse Spark",
+          "cli_ids": {
+            "goose": "muse-spark-1.3"
+          },
+          "tier": "standard",
+          "versions": [
+            {
+              "slug": "1.3",
+              "display_name": "Muse Spark 1.3",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "default_effort": "high"
+            }
+          ]
+        },
+        {
+          "slug": "muse-ember",
+          "display_name": "Muse Ember",
+          "tier": "economy",
+          "versions": [
+            {
+              "slug": "1.1",
+              "display_name": "Muse Ember 1.1",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh", "max"],
+              "default_effort": "max"
+            }
+          ]
+        },
+        {
+          "slug": "muse-glimmer",
+          "display_name": "Muse Glimmer",
+          "tier": "micro",
+          "versions": [
+            {
+              "slug": "1.5",
+              "display_name": "Muse Glimmer 1.5",
+              "status": "current",
+              "efforts": ["low", "medium", "high", "xhigh"],
+              "default_effort": "xhigh"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "harnesses": [
+    {
+      "slug": "claude-code",
+      "display_name": "Claude Code",
+      "product": "Claude Code CLI",
+      "family_constraint": { "kind": "fixed", "family": "claude" },
+      "model_resolution": {
+        "owner": "runner-config",
+        "details": "The runner or repository configuration selects the Claude model; labels do not."
+      },
+      "provider_rewired": false,
+      "roles": ["implementer", "challenger", "reviewer", "integrator"],
+      "can_restrict_writes": true,
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "slug": "claude-code-action",
+      "display_name": "Claude Code Action",
+      "product": "claude-code-action",
+      "family_constraint": { "kind": "fixed", "family": "claude" },
+      "model_resolution": {
+        "owner": "workflow-config",
+        "details": "The GitHub Actions workflow input selects the Claude model."
+      },
+      "provider_rewired": false,
+      "roles": ["implementer", "challenger", "reviewer", "integrator"],
+      "can_restrict_writes": true,
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "slug": "claude-code-deepseek",
+      "display_name": "Claude Code with DeepSeek",
+      "product": "Claude Code provider wrapper",
+      "family_constraint": { "kind": "fixed", "family": "deepseek" },
+      "model_resolution": {
+        "owner": "provider-wrapper",
+        "details": "The provider-rewired wrapper fixes the family and its runtime configuration selects the model."
+      },
+      "provider_rewired": true,
+      "roles": ["implementer", "challenger", "reviewer", "integrator"],
+      "can_restrict_writes": true,
+      "efforts": ["low", "high", "max"]
+    },
+    {
+      "slug": "claude-code-glm",
+      "display_name": "Claude Code with GLM",
+      "product": "Claude Code provider wrapper",
+      "family_constraint": { "kind": "fixed", "family": "glm" },
+      "model_resolution": {
+        "owner": "provider-wrapper",
+        "details": "The provider-rewired wrapper fixes the family and its runtime configuration selects the model."
+      },
+      "provider_rewired": true,
+      "roles": ["implementer", "challenger", "reviewer", "integrator"],
+      "can_restrict_writes": true,
+      "efforts": []
+    },
+    {
+      "slug": "claude-code-kimi",
+      "display_name": "Claude Code with Kimi",
+      "product": "Claude Code provider wrapper",
+      "family_constraint": { "kind": "fixed", "family": "kimi" },
+      "model_resolution": {
+        "owner": "provider-wrapper",
+        "details": "The provider-rewired wrapper fixes the family and its runtime configuration selects the model."
+      },
+      "provider_rewired": true,
+      "roles": ["implementer", "challenger", "reviewer", "integrator"],
+      "can_restrict_writes": true,
+      "efforts": ["low", "high", "max"]
+    },
+    {
+      "slug": "claude-code-minimax",
+      "display_name": "Claude Code with MiniMax",
+      "product": "Claude Code provider wrapper",
+      "family_constraint": { "kind": "fixed", "family": "minimax" },
+      "model_resolution": {
+        "owner": "provider-wrapper",
+        "details": "The provider-rewired wrapper fixes the family and its runtime configuration selects the model."
+      },
+      "provider_rewired": true,
+      "roles": ["implementer", "challenger", "reviewer", "integrator"],
+      "can_restrict_writes": true,
+      "efforts": []
+    },
+    {
+      "slug": "claude-code-qwen",
+      "display_name": "Claude Code with Qwen",
+      "product": "Claude Code provider wrapper",
+      "family_constraint": { "kind": "fixed", "family": "qwen" },
+      "model_resolution": {
+        "owner": "provider-wrapper",
+        "details": "The provider-rewired wrapper fixes the family; per-role model env vars select Qwen3.7-Max for the main/reasoning roles and Qwen3-Coder-Plus for the coding/subagent roles."
+      },
+      "provider_rewired": true,
+      "roles": ["implementer", "challenger", "reviewer", "integrator"],
+      "can_restrict_writes": true,
+      "efforts": []
+    },
+    {
+      "slug": "claude-code-qwen-local",
+      "display_name": "Claude Code with Qwen (local)",
+      "product": "Claude Code provider wrapper",
+      "family_constraint": { "kind": "fixed", "family": "qwen" },
+      "model_resolution": {
+        "owner": "provider-wrapper",
+        "details": "The provider-rewired wrapper points at a local Anthropic-compatible endpoint (Ollama or LM Studio) serving qwen3-coder:30b."
+      },
+      "provider_rewired": true,
+      "roles": ["implementer", "challenger", "reviewer", "integrator"],
+      "can_restrict_writes": true,
+      "efforts": []
+    },
+    {
+      "slug": "codex-cli",
+      "display_name": "OpenAI Codex CLI",
+      "product": "OpenAI Codex CLI",
+      "family_constraint": { "kind": "fixed", "family": "gpt" },
+      "model_resolution": {
+        "owner": "runner-config",
+        "details": "The runner or CLI invocation selects the GPT model."
+      },
+      "provider_rewired": false,
+      "roles": ["implementer", "challenger", "reviewer"],
+      "can_restrict_writes": true,
+      "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "slug": "copilot-cli",
+      "display_name": "GitHub Copilot CLI",
+      "product": "GitHub Copilot CLI",
+      "family_constraint": { "kind": "broker", "default_family": "mai" },
+      "model_resolution": {
+        "owner": "harness-runtime",
+        "details": "Copilot's picker selects among MAI and brokered third-party models at runtime."
+      },
+      "provider_rewired": false,
+      "roles": ["implementer"],
+      "can_restrict_writes": false,
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "slug": "qwen-code",
+      "display_name": "Qwen Code",
+      "product": "Qwen Code CLI",
+      "family_constraint": { "kind": "fixed", "family": "qwen" },
+      "model_resolution": {
+        "owner": "runner-config",
+        "details": "The runner or Qwen Code configuration selects the Qwen model."
+      },
+      "provider_rewired": false,
+      "roles": ["implementer"],
+      "can_restrict_writes": false,
+      "efforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "slug": "antigravity",
+      "display_name": "Google Antigravity",
+      "product": "Google Antigravity",
+      "family_constraint": { "kind": "fixed", "family": "gemini" },
+      "model_resolution": {
+        "owner": "harness-runtime",
+        "details": "The Antigravity session selects the Gemini model."
+      },
+      "provider_rewired": false,
+      "roles": ["implementer"],
+      "can_restrict_writes": false,
+      "efforts": ["low", "medium", "high", "xhigh"]
+    },
+    {
+      "slug": "opencode",
+      "display_name": "OpenCode",
+      "product": "OpenCode",
+      "family_constraint": { "kind": "broker" },
+      "model_resolution": {
+        "owner": "harness-runtime",
+        "details": "The multi-provider harness selects both provider family and model at runtime."
+      },
+      "provider_rewired": false,
+      "roles": ["implementer"],
+      "can_restrict_writes": false,
+      "efforts": ["minimal", "low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "slug": "pi",
+      "display_name": "Pi",
+      "product": "Pi",
+      "family_constraint": { "kind": "broker" },
+      "model_resolution": {
+        "owner": "harness-runtime",
+        "details": "The multi-provider harness selects both provider family and model at runtime."
+      },
+      "provider_rewired": false,
+      "roles": ["implementer"],
+      "can_restrict_writes": false,
+      "efforts": ["minimal", "low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "slug": "oh-my-pi",
+      "display_name": "Oh My Pi",
+      "product": "Oh My Pi",
+      "family_constraint": { "kind": "broker" },
+      "model_resolution": {
+        "owner": "harness-runtime",
+        "details": "The multi-provider harness selects both provider family and model at runtime."
+      },
+      "provider_rewired": false,
+      "roles": ["implementer"],
+      "can_restrict_writes": false,
+      "efforts": ["minimal", "low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "slug": "goose",
+      "display_name": "Goose",
+      "product": "Block Goose",
+      "family_constraint": { "kind": "broker" },
+      "model_resolution": {
+        "owner": "harness-runtime",
+        "details": "The multi-provider harness selects both provider family and model at runtime."
+      },
+      "provider_rewired": false,
+      "roles": ["implementer"],
+      "can_restrict_writes": false,
+      "efforts": ["low", "medium", "high", "max"]
+    },
+    {
+      "slug": "cline",
+      "display_name": "Cline",
+      "product": "Cline",
+      "family_constraint": { "kind": "broker" },
+      "model_resolution": {
+        "owner": "harness-runtime",
+        "details": "The multi-provider harness selects both provider family and model at runtime."
+      },
+      "provider_rewired": false,
+      "roles": ["implementer"],
+      "can_restrict_writes": false,
+      "efforts": ["low", "medium", "high", "xhigh"]
+    }
+  ],
+  "foreman_adapters": [
+    {
+      "slug": "claude",
+      "display_name": "Claude",
+      "source_file": "claude.sh",
+      "harness": "claude-code",
+      "classification": "production",
+      "production_dispatchable": true,
+      "provision_label": true
+    },
+    {
+      "slug": "claude-code-deepseek",
+      "display_name": "Claude Code with DeepSeek",
+      "source_file": "claude-code-deepseek.sh",
+      "harness": "claude-code-deepseek",
+      "classification": "production",
+      "production_dispatchable": false,
+      "provision_label": false
+    },
+    {
+      "slug": "claude-code-glm",
+      "display_name": "Claude Code with GLM",
+      "source_file": "claude-code-glm.sh",
+      "harness": "claude-code-glm",
+      "classification": "production",
+      "production_dispatchable": false,
+      "provision_label": false
+    },
+    {
+      "slug": "claude-code-kimi",
+      "display_name": "Claude Code with Kimi",
+      "source_file": "claude-code-kimi.sh",
+      "harness": "claude-code-kimi",
+      "classification": "production",
+      "production_dispatchable": false,
+      "provision_label": false
+    },
+    {
+      "slug": "codex-cli",
+      "display_name": "OpenAI Codex CLI",
+      "source_file": "codex-cli.sh",
+      "harness": "codex-cli",
+      "classification": "production",
+      "production_dispatchable": false,
+      "provision_label": false
+    },
+    {
+      "slug": "mock",
+      "display_name": "Mock (tests only)",
+      "source_file": "mock.sh",
+      "harness": null,
+      "classification": "test-only",
+      "production_dispatchable": false,
+      "provision_label": false
+    }
+  ],
+  "roles": [
+    {
+      "slug": "orchestrator",
+      "display_name": "Orchestrator",
+      "result_schema": null,
+      "writes": [
+        "dispositions",
+        "the adjudication record",
+        "gh pr create --draft",
+        "the PR body",
+        "evidence and run-record comments",
+        "gh pr ready"
+      ]
+    },
+    {
+      "slug": "implementer",
+      "display_name": "Implementer",
+      "result_schema": "ai/schemas/result.implementer.schema.json",
+      "writes": [
+        "commits on the branch its dispatch names",
+        "feature-branch round pushes through the round-push broker"
+      ]
+    },
+    {
+      "slug": "challenger",
+      "display_name": "Challenger",
+      "result_schema": "ai/schemas/result.challenger.schema.json",
+      "writes": []
+    },
+    {
+      "slug": "reviewer",
+      "display_name": "Reviewer",
+      "result_schema": "ai/schemas/result.reviewer.schema.json",
+      "writes": []
+    },
+    {
+      "slug": "integrator",
+      "display_name": "Integrator",
+      "result_schema": "ai/schemas/result.integrator.schema.json",
+      "writes": [
+        "the brokered Codex trigger comment",
+        "brokered thread replies containing text supplied by the orchestrator"
+      ]
+    }
+  ],
+  "finders": [
+    {
+      "slug": "codex-adversarial",
+      "kind": "cli",
+      "normalizer": "role-agent",
+      "raw_shape": "labelled-text",
+      "severity_map": {
+        "default": "P2",
+        "rules": [
+          { "match": "P0", "priority": "P0", "anchor": "leading-token" },
+          { "match": "P1", "priority": "P1", "anchor": "leading-token" },
+          { "match": "P2", "priority": "P2", "anchor": "leading-token" },
+          { "match": "P3", "priority": "P3", "anchor": "leading-token" }
+        ]
+      },
+      "display_name": "Codex Adversarial Review",
+      "surface": "local-cli",
+      "role": "challenger",
+      "stages": ["challenge"],
+      "result_schema": "ai/schemas/result.challenger.schema.json",
+      "invocation": { "type": "taskfile-target", "target": "challenge:codex" },
+      "collection": null,
+      "trusted_actor_id": null,
+      "trusted_actor_login": null
+    },
+    {
+      "slug": "codex-verification",
+      "kind": "cli",
+      "normalizer": "role-agent",
+      "raw_shape": "labelled-text",
+      "severity_map": {
+        "default": "P2",
+        "rules": [
+          { "match": "P0", "priority": "P0", "anchor": "leading-token" },
+          { "match": "P1", "priority": "P1", "anchor": "leading-token" },
+          { "match": "P2", "priority": "P2", "anchor": "leading-token" },
+          { "match": "P3", "priority": "P3", "anchor": "leading-token" }
+        ]
+      },
+      "display_name": "Codex Verification Review",
+      "surface": "local-cli",
+      "role": "reviewer",
+      "stages": ["review"],
+      "result_schema": "ai/schemas/result.reviewer.schema.json",
+      "invocation": { "type": "taskfile-target", "target": "review:codex" },
+      "collection": null,
+      "trusted_actor_id": null,
+      "trusted_actor_login": null
+    },
+    {
+      "slug": "codex-cloud",
+      "kind": "pr",
+      "raw_shape": "github-review-json",
+      "severity_map": {
+        "default": "P2",
+        "rules": [
+          { "match": "![P0 Badge](https:", "priority": "P0", "anchor": "anywhere" },
+          { "match": "![P1 Badge](https:", "priority": "P1", "anchor": "anywhere" },
+          { "match": "![P2 Badge](https:", "priority": "P2", "anchor": "anywhere" },
+          { "match": "![P3 Badge](https:", "priority": "P3", "anchor": "anywhere" },
+          { "match": "P0", "priority": "P0", "anchor": "anywhere" },
+          { "match": "P1", "priority": "P1", "anchor": "anywhere" },
+          { "match": "P2", "priority": "P2", "anchor": "anywhere" },
+          { "match": "P3", "priority": "P2", "anchor": "anywhere" }
+        ]
+      },
+      "display_name": "Codex Cloud Review",
+      "surface": "pr-cloud",
+      "role": null,
+      "stages": ["integration"],
+      "result_schema": null,
+      "invocation": null,
+      "collection": {
+        "type": "shepherd-checker",
+        "protocol": "reserve-trigger-attach-check",
+        "trigger": {
+          "mechanism": "review-comment",
+          "body": "@codex review",
+          "reviewer_login": null
+        },
+        "terminal_signals": {
+          "surfaces": ["reaction", "comment", "review", "inline"],
+          "head_binding": "reviewed-commit-line",
+          "verdict_mode": "clean-sentence",
+          "clean_verdict": "codex review: didn't find any major issues.",
+          "actionable_pattern": null,
+          "severity_marker": "\\bp[0-9]+\\b",
+          "metadata_line": "^\\*\\*reviewed commit:\\*\\*[[:space:]]*`[0-9a-f]{7,40}`[[:space:]]*$",
+          "about_summary": "about codex",
+          "heading": "^#{1,6}[^a-z0-9]*codex review$",
+          "carrier_sentence": "here are some automated review suggestions for this pull request.",
+          "success_reaction": "+1",
+          "pending_reaction": "eyes"
+        }
+      },
+      "trusted_actor_id": "199175422",
+      "trusted_actor_login": "chatgpt-codex-connector[bot]"
+    },
+    {
+      "slug": "claude",
+      "kind": "pr",
+      "raw_shape": "github-review-json",
+      "severity_map": {
+        "default": "P2",
+        "rules": [
+          { "match": "P0", "priority": "P0", "anchor": "anywhere" },
+          { "match": "P1", "priority": "P1", "anchor": "anywhere" },
+          { "match": "P2", "priority": "P2", "anchor": "anywhere" },
+          { "match": "**P3", "priority": "P3", "anchor": "anywhere" },
+          { "match": "P3", "priority": "P2", "anchor": "anywhere" }
+        ]
+      },
+      "display_name": "Claude Review",
+      "surface": "pr-cloud",
+      "role": null,
+      "stages": ["integration"],
+      "result_schema": null,
+      "invocation": null,
+      "collection": {
+        "type": "shepherd-checker",
+        "protocol": "reserve-trigger-attach-check",
+        "trigger": {
+          "mechanism": "review-comment",
+          "body": "@claude review",
+          "reviewer_login": null
+        },
+        "terminal_signals": {
+          "surfaces": ["comment", "review", "inline"],
+          "head_binding": "reviewed-commit-line",
+          "verdict_mode": "clean-sentence",
+          "clean_verdict": "claude review: didn't find any major issues.",
+          "actionable_pattern": null,
+          "severity_marker": "\\bp[0-9]+\\b",
+          "metadata_line": "^\\*\\*reviewed commit:\\*\\*[[:space:]]*`[0-9a-f]{7,40}`[[:space:]]*$",
+          "about_summary": null,
+          "heading": "^#{1,6}[^a-z0-9]*claude review$",
+          "carrier_sentence": "claude review complete.",
+          "success_reaction": null,
+          "pending_reaction": null
+        }
+      },
+      "trusted_actor_id": "295644852",
+      "trusted_actor_login": "evanharmon1-ci[bot]"
+    },
+    {
+      "slug": "greptile",
+      "kind": "pr",
+      "raw_shape": "github-review-json",
+      "severity_map": {
+        "default": "P2",
+        "rules": []
+      },
+      "display_name": "Greptile Review",
+      "surface": "pr-cloud",
+      "role": null,
+      "stages": ["integration"],
+      "result_schema": null,
+      "invocation": null,
+      "collection": {
+        "type": "shepherd-checker",
+        "protocol": "reserve-trigger-attach-check",
+        "trigger": {
+          "mechanism": "review-comment",
+          "body": "@greptileai",
+          "reviewer_login": null
+        },
+        "terminal_signals": {
+          "surfaces": ["comment", "review", "inline"],
+          "head_binding": "commit-link",
+          "verdict_mode": "inline-comment-count",
+          "clean_verdict": null,
+          "actionable_pattern": null,
+          "severity_marker": null,
+          "metadata_line": "^<!-- greptile_summary -->$",
+          "about_summary": null,
+          "heading": null,
+          "carrier_sentence": "last reviewed commit:",
+          "success_reaction": null,
+          "pending_reaction": null
+        }
+      },
+      "trusted_actor_id": "165735046",
+      "trusted_actor_login": "greptile-apps[bot]"
+    },
+    {
+      "slug": "coderabbit-cloud",
+      "kind": "pr",
+      "raw_shape": "github-review-json",
+      "severity_map": {
+        "default": "P2",
+        "rules": [
+          { "match": "potential issue", "priority": "P1", "anchor": "anywhere" },
+          { "match": "refactor suggestion", "priority": "P2", "anchor": "anywhere" },
+          { "match": "nitpick", "priority": "P3", "anchor": "anywhere" }
+        ]
+      },
+      "display_name": "CodeRabbit Cloud Review",
+      "surface": "pr-cloud",
+      "role": null,
+      "stages": ["integration"],
+      "result_schema": null,
+      "invocation": null,
+      "collection": {
+        "type": "shepherd-checker",
+        "protocol": "reserve-trigger-attach-check",
+        "trigger": {
+          "mechanism": "review-comment",
+          "body": "@coderabbitai full review",
+          "reviewer_login": null
+        },
+        "terminal_signals": {
+          "surfaces": ["reaction", "review", "inline"],
+          "head_binding": "review-commit-id",
+          "verdict_mode": "actionable-count",
+          "clean_verdict": null,
+          "actionable_pattern": "actionable comments posted:[[:space:]]*([0-9]+)",
+          "severity_marker": null,
+          "metadata_line": null,
+          "about_summary": null,
+          "heading": null,
+          "carrier_sentence": null,
+          "success_reaction": null,
+          "pending_reaction": "eyes"
+        }
+      },
+      "trusted_actor_id": "136622811",
+      "trusted_actor_login": "coderabbitai[bot]"
+    },
+    {
+      "slug": "gemini",
+      "kind": "pr",
+      "raw_shape": "github-review-json",
+      "severity_map": {
+        "default": "P2",
+        "rules": []
+      },
+      "display_name": "Gemini Code Assist Review",
+      "surface": "pr-cloud",
+      "role": null,
+      "stages": ["integration"],
+      "result_schema": null,
+      "invocation": null,
+      "collection": {
+        "type": "shepherd-checker",
+        "protocol": "reserve-trigger-attach-check",
+        "trigger": {
+          "mechanism": "review-comment",
+          "body": "/gemini review",
+          "reviewer_login": null
+        },
+        "terminal_signals": {
+          "surfaces": ["review", "inline"],
+          "head_binding": "review-commit-id",
+          "verdict_mode": "inline-comment-count",
+          "clean_verdict": null,
+          "actionable_pattern": null,
+          "severity_marker": null,
+          "metadata_line": null,
+          "about_summary": null,
+          "heading": null,
+          "carrier_sentence": null,
+          "success_reaction": null,
+          "pending_reaction": null
+        }
+      },
+      "trusted_actor_id": "176961590",
+      "trusted_actor_login": "gemini-code-assist[bot]"
+    }
+  ]
+}

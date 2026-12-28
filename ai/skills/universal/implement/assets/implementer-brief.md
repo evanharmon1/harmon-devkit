@@ -389,6 +389,11 @@ Three rules ride along with the numbers:
   which is for work outside a run. What a push after that full gate owes is the
   gate of a fix round, in the same section: a brief for a fix round that names no
   full gate leaves nothing to report.
+- **Name the tests that show a fix works.** In a fix round, give the narrowest
+  Taskfile targets that show it on one `Fix tests:` line of `{{report-path}}`, and
+  as `fix_tests` in a typed result. A test without a target gets one in the fix. On a
+  push through `push-fix-round.sh` the broker runs them: do not run them once more by
+  hand right before it. Whoever pushes by hand runs them before the push.
 
 ## Proposal-only units
 
