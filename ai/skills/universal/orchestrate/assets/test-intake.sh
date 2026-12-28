@@ -436,14 +436,18 @@ try {
     const words = section.replace(/\s+/g, ' ')
     for (const part of ['when an operator is present', 'use the defaults, same as the last slate, or customize', 'before any lane is provisioned',
       'typed with the command is an answer in the mode they then choose, not asked again; only "use the defaults" with typed answers is recorded with mode `customize`',
-      'as in a fleet run, pass `--run <profile>` to every call but `resume`, and to the policy resolution',
-      'pass it with `--breadth` for the slate\'s policy and also when resolving the policy of every lane',
+      'pass `--run <profile>` or `--breadth <name>` to each new-session intake call',
+      'from `intake.mjs args --answers <file>` to every `resolve` for the slate and every lane',
+      'Replay `intake.mjs args --slate <id>` on every resolution',
       '`plan.policy.operator_pins`', 'With no operator present ask nothing', 'and ask nothing, also when it reports', 'The recorded answers govern the later steps']) {
       assert.ok(words.includes(part), part)
     }
     const anew = words.split('so with that answer ask ')[1].split('. ')[0]
     assert.deepEqual([...anew.matchAll(/`([^`]+)`/g)].map((match) => match[1]).sort(),
       catalogue.questions.filter(({ per_slate }) => per_slate).map(({ id }) => id).sort(), 'the text names every question of one slate')
+    assert.match(byId['agent-runs'].explanation, /agent runs per issue/)
+    assert.match(skill, /Breadth profiles are named defaults\.[^]*--breadth standard --max-in-flight 6/)
+    assert.match(section, /agent runs per issue/)
     const named = [...section.matchAll(/^\| (`[^|]+`) \|/gm)].flatMap((row) => [...row[1].matchAll(/`([^`]+)`/g)].map((match) => match[1]))
     assert.deepEqual(named.sort(), Object.keys(byId).sort(), 'the table names every question once')
   })
