@@ -16,6 +16,7 @@ set -euo pipefail
 # The runner's own variables. A verify that itself runs under a runner would
 # otherwise make every case here a nested gate in somebody else's directory.
 unset DEVFLOW_GATE_DIR DEVFLOW_GATE_KEEP_FREE DEVFLOW_GATE_SLOT DEVFLOW_GATE_PROBE_ROOT DEVFLOW_GATE_COST_RUNS
+unset TASK_CONCURRENCY DEVFLOW_GATE_WORKERS
 # The stub's directory starts from an empty value of this script's own: no
 # directory named in the environment is ever deleted here.
 STUB_DIR=
@@ -92,6 +93,7 @@ cat >"$tmp/bin/task" <<'STUB'
 #!/usr/bin/env bash
 set -u
 echo "ran $*" >>"$STUB_DIR/ran"
+echo "$1 ${TASK_CONCURRENCY-unset} ${DEVFLOW_GATE_WORKERS-unset}" >>"$STUB_DIR/workers"
 case "${STUB_MODE:-ok}" in
 measure) exec python3 "$STUB_DIR/work.py" ;;
 ok) echo "gate output $*" ;;
@@ -434,6 +436,61 @@ let_go() {
     rm -f "$gates"/slots/*.held "$gates"/*.held
     return 0
 }
+
+# Read the actual environment of each task, including a nested invocation.
+workers_are() {
+    [ "$(<"$STUB_DIR/workers")" = "$(printf '%s\n' "$@")" ] ||
+        fail "expected workers for $*, got $(<"$STUB_DIR/workers")"
+}
+fresh
+machine 30000 0 32768 8
+DEVFLOW_GATE_DIR="$gates" expect 0 run check
+expect 0 run security
+expect 0 run verify
+expect 0 run unclassified
+workers_are "check 1 1" "security 2 2" "verify 4 4" "unclassified 4 4"
+pass "both worker counts follow the admitted class, including an assumed heavy gate"
+
+for limit in 1 02 4 9 '' 0 -1 1.5 2x; do
+    fresh
+    machine 30000 0 32768 8
+    TASK_CONCURRENCY="$limit" DEVFLOW_GATE_WORKERS=9 expect 0 run verify
+    case "$limit" in
+    1) want=1 ;;
+    02) want=2 ;;
+    *) want=4 ;;
+    esac
+    workers_are "verify $want $want"
+    said err "$want worker(s)" || fail "wrong worker announcement for '$limit'"
+done
+pass "only a smaller positive whole Task limit reduces the two counts"
+
+fresh
+machine 30000 0 32768 8
+printf '200000 100000\n' >"$machine_root/sys/fs/cgroup/cpu.max"
+STUB_MODE=nested DEVFLOW_GATE_DIR="$gates" expect 0 run verify
+workers_are "verify 2 2" "check 2 2"
+fresh
+machine 30000 0 32768 8
+PATH="$tmp/no-flock" STUB_MODE=nested-busy expect 0 run verify
+workers_are "verify 4 4" "check 4 4"
+pass "nested gates inherit the outer counts under a quota and without slots"
+
+fresh
+machine 30000 0 32768 8
+hold_record "$(slot 1)" '{"format":1,"cores":6,"memory_mb":1}'
+DEVFLOW_GATE_DIR="$gates" launch resize run verify --poll 0.1
+wait_for "the heavy gate to wait" said resize.err "1 held slot(s) take 6 of 8 core(s)"
+printf '400000 100000\n' >"$machine_root/sys/fs/cgroup/cpu.max"
+wait_for "the whole-machine warning at the same worker count" said resize.err "verify takes this whole machine (4 core(s), 24576 MB usable)"
+printf '200000 100000\n' >"$machine_root/sys/fs/cgroup/cpu.max"
+wait_for "the new quota" said resize.err "2 worker(s)"
+let_go
+ended "$launched"
+[ "$ended_status" -eq 0 ] || fail "the gate did not run after the slot was released"
+workers_are "verify 2 2"
+said resize.err "verify takes this whole machine (2 core(s), 24576 MB usable)" || fail "the warning missed the new quota"
+pass "the admitted worker count follows a quota change while waiting"
 
 # ── Usage and settings ──────────────────────────────────────────────────────
 fresh
@@ -1386,6 +1443,7 @@ fresh
 machine 6000 0.90
 STUB_MODE=hold DEVFLOW_GATE_DIR="$gates" launch large run verify
 wait_for "the oversized gate to start" entered 1
+workers_are "verify 1 1"
 said large.err "verify takes this whole machine (1 core(s), 6144 MB usable): it runs alone" || fail "the oversized gate ran without its warning"
 jq -e '.class == "heavy" and .cores == 4 and .memory_mb == 8192' "$(slot_files)" >/dev/null || fail "the oversized gate's record does not state what its class needs"
 machine 8000 0.00
@@ -1916,6 +1974,17 @@ measure_gate() {
     NODE_OPTIONS="--import $tmp/observe.mjs" STUB_MODE=measure expect "$@"
 }
 machine 40000 0 65536 16
+history="$(cost_history limited)"
+TASK_CONCURRENCY=1 measure_gate 0 run limited
+said err "limited peak " || fail "the caller-limited gate was not sampled"
+[ -d "$history" ] && [ -z "$(ls -A "$history")" ] || fail "caller-limited peak entered history"
+TASK_CONCURRENCY=4 measure_gate 0 run limited
+jq -se 'length == 1 and .[0].green' "$history"/*.json >/dev/null || fail "full worker peak missing"
+machine 40000 0 65536 2
+TASK_CONCURRENCY=2 measure_gate 0 run limited
+jq -se 'length == 2' "$history"/*.json >/dev/null || fail "machine-limited peak missing"
+machine 40000 0 65536 16
+pass "only a caller limit below the class and machine suppresses a reading"
 # A real child dies after two observations. A kill without enough samples
 # leaves every prior file alone. A sampled exit 137 also contributes as red.
 history="$(cost_history killed)"
@@ -2047,7 +2116,9 @@ chmod 500 "$history"
 RESULT=17 measure_gate 17 run verify
 [ "$(grep -c 'cost history unavailable' "$tmp/err")" = 1 ] || fail "expected one cost warning"
 cost_record="$(record run-cost budget=1)"
+: >"$STUB_DIR/workers"
 measure_gate 0 run verify --record "$cost_record"
+workers_are "verify 4 4"
 tail -1 "$tmp/err" >"$tmp/cost-verdict"
 said cost-verdict "attempt 1 of verify is green" || fail "cost failure changed the counted verdict"
 chmod 700 "$history"
