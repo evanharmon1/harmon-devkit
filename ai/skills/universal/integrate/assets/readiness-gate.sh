@@ -205,7 +205,7 @@ STATE_FILE, or both. Without an integrator result, the checker must return
 terminal-clean for this repo/PR/head and active run; its cycle spend is checked
 against the resolved caps and the pass verdict names that state as evidence.
 Checker-only is a clean-run fast path: no integrator pass or integration
-adjudication, only Codex bodies or exact review triggers on top-level/review surfaces,
+adjudication, only Codex bodies, exact review triggers or exact notices declared by the run's own policy on top-level comments and reviews,
 record policy.json resolving integration finders to codex-cloud alone, and
 exactly one clean charged checker cycle, zero exempt cycles and no settlements,
 and no inline review
@@ -896,7 +896,6 @@ filter_notices() {
     kept_reviews="$(jq -c '[.[0] | map(.keep // empty)]' <<<"$filtered")"
     kept_top="$(jq -c '[.[1] | map(.keep // empty)]' <<<"$filtered")"
 }
-
 compute_fingerprint() {
     c1="$(jq -cS '{title,body}' <<<"$fp_pr")" ||
         indeterminate malformed-data "PR object is not hashable"
@@ -1885,7 +1884,6 @@ if [ -z "$integrator_result" ]; then
         <<<"$required_finders" >/dev/null 2>&1 ||
         indeterminate checker-fast-path-unavailable "resolved integration finders are not proven to be codex-cloud alone; dispatch an integrator and supply --integrator-result"
     # Closed allowlist: do not parse finding prose or exempt the caller.
-    # Ignore only empty reviews, exact triggers and the run's declared notices, including on retry.
     kept_top=$fp_top kept_reviews=$fp_reviews
     if jq -e '.expected_activity and (.activity_conflict == null)' <<<"$activity_fields" >/dev/null; then
         filter_notices "$activity_fields"
@@ -1898,7 +1896,7 @@ if [ -z "$integrator_result" ]; then
         select(((.body // "") | gsub("^\\s+|\\s+$"; "")) != "@codex review")]
     ')" || indeterminate malformed-data "PR comment and review bodies could not be classified"
     [ "$(jq 'length' <<<"$non_codex_findings")" -eq 0 ] ||
-        indeterminate checker-fast-path-unavailable "the PR carries bodies outside Codex comments and exact review triggers; dispatch an integrator and supply --integrator-result"
+        indeterminate checker-fast-path-unavailable "a comment or review falls outside Codex bodies, exact review triggers and exact notices declared by the run's own policy. Dispatch an integrator and supply --integrator-result"
     [ "$(jq 'add // [] | length' <<<"$fp_inline")" -eq 0 ] ||
         indeterminate checker-fast-path-unavailable "the PR carries inline review comments; dispatch an integrator and supply --integrator-result"
 

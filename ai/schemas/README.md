@@ -2125,10 +2125,10 @@ failing closed.
 **A present `[stage.*]` table is closed, and `review_trigger` belongs to
 `[stage.integration]` alone** (harmon-init#1571, ported in
 harmon-devkit#1376). Any key other than `finders`/`finder_fallbacks`/`pool`
-— plus `review_trigger` on integration — is a `PolicyError` (`[stage.<name>]
-has invalid keys; unsupported: …`) rather than a silently ignored setting: a
-misplaced `review_trigger` on another stage would otherwise read as configured
-while changing nothing. `review_trigger` resolves to
+— plus `review_trigger`, `finder` and `expected_activity` on integration —
+raises a `PolicyError` (`[stage.<name>] has invalid keys; unsupported: …`).
+Without this check, a misplaced `review_trigger` on another stage would
+appear configured while changing nothing. `review_trigger` resolves to
 `stages.integration.review_trigger` on every path — `after-ci` when absent,
 including the built-in fallback and a historical decode — and a value outside
 `after-ci`/`with-push`/`after-ci-first` is refused, never widened to the

@@ -1667,6 +1667,7 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   Checker-only evidence is a **clean-run fast path**: the active stage must
   be integration, with no run-level integration `finder_selection`;
   the record holds no integrator pass; it holds no integration adjudication;
+  apart from exact notices declared by the run's own policy,
   every top-level PR comment and every non-empty review body is authored by
   Codex bot `199175422` or is exactly `@codex review` after whitespace
   trimming; resolved `policy.json` requires only `codex-cloud` in
@@ -3364,6 +3365,8 @@ that loops indefinitely:
    **Expected activity in the post-promotion compare.** Without
    `[stage.integration.expected_activity]` nothing changes. For a hand-run
    AGENTS.md gate use the same base policy and `gh-ro.sh --paginate --slurp`.
+   Even a `notices`-only table counts every new `pull_request` or `pull_request_target`
+   run on the head, so list every workflow that starts on `ready_for_review`.
    Check every listed workflow at the base for `ready_for_review` in a
    `types` inline or block list. GitHub reports only the event. This cannot
    prove the action or catch late registration. `review_requested` alone does not qualify.
@@ -3371,6 +3374,8 @@ that loops indefinitely:
    Before promotion save `.fingerprint` from `readiness-gate.sh fingerprint --repo "$repo" --pr "$pr"`.
    Snapshot every `pull_request` and `pull_request_target` head run ID and attempt,
    plus review and top-level comment IDs separately. Compare after polling.
+   Set `$table` to the resolved policy's `.stages.integration.expected_activity`
+   with both lists, and `$reviews` and `$comments` to flat JSON arrays of numeric IDs.
    `jq -n --argjson expected_activity "$table" --argjson review "$reviews" --argjson comment "$comments" '{expected_activity:$expected_activity,old:{review:$review,comment:$comment}}' >activity.json`
    `readiness-gate.sh fingerprint --repo "$repo" --pr "$pr" --promotion-activity activity.json`
    Match new Bot entries by numeric `actor_id`, surface and exact raw text.
@@ -3386,7 +3391,6 @@ that loops indefinitely:
    reports `content-moved` or passes with a different digest, read again.
    Require the original filtered value, then repeat that check once. It must
    pass with the new full value or readiness is withdrawn.
-   Checker-only checks recognize exact notices from the run's own policy.
 
    Run the sibling command in the background, or under a supervisor, with a
    timeout at or above the documented bound (including gate/runtime overhead).
