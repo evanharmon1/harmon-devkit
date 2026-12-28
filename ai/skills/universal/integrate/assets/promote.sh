@@ -12,7 +12,7 @@
 # 10 × 60s + 10 × 1s kill grace + two writer mutex waits × 15s = 640s.
 # The pre-mutation gate uses its own per-read limits. Callers must allow at least
 # 640s after it completes, plus gate/runtime overhead in the tool timeout.
-# With a table add 300s for polling plus baseline reads and fresh checks.
+# With a table add 300s for polling plus baseline reads, the base check and fresh gates.
 # A run killed before exit is exit 14
 # (remote state unknown), never a confirmed handoff.
 # An exit-0 writer warning about incomplete active-pointer retirement is success.
@@ -313,7 +313,7 @@ if jq -e '.expected_activity' "$gate_document" >/dev/null; then
             sub(/^[^[]*\[/, ""); sub(/\][[:space:]]*$/, ""); n=split($0,a,","); for(i=1;i<=n;i++) if(ready(a[i])) found=1}
           function ready(s) {return s ~ /^[[:space:]]*(ready_for_review|"ready_for_review"|\047ready_for_review\047)[[:space:]]*$/}
           END {exit !found}' <<<"$content"; then
-            block_activity "ready_for_review not declared at base for $path"
+            block_activity "ready_for_review not declared at base in a form that is understood for $path"
         fi
     done <<<"$paths"
     work=$(mktemp -d) || block_activity 'cannot create baseline directory'
@@ -375,7 +375,7 @@ if ! node "$support_dir/run-record.mjs" "$writer_command" ${writer_args[@]+"${wr
         undo
     fi
 fi
-verify_promoted_gate() {
+check_promoted_gate() {
     local out_file="$1" gate_rc=0 cond="" verdict=""
     verdict="$("$gate" promoted "${gate_args[@]}")" || gate_rc=$?
     cond="$(jq -r '.condition // empty' <<<"$verdict" 2>/dev/null || true)"
@@ -385,17 +385,20 @@ verify_promoted_gate() {
         promoted_fail_cond="${cond:-exit $gate_rc}"
         return 1
     fi
-    # A late notice must explain the entire change in this exact promoted snapshot.
-    if [ -n "$activity" ] && [ "$(jq -r .fingerprint <<<"$verdict")" != "$full_fingerprint" ]; then
-        if ! read_fingerprint || ! jq -e --arg full "$full_fingerprint" '.fingerprint == $full' <<<"$verdict" >/dev/null; then
-            promoted_fail_cond=content-moved
-            return 1
-        fi
+    if [ -n "$activity" ] && ! jq -e --arg full "$full_fingerprint" '.fingerprint == $full' <<<"$verdict" >/dev/null; then
+        promoted_fail_cond=content-moved
+        return 1
     fi
     if [ -n "$out_file" ]; then
         printf '%s\n' "$verdict" >"$out_file"
     fi
     return 0
+}
+verify_promoted_gate() {
+    check_promoted_gate "$1" && return 0
+    # Only a change explained by listed notices earns one more live check.
+    [ -n "$activity" ] && [ "$promoted_fail_cond" = content-moved ] &&
+        read_fingerprint && check_promoted_gate "$1"
 }
 abort_post_record_readiness() {
     local reason_msg="$1" withdrawn="readiness withdrawn"

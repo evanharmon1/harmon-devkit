@@ -357,6 +357,12 @@ let m
 if (/^pulls\/[0-9]+\/reviews$/.test(path)) {
   // The third run list starts the pre-ready snapshot after both reads by check.
   if (d.activity?.between && d.pr.isDraft && d.baseline === 3) page([d.activity.between])
+  if (!d.pr.isDraft && d.activity?.onRead) {
+    // After ready, the comparison reads once, each live check twice, and a refresh once.
+    d.read = (d.read || 0) + 1
+    d.comments[d.pr.number].push(...(d.activity.onRead[d.read] || []))
+    save()
+  }
   page(d.reviews || [])
 }
 if (/^pulls\/[0-9]+\/comments$/.test(path)) page(d.inline || [])
@@ -439,6 +445,7 @@ if (/^actions\/runs$/.test(path)) {
     if (d.activity.overdue && ticks === 30) fs.writeFileSync(file + '.clock', '301')
     if (d.activity.move && ticks === 20) { d.pr.headRefOid = d.pr.baseRefOid; save() }
     if (d.activity.baseMove && ticks === 20) { d.behind_by = 1; save() }
+    if (d.activity.titleMove && ticks === 20) { d.pr.title += ' changed'; save() }
     if (!runs) die(1, 'cannot list workflow runs')
     if (d.pr.isDraft) {
       d.baseline = (d.baseline || 0) + 1
@@ -993,10 +1000,27 @@ if (part === 'notices' || part === 'runs') {
     promote('person after comparison', { comments: [comment], late: [person] }, 11)
     for (const when of ['late', 'afterLabel']) {
       const listed = promote('notice ' + when, { comments: [], [when]: [comment] }, 0)
-      assert.equal(listed.calls.filter(c => c.endsWith('/reviews')).length, 9, 'only one extra fingerprint read')
+      assert.equal(listed.calls.filter(c => c.endsWith('/reviews')).length, 11, 'one extra fingerprint and one live check')
       assert.match(listed.stderr, /Expected activity: notices \[comment 65\]/)
       promote('person beside notice ' + when, { comments: [], [when]: [comment, person] }, 11)
     }
+    const next = { ...comment, id: 67 }
+    // Read 3 closes the first live check. Read 4 refreshes the comparison.
+    for (const [name, onRead] of [
+      ['inside a check', { 3: [comment] }],
+      ['around a check', { 2: [comment], 4: [next] }],
+    ]) {
+      const listed = promote(name, { comments: [], onRead }, 0)
+      assert.equal(listed.calls.filter(c => c.endsWith('/reviews')).length, 11, name)
+      assert.ok(listed.stderr.includes(onRead[4] ? 'comment 65, comment 67' : 'comment 65'), name)
+      const last = onRead[4] ? 4 : 3
+      promote('person ' + name, { comments: [], onRead: { ...onRead, [last]: [...onRead[last], person] } }, 11)
+    }
+    // Read 6 closes the repeated check. No third check is permitted.
+    const twice = promote('content moved twice', { comments: [], onRead: { 3: [comment], 6: [next] } }, 11)
+    assert.equal(twice.calls.filter(c => c.endsWith('/reviews')).length, 9)
+    promote('person with listed review id and text', { reviews: [{ ...review, user: human.user }] }, 13)
+    promote('title changed during wait', { titleMove: true }, 13)
     promote('person at comparison', { reviews: [review], comments: [human] }, 13)
     promote('other bot', { comments: [{ ...comment, user: { ...bot, id: 99 } }] }, 13)
     for (const state of ['APPROVED', 'CHANGES_REQUESTED']) promote(state, { reviews: [{ ...review, state }] }, 13)
@@ -1031,7 +1055,7 @@ if (part === 'notices' || part === 'runs') {
       { workflows: [workflow, unexpected.path], notices: [] })
     assert.ok(missing.stderr.includes('BLOCKER: cannot read workflow at base for ' + unexpected.path))
     const wrong = promote('comment is no declaration', { workflow: '# types: [ready_for_review]\ntypes: [opened] # ready_for_review\nname: ready_for_review' }, 16)
-    assert.ok(wrong.stderr.includes('BLOCKER: ready_for_review not declared at base for ' + workflow))
+    assert.ok(wrong.stderr.includes('BLOCKER: ready_for_review not declared at base in a form that is understood for ' + workflow))
     const retry = promote('failed sample between pending and green', { samples: [[pending], null, null, [run]] }, 0)
     assert.equal(retry.seconds, 40)
     assert.match(retry.stderr, /Expected activity: notices \[\], runs \[\.github\/workflows\/ready.yml 1\]/)
@@ -2362,7 +2386,7 @@ if (part === 'rb') {
   const driverMod = await import(pathToFileURL(join(integrate, 'drive-handoff.mjs')).href)
   assert.equal(typeof driverMod.commandRunOptions, 'function', 'drive-handoff exports commandRunOptions')
   assert.equal(driverMod.commandRunOptions('/tmp', 180_000, { timeout: 1_080_000 }).timeout, 1_080_000, 'per-command timeout overrides default timeout')
-  assert.match(readFileSync(join(integrate, 'drive-handoff.mjs'), 'utf8'), /promoteTimeout = o\['command-timeout-ms'\] \? timeout : Math.max\(timeout, 1_080_000\)/)
+  assert.match(readFileSync(join(integrate, 'drive-handoff.mjs'), 'utf8'), /promoteTimeout = o\['command-timeout-ms'\] \? timeout : Math.max\(timeout, policy\.stages\?\.integration\?\.expected_activity \? 1_080_000 : 720_000\)/)
   assert.equal(driverMod.commandRunOptions('/tmp', 180_000, { timeout: 3_660_000 }).timeout, 3_660_000, 'waitTimeout overrides default timeout')
   assert.equal(driverMod.commandRunOptions('/tmp', 180_000, {}).timeout, 180_000, 'default timeout kept when omitted')
 }
