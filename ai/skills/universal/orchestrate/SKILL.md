@@ -224,17 +224,15 @@ the policy and asks nothing itself. Run it from the conductor checkout and pass
    `plan.policy.operator_pins`, never typed by hand. Resolve the plan's policy
    with the answered rigor and full-gate limits. Append the JSON argument array
    from `intake.mjs args --answers <file>` to every `resolve` for the slate and
-   every lane, including additions, replacements and fixes. Keep passing any
-   selected `--run` via tier inputs. Omit that identical pair from the appended
-   arguments. Stop on a conflict. Limits stay fixed after genesis.
+   every lane, including additions, replacements and fixes. Drop any duplicate
+   `--run` pair from tier output. Stop on conflict. Limits stay fixed after genesis.
 
 **Unattended.** With no operator present ask nothing. Record what the command
 says as answers with mode `unattended`; when it says nothing, use `--unattended`
 instead of `--answers`. Every other value comes from the policy.
 **Resumed.** For a slate that has a plan, print `intake.mjs resume --slate <id>`
 and ask nothing, also when it reports that the slate was never asked.
-Replay `intake.mjs args --slate <id>` on every resolution from the plan. An
-empty array adds nothing. Never reconstruct flags from pins or current defaults.
+Replay `intake.mjs args --slate <id>` on every resolution. Use the saved flags verbatim.
 
 The recorded answers govern the later steps, over the default a step names. They
 never skip a gate, a handoff-check condition or an approval § "Orchestrator
@@ -375,11 +373,11 @@ Build and publish the plan in this order:
    `[breadth].max_parallel_agents` directly. Only when Foreman is the dispatcher
    is that working-lane cap intersected with `.foreman.toml`'s `max_parallel`; a
    configured Foreman limit never lowers an interactive run's cap.
-   Breadth profiles are named defaults. A positive whole number overrides only
-   its own limit. For example, `--breadth standard --max-in-flight 6` keeps
-   three working lanes and six agent runs per issue. Show the reader's refusal
-   unchanged if the limits conflict. With numeric answers, every live and
-   retained profile must match the slate's three limits.
+   Breadth profiles are named defaults. `--breadth standard --max-in-flight 6`
+   keeps three lanes and six agent runs per issue. Any numeric answer fixes
+   lanes and issues in flight across live and retained lanes. Runs follow each
+   issue's rigor unless set by number, named breadth or run profile. Show
+   reader refusals unchanged.
    Open tabs follow the in-flight
    set, including idle handed-off lanes, rather than the working set; a parked
    or blocked lane's pane may close under § Orchestrator autonomy contract.

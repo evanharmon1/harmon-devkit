@@ -1730,6 +1730,23 @@ assert.equal(resolve(team, { strategy: "orchestrate", maxAgentRuns: 3 }).run.bre
 const governedLimits = resolvePolicy(copy(v2, d => { d.breadth.standard.max_agent_runs = 99; }), { mergeBaseDoc: v2, lanes: 2 });
 assert.equal(governedLimits.breadth.max_agent_runs, 6);
 assert.equal(governedLimits.breadth.max_parallel_agents, 2);
+const smallBranch = copy(v2, d => { d.breadth.standard.max_parallel_agents = 2; });
+assert.equal(resolvePolicy(smallBranch, { mergeBaseDoc: v2, lanes: 3 }).breadth.max_parallel_agents, 3);
+const four = copy(v2, team);
+const parallelFour = (lanes, maxInFlight) => resolvePolicy(four, { strategy: "orchestrate", lanes, maxInFlight });
+assert.throws(() => parallelFour(2, 1), /raise in-flight to 4 and parallel-lanes to 4/);
+assert.equal(parallelFour(4, 4).breadth.max_in_flight, 4);
+assert.throws(() => parallelFour(3, 4), /max_parallel_agents >= 4/);
+assert.throws(() => parallelFour(4, 3), /raise in-flight to 4/);
+assert.throws(() => parallelFour(5, 2), /raise in-flight to 5/);
+const oversubscribed = d => Object.assign(d.orchestration, { lanes: 8, max_lanes: 8, max_in_flight: 5 });
+assert.equal(resolve(oversubscribed).orchestration.lanes.value, 8);
+assert.throws(() => resolve(oversubscribed, { maxAgentRuns: 7 }), /in-flight 5.*parallel-lanes 8/);
+for (const opts of [{ lanes: 2 }, { maxInFlight: 4 }, { maxAgentRuns: 1 }, { lanes: 2, maxInFlight: 6, maxAgentRuns: 9 }]) {
+  const b = resolvePolicy(null, opts).breadth;
+  assert.deepEqual([b.max_parallel_agents, b.max_in_flight, b.max_agent_runs], [opts.lanes ?? 3, opts.maxInFlight ?? 9, opts.maxAgentRuns ?? 6]);
+}
+assert.throws(() => resolvePolicy(null, { lanes: 10 }), /in-flight 9.*parallel-lanes 10/);
 console.log("  ✓ independent session limits, strategy minima and merge-base defaults");
 // #2467: the same topology has the same cost under any table name.
 // Cursory allows two runs and one concurrent agent in both fixtures.
@@ -2035,7 +2052,7 @@ console.log("  ✓ a branch that deletes a v3 policy is governed by the merge ba
 const absent = resolvePolicy(copy(v3), { ...V3, mergeBasePolicyAbsent: true });
 assert.equal(absent.policy_schema_version, undefined, "an absent merge base governs with the built-in fallback");
 assert.throws(() => resolvePolicy(copy(v3, (d) => { delete d.orchestration; }), { ...V3, mergeBasePolicyAbsent: true }), /\[orchestration\]/);
-assert.throws(() => resolvePolicy(copy(v3), { ...V3, mergeBasePolicyAbsent: true, lanes: 4 }), /--lanes select schema v3/);
+assert.equal(resolvePolicy(copy(v3), { ...V3, mergeBasePolicyAbsent: true, lanes: 4 }).breadth.max_parallel_agents, 4);
 console.log("  ✓ an added v3 policy is validated and governed by the built-in fallback");
 // A candidate of the other shape is validated with no operator selections;
 // the governing base receives them all.

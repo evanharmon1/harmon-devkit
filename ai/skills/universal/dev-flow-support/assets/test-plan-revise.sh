@@ -1098,7 +1098,7 @@ for (const answers of [{ 'parallel-lanes': 2, 'in-flight': 6 }, { 'agent-runs': 
   const other = addition(2)
   const retained = { ...initial, issues: [...initial.issues, { ...other.issue, verdict: 'handed-off', pr: 102 }],
     merge_queue: [{ issue: 2, pr: 102 }], retained_lanes: [{ lane: other.lane, state: 'pending', policy: planPolicy(deep) }] }
-  f.refuse('genesis', { input: retained }, /l2.*max_agent_runs.*20.*(?:6|1)/)
+  f.refuse('genesis', { input: retained }, answers['agent-runs'] ? /l2.*max_agent_runs.*20.*1/ : /l2.*max_in_flight.*4.*6/)
   f.ok('genesis', { input: initial })
   const policyPath = join(f.repo, 'lane.json')
   const opts = { input: resolvedAddition(2), flags: ['--policy', policyPath] }
@@ -1106,11 +1106,30 @@ for (const answers of [{ 'parallel-lanes': 2, 'in-flight': 6 }, { 'agent-runs': 
   f.refuse('add-issue', opts, /l2.*max_parallel_agents.*4.*(?:2|3)/)
   f.refuse('replace-unprovisioned', { flags: ['--lane', 'l1', '--run-id', 'fresh', ...opts.flags] }, /l1.*max_in_flight.*4.*(?:6|3)/)
   const replay = read('../../orchestrate/assets/intake.mjs', 'args', '--slate', 's')
+  if (!answers['agent-runs']) {
+    const named = read('../../orchestrate/assets/intake.mjs', 'args', '--answers', file, '--breadth', 'standard')
+    assert.deepEqual(counts(resolve('--rigor', 'deep', ...named)), [2, 6, 6])
+    const original = readFileSync(authored, 'utf8')
+    writeFileSync(authored, original.replace(/(\[breadth\.standard\][^[]*?max_agent_runs\s*=\s*)6/, '$18')
+      .replace(/(\[breadth\.standard\][^[]*?max_parallel_agents\s*=\s*)3/, '$12'))
+    assert.deepEqual(counts(resolve('--rigor', 'deep', ...named)), [2, 6, 8])
+    writeFileSync(authored, original)
+  }
   assert.deepEqual(replay, flags)
   writeFileSync(policyPath, JSON.stringify(resolve('--rigor', 'deep', ...replay)))
   const next = f.ok('add-issue', opts)
-  assert.deepEqual(next.lane_profiles.map(({ policy }) => counts(policy)), [expected, expected])
-  assert.doesNotThrow(() => lanePolicyProjection(next, next.lanes[1], policyPath))
+  const runs = answers['agent-runs'] ?? 20
+  assert.deepEqual(next.lane_profiles.map(({ policy }) => counts(policy)), [expected, [expected[0], expected[1], runs]])
+  const projected = lanePolicyProjection(next, next.lanes[1], policyPath)
+  const detail = projected.disclosures.filter(({ kind }) => kind === 'session limit').map(({ detail }) => detail)
+  assert.deepEqual(detail, answers['agent-runs'] ? [
+    'parallel-lanes 3 (default 3, source profile)', 'in-flight 3 (default 3, source profile)', 'agent-runs 1 (default 6, source operator)',
+  ] : ['parallel-lanes 2 (default 3, source operator)', 'in-flight 6 (default 3, source operator)', 'agent-runs 20 (default 20, source profile)'])
+  if (!answers['agent-runs']) {
+    const extra = resolve('--rigor', 'deep', ...replay, '--max-agent-runs', '20')
+    writeFileSync(policyPath, JSON.stringify(extra))
+    assert.deepEqual(lanePolicyProjection(next, next.lanes[1], policyPath).disclosures, projected.disclosures)
+  }
 }
 console.log('  PASS: sourced slate limits bind every live and retained profile with runs per issue')
 

@@ -154,7 +154,7 @@
 import { isRunStage, isAllowedStageEdge } from './dev-flow-exit.mjs'
 import { pathMatches } from './lib/fence-match.mjs'
 import { SESSION_LIMITS } from './devflow-policy.mjs'
-import { planGraph, issueKey, itemRepository, repository } from './run-record.mjs'
+import { sourcedLimits, planGraph, issueKey, itemRepository, repository } from './run-record.mjs'
 import { validateCapAuthorizations } from './lib/cap-authorizations.mjs'
 import { DIRECTIVE_CONTENT_FIELDS, carriedFindings, directiveLabel, epochErrors, replayDirectives } from './lib/directives.mjs'
 import fs from 'node:fs'
@@ -2907,25 +2907,16 @@ function checkPlanCoherence(document, errors, previousPlan) {
   }
 
   checkBreadthCeilings(document.policy?.breadth, "$plan.policy.breadth", errors)
-  // Sourced intake pins bind the whole slate, including a retained lane returning for a fix.
-  const limits = new Map()
-  for (const pin of document.policy?.operator_pins ?? []) {
-    const match = /^intake ([a-z-]+) = (.*)$/.exec(pin)
-    if (!match || !SESSION_LIMITS.some(([id]) => id === match[1])) continue
-    let data
-    try { data = JSON.parse(match[2]) } catch { continue }
-    if (data?.source === undefined) continue
-    if (limits.has(match[1]) || !['operator', 'profile'].includes(data.source) || !Number.isSafeInteger(data.answer) ||
-        !Number.isSafeInteger(data.default) || (data.source === 'profile' && data.answer !== data.default)) {
-      errors.push(`$plan.policy: invalid or duplicate sourced limit ${match[1]}`)
-    }
-    limits.set(match[1], data.answer)
-  }
-  if (limits.size) {
+  const limits = [...sourcedLimits(document.policy).values()]
+  if (limits.length) {
+    if (limits.length !== SESSION_LIMITS.length) errors.push('$plan.policy: incomplete or duplicate sourced limits')
     const profiles = [...(document.lane_profiles ?? []), ...retained.map(({ lane, policy }) => ({ lane: lane.lane, policy }))]
     for (const [id, field] of SESSION_LIMITS) {
       const expected = document.policy.breadth[field]
-      if (!limits.has(id) || limits.get(id) !== expected) errors.push(`$plan.policy: ${field} ${expected} differs from intake ${limits.get(id)}`)
+      const pin = limits.find((entry) => entry.id === id)
+      if (!pin || !['operator', 'profile'].includes(pin.source) || !Number.isSafeInteger(pin.default) || pin.answer !== expected ||
+          (pin.source === 'profile' && pin.default !== expected)) errors.push(`$plan.policy: ${field} ${expected} has invalid intake pin ${pin?.answer}`)
+      if (id === 'agent-runs' && pin?.source === 'profile') continue
       for (const { lane, policy } of profiles) {
         const actual = policy.breadth[field]
         if (actual !== expected) errors.push(`$plan: lane ${lane} has ${field} ${actual}, slate requires ${expected}`)
@@ -2963,7 +2954,7 @@ function checkPlanCoherence(document, errors, previousPlan) {
     }
   }
   // With sourced limits the monitor enforces agent runs per issue at reservation.
-  if (!limits.size && typeof agentRunCap === 'number' && lanes.length > agentRunCap) {
+  if (!limits.length && typeof agentRunCap === 'number' && lanes.length > agentRunCap) {
     errors.push(`$plan.lanes: active lane count ${lanes.length} exceeds policy max_agent_runs ${agentRunCap}`)
   }
   for (const issue of issues) {

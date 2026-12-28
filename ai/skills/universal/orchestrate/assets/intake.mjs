@@ -66,14 +66,13 @@ function policyAt(repoRoot, rigor, run, breadth) {
 const byLimit = new Map(SESSION_LIMITS.map(([id, field]) => [id, field]))
 
 function savedArgs(marker) {
-  if (marker?.limit_args === undefined) return []
-  const args = marker.limit_args
-  const flags = new Set(SESSION_LIMITS.map(([, , , flag]) => flag))
-  if (!Array.isArray(args) || args.length < 2 || args.length % 2 || args[0] !== (marker.run ? '--run' : '--breadth') ||
-      typeof args[1] !== 'string' || !args[1] || args[1].startsWith('-') || (marker.run && args[1] !== marker.run) ||
-      args.slice(2).some((arg, i) => i % 2 ? typeof arg !== 'string' || !/^[1-9][0-9]*$/.test(arg) || !Number.isSafeInteger(Number(arg)) : !flags.delete(arg))) {
-    throw new Refusal('malformed intake limit arguments')
-  }
+  const args = marker?.limit_args ?? []
+  const named = marker?.run ?? marker?.breadth
+  const start = named && args.length ? 2 : 0
+  const flags = SESSION_LIMITS.map(([, , , flag]) => flag)
+  if (!Array.isArray(args) || (start && (args[0] !== (marker.run ? '--run' : '--breadth') || args[1] !== named || typeof named !== 'string' || named.startsWith('-'))) ||
+      ![0, 4, 6].includes(args.length - start) || args.slice(start).some((v, i) => i % 2
+        ? typeof v !== 'string' || !/^[1-9][0-9]*$/.test(v) || !Number.isSafeInteger(Number(v)) : v !== flags[i / 2])) throw new Refusal('malformed intake limit arguments')
   return args
 }
 
@@ -155,19 +154,19 @@ function planOf(root, slate) {
   const { repo, policy } = last?.plan ?? {}
   if (!Array.isArray(policy?.operator_pins) || typeof first?.at !== 'string' || !Number.isFinite(Date.parse(first.at)) ||
       !['string', 'undefined'].includes(typeof repo)) throw new Refusal(`${file} holds no usable plan revision`)
-  return { at: first.at, repo, pins: policy.operator_pins }
+  return { at: first.at, repo, pins: policy.operator_pins, plan: last.plan }
 }
 
 // The newest plan of this repository, by its first revision, without solo runs and this slate.
 // A plan that cannot be read only withdraws the option; the other two answers still work.
-function lastSlate(repoRoot, current, run) {
-  try { return newestSlate(repoRoot, current, run) }
+function lastSlate(repoRoot, args) {
+  try { return newestSlate(repoRoot, args) }
   catch (error) { return { unavailable: `the last slate cannot be read: ${error.message}` } }
 }
 
 const profileText = (run) => run === undefined ? 'no run profile' : `run profile ${run}`
 
-function newestSlate(repoRoot, current, run) {
+function newestSlate(repoRoot, { slate: current, run, breadth }) {
   const { root } = stateRoot(repoRoot)
   const directory = join(root, 'slates')
   const repo = originRepository(repoRoot)
@@ -184,15 +183,16 @@ function newestSlate(repoRoot, current, run) {
   if (!marker) return { id: last.id, at: last.at, unavailable: `slate ${last.id} (${last.at.slice(0, 10)}) recorded no intake answers` }
   // Reuse explicit answers, leaving profile defaults to the new session.
   if (marker.run !== run) return { id: last.id, at: last.at, unavailable: `slate ${last.id} (${last.at.slice(0, 10)}) had ${profileText(marker.run)}, and this start has ${profileText(run)}` }
+  if (breadth !== undefined && marker.breadth !== breadth) return { id: last.id, at: last.at, unavailable: `slate ${last.id} had breadth ${marker.breadth ?? 'unnamed'}, and this start has ${breadth}` }
   const reusable = questions.filter(({ id, per_slate }) => !per_slate && answers.has(id) && answers.get(id).source !== 'profile')
-  return { id: last.id, at: last.at, answers: Object.fromEntries(reusable.map(({ id }) => [id, answers.get(id).answer])) }
+  return { id: last.id, at: last.at, ...(marker.breadth && { breadth: marker.breadth }), answers: Object.fromEntries(reusable.map(({ id }) => [id, answers.get(id).answer])) }
 }
 
 function printQuestions(repoRoot, args) {
   const plan = args.slate === undefined ? null : planOf(stateRoot(repoRoot).root, requireId('slate', args.slate))
   if (args.unattended || plan) return { status: args.unattended ? 'unattended' : 'planned', questions: [] }
   const { document, policy } = policyAt(repoRoot, args.rigor, args.run, args.breadth)
-  const last = lastSlate(repoRoot, args.slate, args.run)
+  const last = lastSlate(repoRoot, args)
   const caps = (level) => {
     const rounds = stageRounds(document === null ? policy : reader(() => resolveStagePolicy(document, { rigor: level })))
     return `${level}: at most ${rounds.challenge} challenge, ${rounds.review} review, ${rounds.integration} integration and ${rounds.remediation} fix rounds`
@@ -224,16 +224,17 @@ function readSession(repoRoot, args) {
   if (mode === 'defaults' && Object.keys(answers).length) throw new Refusal('mode defaults takes no answers; use customize to change some and keep the other defaults')
   const unknown = Object.keys(answers).filter((id) => !questions.some((question) => question.id === id))
   if (unknown.length) throw new Refusal(`unknown question: ${unknown.map((id) => JSON.stringify(id)).join(', ')}`)
-  const last = mode === 'last-slate' ? lastSlate(repoRoot, args.slate, args.run) : { answers: {} }
+  const last = mode === 'last-slate' ? lastSlate(repoRoot, args) : { answers: {} }
   if (!last.answers) throw new Refusal(last.unavailable)
+  const breadth = args.breadth ?? last.breadth
   const said = { ...last.answers, ...answers }
   const given = Object.fromEntries(Object.entries(said).filter(([, value]) => value !== 'default'))
-  const base = policyAt(repoRoot, undefined, args.run, args.breadth)
+  const base = policyAt(repoRoot, undefined, args.run, breadth)
   if (given.rigor !== undefined) checkAnswer(questions.find(({ id }) => id === 'rigor'), given.rigor, base.policy)
-  const { document, policy } = policyAt(repoRoot, given.rigor, args.run, args.breadth)
+  const { document, policy } = policyAt(repoRoot, given.rigor, args.run, breadth)
   const supplied = SESSION_LIMITS.filter(([id]) => Object.hasOwn(given, id))
   const options = Object.fromEntries(supplied.map(([id, , key]) => [key, given[id]]))
-  const effective = supplied.length ? reader(() => resolveStagePolicy(document, { rigor: given.rigor, run: args.run, breadth: args.breadth, ...options })) : policy
+  const effective = supplied.length ? reader(() => resolveStagePolicy(document, { rigor: given.rigor, run: args.run, breadth, ...options })) : policy
   const rows = questions.map((question) => {
     const fallback = defaultOf(question, question.id === 'rigor' ? base.policy : policy)
     const field = byLimit.get(question.id)
@@ -248,12 +249,12 @@ function readSession(repoRoot, args) {
   })
   const row = (id) => rows.find(({ question }) => question.id === id)
   if (row('gating-bots').value.some((id) => !row('review-bots').value.includes(id))) throw new Refusal('gating-bots names a bot that review-bots leaves out')
-  const marker = { at, mode, ...(args.run === undefined ? {} : { run: args.run }) }
-  if (supplied.length || args.breadth !== undefined) {
-    marker.limit_args = args.run ? ['--run', args.run] : ['--breadth', policy.breadth.policy]
-    for (const [, field, , flag] of supplied) marker.limit_args.push(flag, String(effective.breadth[field]))
-    savedArgs(marker)
+  const marker = { at, mode, run: args.run, breadth }
+  const flags = args.run ? ['--run', args.run] : breadth ? ['--breadth', breadth] : []
+  if (supplied.length) for (const [id, field, , flag] of SESSION_LIMITS) {
+    if (id !== 'agent-runs' || Object.hasOwn(given, id)) flags.push(flag, String(effective.breadth[field]))
   }
+  if (flags.length) marker.limit_args = savedArgs({ ...marker, limit_args: flags })
   if (!last.id) return { marker, rows }
   // Settings that differ from the last slate's, one put back to its default included.
   const changes = rows.filter(({ question: { id, per_slate }, value, fallback }) => !per_slate &&
@@ -264,7 +265,7 @@ function readSession(repoRoot, args) {
 function card({ marker, rows }, footer = []) {
   const { at, mode, run, from, changes } = marker
   const title = changes ? `based on the last slate (${from}), with changes to ${changes.join(', ')}` : `${MODES[mode]}${from ? ` (${from})` : ''}`
-  const lines = [`Session card: ${title}${run ? `, run profile ${run}` : ''}, ${at}`, '* marks a value that differs from its default']
+  const lines = [`Session card: ${title}${run ? `, run profile ${run}` : marker.breadth ? `, breadth ${marker.breadth}` : ''}, ${at}`, '* marks a value that differs from its default']
   let group
   for (const { question, value, fallback, changed, note, source } of rows) {
     if (question.id === 'agent-runs' && !source) continue
@@ -278,14 +279,23 @@ function card({ marker, rows }, footer = []) {
   return [...lines, ...footer].join('\n')
 }
 
-function recorded(repoRoot, slate) {
+function resume(repoRoot, slate, replay = false) {
   const plan = planOf(stateRoot(repoRoot).root, requireId('slate', slate))
   if (!plan) throw new Refusal(`slate ${slate} has no plan`)
-  return readPins(plan.pins)
-}
-
-function resume(repoRoot, slate) {
-  const { marker, answers } = recorded(repoRoot, slate)
+  const { marker, answers } = readPins(plan.pins)
+  if (replay && !marker?.limit_args && !marker?.run && ['parallel-lanes', 'in-flight'].some(id => answers.get(id)?.answer > answers.get(id)?.default)) {
+    const { lanes = [], retained_lanes = [], policy } = plan.plan
+    const names = new Set()
+    for (const { run_id } of [...lanes, ...retained_lanes.map(entry => entry.lane)]) {
+      const file = join(stateRoot(repoRoot).root, 'runs', requireId('run-id', run_id), 'policy.json')
+      if (!existsSync(file)) continue
+      const { breadth, run } = readJson(file, file)
+      names.add(!run && breadth?.chosen_by === 'operator' && SESSION_LIMITS.every(([, field]) => breadth[field] === policy.breadth[field]) ? breadth.policy : null)
+    }
+    const [name] = names
+    if (names.size === 1 && name) return savedArgs({ breadth: name, limit_args: ['--breadth', name] })
+  }
+  if (replay) return savedArgs(marker)
   if (!marker) return `Slate ${slate} was never asked: its plan records no intake. Follow the plan's own policy and pins.`
   const rows = [...answers].map(([id, pin]) => ({ value: pin.answer, fallback: pin.default, source: pin.source, changed: !same(pin.answer, pin.default),
     note: !pin.source && ['parallel-lanes', 'in-flight'].includes(id) && pin.answer < pin.default ? KEPT : undefined,
@@ -306,7 +316,7 @@ function main([command, ...rest]) {
   const repoRoot = topLevel(resolve(args['repo-root'] ?? '.'))
   if (command === 'questions') return JSON.stringify(printQuestions(repoRoot, args), null, 2)
   if (command === 'card') return card(readSession(repoRoot, args))
-  if (command === 'args') return JSON.stringify(savedArgs((replay ? recorded(repoRoot, args.slate) : readSession(repoRoot, args)).marker))
+  if (command === 'args') return JSON.stringify(replay ? resume(repoRoot, args.slate, true) : savedArgs(readSession(repoRoot, args).marker))
   if (command === 'pins') {
     const { marker, rows } = readSession(repoRoot, args)
     const changed = rows.filter((entry) => entry.changed || entry.source).map(({ question, value, fallback, source }) => pinOf(question.id, { answer: value, default: fallback, source }))

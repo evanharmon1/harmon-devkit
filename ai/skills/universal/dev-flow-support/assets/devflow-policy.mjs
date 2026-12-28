@@ -48,8 +48,8 @@
 //     0  resolved, with no cross-validation errors
 //     1  refused: an operating shape that is neither v2 nor v3, an
 //        undecodable merge base, an invalid v2 or v3 policy, an option the
-//        governing shape does not take (--run against v3; --profile, --lanes,
-//        --max-in-flight, --max-agent-runs, --orchestration-rigor, --risk-at-start,
+//        governing shape does not take (--run against v3; --profile, --lanes auto,
+//        --orchestration-rigor, --risk-at-start,
 //        --risk-accepted, --risk-decrease-confirmed or --finder-evidence against anything but
 //        v3), or a hard
 //        cross-validation error
@@ -586,6 +586,7 @@ export function resolveAbsentPolicy({
   strategySource,
   breadth: requestedBreadth,
   run: requestedRun,
+  ...limits
 } = {}) {
   if (requestedRun !== undefined) {
     throw new PolicyError("named run selection is unavailable without .devflow.toml");
@@ -612,7 +613,7 @@ export function resolveAbsentPolicy({
   roles.reviewer.tier = "standard";
   roles.integrator.tier = "economy";
 
-  return {
+  return applySessionLimits({
     source: "built-in-fallback",
     rigor: {
       level: "standard",
@@ -642,7 +643,7 @@ export function resolveAbsentPolicy({
     // crossValidate uses this marker to distinguish them from a malformed v2
     // policy that silently omitted all executable actors.
     decodedFrom: "absent",
-  };
+  }, limits);
 }
 
 // ---------------------------------------------------------------------------
@@ -1946,8 +1947,8 @@ export const SESSION_LIMITS = [
 function checkFlight(lanes, flight, strategy) {
   if (lanes === "auto" || flight >= lanes) return;
   const floor = strategy?.coordination === "parallel-when-independent" ? strategy.min_agents : 1;
-  throw new PolicyError(`in-flight ${flight} is below parallel-lanes ${lanes}; raise in-flight to ${lanes}` +
-    (flight >= floor ? ` or lower parallel-lanes to ${flight}` : " (no lower lane count fits the strategy and in-flight limit)"));
+  throw new PolicyError(`in-flight ${flight} is below parallel-lanes ${lanes}; raise in-flight to ${Math.max(lanes, floor)}` +
+    (lanes < floor ? ` and parallel-lanes to ${floor}` : flight >= floor ? ` or lower parallel-lanes to ${flight}` : " (no lower lane count fits the strategy and in-flight limit)"));
 }
 
 // V2 budgets include the lead. V3 budgets cover only the lane's sub-agents.
@@ -1983,13 +1984,10 @@ function strategyBudgetErrors(strategy, breadth, breadthName, { countLead, numer
   if (maxRuns < requiredRuns) unmet.push(`max_agent_runs >= ${requiredRuns}`);
   if (coordination === "parallel-when-independent" && maxParallel < agents) unmet.push(`max_parallel_agents >= ${agents}`);
   if (unmet.length) {
-    let repair = "";
-    if (numeric) {
-      const parallel = coordination === "parallel-when-independent";
-      if (parallel && countLead && breadth.max_in_flight < agents) unmet.push(`max_in_flight >= ${agents}`);
-      const fits = Math.min(maxRuns - Number(synthesis === true), parallel ? maxParallel : Infinity) + (minAgents - agents);
-      repair = fits >= 2 ? ` — lower min_agents to ${fits} or raise limits` : " — no smaller legal strategy of this topology fits";
-    }
+    const parallel = coordination === "parallel-when-independent";
+    if (numeric && parallel && countLead && breadth.max_in_flight < agents) unmet.push(`max_in_flight >= ${agents}`);
+    const fits = Math.min(maxRuns - Number(synthesis === true), parallel ? maxParallel : Infinity) + (minAgents - agents);
+    const repair = !numeric ? "" : fits >= 2 ? ` — lower min_agents to ${fits} or raise limits` : " — no smaller legal strategy of this topology fits";
     errors.push(
       `strategy "${name}" (min_agents=${minAgents}, coordination=${coordination ?? "sequential"}` +
         `${allowed.includes("synthesis") ? `, synthesis=${synthesis === true}` : ""}) is incompatible with ` +
@@ -2277,7 +2275,7 @@ const RESOLUTION_AXES = ["rigor", "breadth", "strategy"];
 // merge-base resolution must carry the same provenance as the governing
 // resolution.
 function resolveV2WithSources(doc, opts = {}) {
-  refuseV3Options(opts, true);
+  refuseV3Options(opts);
   const selections = {};
   for (const axis of RESOLUTION_AXES) {
     const value = opts[axis];
@@ -2293,16 +2291,17 @@ function resolveV2WithSources(doc, opts = {}) {
       source: value === undefined ? "default" : (explicitSource ?? "operator"),
     };
   }
-  const resolved = resolveV2Core(doc, { ...opts, selections });
+  return applySessionLimits(resolveV2Core(doc, { ...opts, selections }), opts);
+}
+
+function applySessionLimits(resolved, opts) {
   if (!SESSION_LIMITS.some(([, , key]) => opts[key] !== undefined)) return resolved;
   const { breadth, strategy } = resolved;
   resolved.disclosures = SESSION_LIMITS.map(([id, field, key]) => {
     const baseline = breadth[field];
     const supplied = opts[key] !== undefined;
-    if (supplied) {
-      checkOrchestrationValue(field, opts[key], `operator.${id}`);
-      breadth[field] = opts[key];
-    }
+    if (supplied) checkOrchestrationValue(field, opts[key], `operator.${id}`);
+    breadth[field] = opts[key] ?? baseline;
     return { kind: "session limit", detail: `${id} ${breadth[field]} (default ${baseline}, source ${supplied ? "operator" : "profile"})` };
   });
   checkFlight(breadth.max_parallel_agents, breadth.max_in_flight, strategy);
@@ -2415,10 +2414,8 @@ export function isV3Policy(doc) {
   return doc !== null && typeof doc === "object" && doc.schema_version === V3_POLICY_SCHEMA_VERSION;
 }
 
-// Historical and absent policies do not support numeric overrides either.
-function refuseV3Options(opts, v2 = false) {
-  const options = v2 ? V3_ONLY_OPTIONS : [...V3_ONLY_OPTIONS, ...SESSION_LIMITS.map((row) => row.slice(2))];
-  const given = options.filter(([key]) => opts[key] !== undefined).map(([, flag]) => flag);
+function refuseV3Options(opts) {
+  const given = V3_ONLY_OPTIONS.filter(([key]) => opts[key] !== undefined).map(([, flag]) => flag);
   if (given.length > 0) {
     throw new PolicyError(`${given.join(", ")} select schema v3 orchestration settings, but the governing policy is not schema_version 3`);
   }
@@ -3068,7 +3065,7 @@ export function resolveV3(doc, opts = {}) {
     checkOrchestrationValue(key, value, "operator", tierOrder);
     orchestration[key] = v3Entry(value, "operator", orchestration[key]);
   }
-  checkFlight(orchestration.lanes.value, orchestration.max_in_flight.value);
+  if (SESSION_LIMITS.some(([, , key]) => Number.isSafeInteger(opts[key]))) checkFlight(orchestration.lanes.value, orchestration.max_in_flight.value);
   // An operator lane count is this orchestration's ceiling too: eight lanes
   // under max_lanes = 5 means eight (the spec's "an operator sets the lane
   // count" scenario), so the ceiling rises with it, reported as an override.
@@ -4451,13 +4448,13 @@ export function policyCatalog(doc) {
 const SELECTION_OPTIONS = [
   "rigor", "rigorSource", "strategy", "strategySource", "breadth", "run",
   ...V3_ONLY_OPTIONS.map(([key]) => key),
-  ...SESSION_LIMITS.map(([, , key]) => key),
 ];
 function candidateOptions(doc, governingDoc, opts) {
   const unselected = { ...opts, [V3_REPORT]: "candidate" };
   // Machine availability applies only to the governing stage lists. A
   // proposed replacement finder need not be installed to review that change.
   delete unselected.finderEvidence;
+  for (const [, , key] of SESSION_LIMITS) delete unselected[key];
   if (isV3Policy(doc) === isV3Policy(governingDoc)) return unselected;
   for (const key of SELECTION_OPTIONS) delete unselected[key];
   return unselected;
@@ -4475,6 +4472,7 @@ function resolveMergeBase(opts) {
   }
   if (mbDetection.shape === "legacy" || mbDetection.shape === "v1") {
     refuseV3Options(opts);
+    if (SESSION_LIMITS.some(([, , key]) => opts[key] !== undefined)) throw new PolicyError("numeric limits require v2, v3 or the built-in fallback");
     return decodeHistoricalPolicy(opts.mergeBaseDoc, mbDetection, opts);
   }
   throw new PolicyError(
@@ -5803,7 +5801,8 @@ function main() {
     "       [--tier-overrides role=tier,...] [--tier-labels role=tier,...]\n" +
     "       [--risk <risk>] [--complexity <complexity>] [--stored-tier <tier>]\n" +
     "       [--pinned-tier <tier> [--pin-marker-trusted] [--pin-value-trusted]]\n" +
-    "       [--profile <name>] [--lanes <auto|n>] [--max-in-flight <n>] [--max-agent-runs <n>] [--orchestration-rigor <level>]\n" +
+    "       [--lanes <n>] [--max-in-flight <n>] [--max-agent-runs <n>]  (v2 and v3)\n" +
+    "       [--profile <name>] [--lanes auto] [--orchestration-rigor <level>]\n" +
     "       [--risk-at-start <risk|none> [--risk-at-start-actor <login>] [--risk-at-start-trusted] [--risk-accepted <risk>]]\n" +
     "       [--risk-decrease-confirmed <risk|none>] [--finder-evidence <file.json>]  (schema v3 only) [--json]";
   if (!Object.hasOwn(COMMAND_OPTIONS, cmd ?? "")) {

@@ -4813,7 +4813,8 @@ const [assets, file, output] = process.argv.slice(2)
 process.argv[1] = file
 const { chainDigest, planPolicy } = await import(join(assets, 'run-record.mjs'))
 const { resolvePolicy, readBranchPolicy } = await import(join(assets, 'devflow-policy.mjs'))
-const policy = resolvePolicy(readBranchPolicy(join(assets, '../../../../../.devflow.toml')), { breadth: 'standard', lanes: 3, maxInFlight: 6 })
+// Extra explicit equality at replay must not turn a profile pin into an operator disclosure.
+const policy = resolvePolicy(readBranchPolicy(join(assets, '../../../../../.devflow.toml')), { breadth: 'standard', lanes: 3, maxInFlight: 6, maxAgentRuns: 6 })
 writeFileSync(output, JSON.stringify(policy))
 const document = JSON.parse(readFileSync(file))
 const revision = document.revisions[0]

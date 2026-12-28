@@ -207,7 +207,7 @@ try {
         'intake parallel-lanes = {"answer":2,"default":3,"source":"operator"}',
         'intake in-flight = {"answer":6,"default":3,"source":"operator"}',
         'intake agent-runs = {"answer":6,"default":6,"source":"profile"}'])
-      const flags = ['--breadth', 'standard', '--lanes', '2', '--max-in-flight', '6']
+      const flags = ['--lanes', '2', '--max-in-flight', '6']
       assert.deepEqual(JSON.parse(ok('args', ...pair)), flags)
       slate('lanes-only', '2026-01-03T00:00:00Z', recorded)
       underPolicy('schema_version = 3', () => assert.deepEqual(JSON.parse(ok('args', '--slate', 'lanes-only')), flags))
@@ -220,7 +220,13 @@ try {
     }
     assert.match(ok('card', ...answers({ 'agent-runs': 6 })), /^  agent runs per issue: 6 .*source operator/m)
     assert.match(ok('card', ...answers({ 'agent-runs': 101 }), '--breadth', 'deep'), /agent runs per issue: 101 .*default 20, source operator/)
-    assert.deepEqual(JSON.parse(ok('args', ...answers({ 'agent-runs': 1 }))), ['--breadth', 'standard', '--max-agent-runs', '1'])
+    assert.deepEqual(JSON.parse(ok('args', ...answers({ 'agent-runs': 1 }))), ['--lanes', '3', '--max-in-flight', '3', '--max-agent-runs', '1'])
+    assert.deepEqual(JSON.parse(ok('args', ...answers({ 'parallel-lanes': 2 }))), ['--lanes', '2', '--max-in-flight', '3'])
+    rmSync(policyFile)
+    try {
+      assert.deepEqual(JSON.parse(ok('args', ...answers({ 'parallel-lanes': 2 }))), ['--lanes', '2', '--max-in-flight', '9'])
+      assert.match(ok('card', ...answers({ 'agent-runs': 1 })), /agent runs per issue: 1 .*default 6, source operator/)
+    } finally { writeFileSync(policyFile, POLICY) }
     assert.deepEqual(JSON.parse(ok('args', '--unattended')), [])
     assert.doesNotMatch(ok('card', '--unattended'), /agent runs per issue|source profile/)
     assert.equal(ok('card', ...answers({}, 'defaults')).match(/^\* \S+:/gm), null)
@@ -241,7 +247,7 @@ try {
     assert.match(text, /^Session card: defaults accepted, run profile standardize-repo, 2026-12-22$/m)
     assert.match(text, /^ {2}parallel-lanes: 5\n {2}in-flight: 15$/m)
     const recorded = JSON.parse(ok('pins', ...answers({ 'parallel-lanes': 2 }), ...fleet))
-    assert.deepEqual(recorded, ['intake recorded = {"at":"2026-12-22","mode":"customize","run":"standardize-repo","limit_args":["--run","standardize-repo","--lanes","2"]}',
+    assert.deepEqual(recorded, ['intake recorded = {"at":"2026-12-22","mode":"customize","run":"standardize-repo","limit_args":["--run","standardize-repo","--lanes","2","--max-in-flight","15"]}',
       'intake parallel-lanes = {"answer":2,"default":5,"source":"operator"}',
       'intake in-flight = {"answer":15,"default":15,"source":"profile"}',
       'intake agent-runs = {"answer":30,"default":30,"source":"profile"}'])
@@ -254,7 +260,7 @@ try {
     refused(/answer to rigor: must be one of: standard$/m, 'pins', ...answers({ rigor: 'deep' }), ...fleet)
     refused(/run profile "standardize-repo" conflicts with explicit operator rigor "deep"/, 'questions', '--rigor', 'deep', ...fleet)
     const higher = answers({ 'parallel-lanes': 6 })
-    assert.deepEqual(JSON.parse(ok('args', ...higher, ...fleet)), [...fleet, '--lanes', '6'])
+    assert.deepEqual(JSON.parse(ok('args', ...higher, ...fleet)), [...fleet, '--lanes', '6', '--max-in-flight', '15'])
     assert.match(ok('card', ...higher, ...fleet), /parallel-lanes: 6 .*source operator.*\n  in-flight: 15 .*source profile.*\n  agent runs per issue: 30 .*source profile/)
     for (const command of [['questions'], ['card', '--unattended'], ['pins', '--unattended']]) refused(/run profile "unknown" has no \[run\.unknown\] table/, ...command, '--run', 'unknown')
     assert.equal(run('resume', '--slate', 'fleet', ...fleet).status, 2)
@@ -323,7 +329,7 @@ try {
 
   check('a resumed slate prints its card from the pins and asks nothing', () => {
     const recorded = pinsFor({ rigor: 'deep', slate: 'issues 12, 13', 'parallel-lanes': 2, retro: true })
-    assert.equal(recorded[0], 'intake recorded = {"at":"2026-12-22","mode":"customize","limit_args":["--breadth","deep","--lanes","2"]}')
+    assert.equal(recorded[0], 'intake recorded = {"at":"2026-12-22","mode":"customize","limit_args":["--lanes","2","--max-in-flight","4"]}')
     slate('resumed', '2026-02-01T00:00:00Z', ['a hand-written pin', ...recorded])
     assert.deepEqual(JSON.parse(ok('questions', '--slate', 'resumed')), { status: 'planned', questions: [] })
     const text = ok('resume', '--slate', 'resumed')
@@ -337,6 +343,33 @@ try {
     slate('legacy', '2026-01-01T00:00:00Z', ['intake recorded = {"at":"2026-01-01","mode":"customize"}', 'intake parallel-lanes = {"answer":1,"default":3}'])
     assert.match(ok('resume', '--slate', 'legacy'), /below the policy's limit/)
     assert.deepEqual(JSON.parse(ok('args', '--slate', 'legacy')), [])
+    // Old planPolicy kept only the numbers. The lane resolution retained the operator's selection.
+    const old = 'raised-legacy'
+    const pins = ['intake recorded = {"at":"2026-01-01","mode":"customize"}',
+      'intake parallel-lanes = {"answer":5,"default":4}', 'intake in-flight = {"answer":15,"default":4}']
+    slate(old, '2026-01-01T00:00:00Z', pins)
+    const state = join(repo, '.git/dev-flow-v2')
+    const path = join(state, 'slates', old, 'plan.json')
+    const doc = JSON.parse(readFileSync(path))
+    const plan = doc.revisions[0].plan
+    plan.policy.breadth = { max_agent_runs: 30, max_parallel_agents: 5, max_in_flight: 15 }
+    plan.lanes = [{ run_id: 'old' }]
+    plan.retained_lanes = [{ lane: { run_id: 'prior' } }]
+    writeFileSync(path, JSON.stringify(doc))
+    const record = (id, chosen_by, policy = 'fleet') => {
+      mkdirSync(join(state, 'runs', id), { recursive: true })
+      writeFileSync(join(state, 'runs', id, 'policy.json'), JSON.stringify({ breadth: { ...plan.policy.breadth, policy, chosen_by } }))
+    }
+    const replay = () => JSON.parse(ok('args', '--slate', old))
+    assert.deepEqual(replay(), [])
+    record('old', null)
+    assert.deepEqual(replay(), [])
+    record('old', 'operator')
+    assert.deepEqual(replay(), ['--breadth', 'fleet'])
+    record('prior', 'operator', 'different')
+    assert.deepEqual(replay(), [])
+    record('prior', 'operator')
+    underPolicy('schema_version = 3', () => assert.deepEqual(replay(), ['--breadth', 'fleet']))
     slate('bad-args', '2026-01-01T00:00:00Z', [recorded[0].replace('--lanes', '--rigor')])
     refused(/malformed intake limit arguments/, 'args', '--slate', 'bad-args')
     assert.deepEqual(JSON.parse(ok('questions', '--slate', 'unasked')).questions, [])
@@ -402,6 +435,15 @@ try {
       // The same profile on both sides, or none, still lends the answers.
       assert.deepEqual(JSON.parse(ok('questions', ...before)).last_slate.answers, { retro: true })
       assert.match(ok('card', ...answers({}, 'last-slate'), ...before), /^Session card: same as the last slate \(profiled\)[^]*^\* retro: yes /m)
+    }
+    for (const given of [{}, { 'parallel-lanes': 4 }]) {
+      const fresh = [...answers(given), '--breadth', 'deep']
+      slate('named', '2026-03-07T00:00:00Z', JSON.parse(ok('pins', ...fresh)))
+      assert.equal(JSON.parse(ok('questions')).last_slate.breadth, 'deep')
+      assert.match(again({}), /same as the last slate \(named\), breadth deep[^]*parallel-lanes: 4[^]*in-flight: 4/)
+      assert.equal(ok('args', ...answers({}, 'last-slate')), ok('args', ...fresh))
+      assert.match(JSON.parse(ok('questions', '--breadth', 'standard')).last_slate.unavailable, /had breadth deep/)
+      refused(/had breadth deep/, 'card', ...answers({}, 'last-slate'), '--breadth', 'standard')
     }
     // The newest slate decides: an older one with answers never stands in for it.
     for (const [pins, reason] of [[['a hand-written pin'], /newest \(2026-04-01\) recorded no intake answers/], ['{', /cannot be read/], ['{}', /cannot be read/]]) {
