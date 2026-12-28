@@ -2729,7 +2729,10 @@ export function lanePolicyProjection(plan, lane, policyFile) {
   // and a pin kept from an earlier resolution would contradict that. A fresh run may start from
   // an earlier run's projection, which carries the pins already.
   const carried = (policy.disclosures ?? []).filter(({ kind }) => kind === 'operator pin').map(({ detail }) => detail)
-  const pins = profile.operator_pins.filter((pin) => !GATE_PIN.test(pin) && !carried.includes(pin))
+  const limits = (policy.disclosures ?? []).filter(({ kind }) => kind === 'session limit')
+  const disclosed = (pin) => limits.some(({ detail }) =>
+    pin.startsWith(`intake ${detail.split(' ')[0]} = `) && pin.includes('"source":'))
+  const pins = profile.operator_pins.filter((pin) => !GATE_PIN.test(pin) && !carried.includes(pin) && !disclosed(pin))
   const projection = kickoffPolicyProjection(policy, profile)
   return pins.length === 0 ? projection
     : { ...projection, disclosures: [...(policy.disclosures ?? []), ...pins.map((detail) => ({ kind: 'operator pin', detail }))] }
