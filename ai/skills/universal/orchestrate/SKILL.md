@@ -222,10 +222,11 @@ the policy and asks nothing itself. Run it from the conductor checkout and pass
    before any lane is provisioned. Put the strings from
    `intake.mjs pins --answers <file>` in the genesis input's
    `plan.policy.operator_pins`, never typed by hand. Resolve the plan's policy
-   with the answered rigor and full-gate limits. Append the JSON argument array
-   from `intake.mjs args --answers <file>` to every `resolve` for the slate and
-   every lane, including additions, replacements and fixes. Drop any duplicate
-   `--run` pair from tier output. Stop on conflict. Limits stay fixed after genesis.
+   with the answered rigor and full-gate limits. Before genesis, append the JSON
+   array from `intake.mjs args --answers <file>` to every `resolve` for the slate
+   and every lane. After genesis the plan holds the numbers. Use
+   `intake.mjs args --slate <id>` for every addition, replacement and fix.
+   Drop any duplicate `--run` pair from tier output. Stop on conflict.
 
 **Unattended.** With no operator present ask nothing. Record what the command
 says as answers with mode `unattended`; when it says nothing, use `--unattended`

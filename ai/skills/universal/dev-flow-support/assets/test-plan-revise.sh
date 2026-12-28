@@ -1107,13 +1107,7 @@ for (const answers of [{ 'parallel-lanes': 2, 'in-flight': 6 }, { 'agent-runs': 
   f.refuse('replace-unprovisioned', { flags: ['--lane', 'l1', '--run-id', 'fresh', ...opts.flags] }, /l1.*max_in_flight.*4.*(?:6|3)/)
   const replay = read('../../orchestrate/assets/intake.mjs', 'args', '--slate', 's')
   if (!answers['agent-runs']) {
-    const named = read('../../orchestrate/assets/intake.mjs', 'args', '--answers', file, '--breadth', 'standard')
-    assert.deepEqual(counts(resolve('--rigor', 'deep', ...named)), [2, 6, 6])
     const original = readFileSync(authored, 'utf8')
-    writeFileSync(authored, original.replace(/(\[breadth\.standard\][^[]*?max_agent_runs\s*=\s*)6/, '$18')
-      .replace(/(\[breadth\.standard\][^[]*?max_parallel_agents\s*=\s*)3/, '$12'))
-    assert.deepEqual(counts(resolve('--rigor', 'deep', ...named)), [2, 6, 8])
-    writeFileSync(authored, original)
     for (const profile of [['--breadth', 'standard'], ['--run', 'standardize-repo']]) {
       const g = fixture()
       const askNamed = cmd => read('../../orchestrate/assets/intake.mjs', cmd, '--answers', file, ...profile)
@@ -1123,10 +1117,24 @@ for (const answers of [{ 'parallel-lanes': 2, 'in-flight': 6 }, { 'agent-runs': 
         dispatcher: { ...g.plan.dispatcher, parallel_cap: 2 } } })
       const path = join(g.repo, 'named.json')
       const add = { input: resolvedAddition(2), flags: ['--policy', path] }
-      writeFileSync(path, JSON.stringify(resolve('--rigor', 'deep', ...selected.slice(2))))
+      writeFileSync(path, JSON.stringify(resolve('--rigor', 'deep', ...selected.slice(2, 6))))
       g.refuse('add-issue', add, /l2.*max_agent_runs.*20.*(?:6|30)/)
-      writeFileSync(path, JSON.stringify(resolve(...selected)))
-      g.ok('add-issue', add)
+      const breadth = profile[0] === '--breadth'
+      const expectedRuns = breadth ? 6 : 30
+      writeFileSync(authored, original.replace(breadth
+        ? /(\[breadth\.standard\][^[]*?max_agent_runs\s*=\s*)6/
+        : /(\[breadth\.fleet\][^[]*?max_agent_runs\s*=\s*)30/, '$1' + (expectedRuns + 2))
+        .replace(/(\[breadth\.standard\][^[]*?max_parallel_agents\s*=\s*)3/, '$12'))
+      const saved = read('../../orchestrate/assets/intake.mjs', 'args', '--slate', 's', '--repo-root', g.repo)
+      assert.deepEqual(saved, selected)
+      const lane = (...args) => resolve(...(breadth ? ['--rigor', 'deep'] : []), ...args)
+      assert.deepEqual(counts(lane(...profile, ...selected.slice(2, 6))), [2, 6, expectedRuns + 2])
+      writeFileSync(path, JSON.stringify(lane(...saved)))
+      const published = g.ok('add-issue', add)
+      assert.deepEqual(counts(published.lane_profiles[1].policy), [2, 6, expectedRuns])
+      assert.ok(lanePolicyProjection(published, published.lanes[1], path).disclosures.some(
+        ({ detail }) => detail === 'agent-runs ' + expectedRuns + ' (default ' + expectedRuns + ', source profile)'))
+      writeFileSync(authored, original)
     }
   }
   assert.deepEqual(replay, flags)

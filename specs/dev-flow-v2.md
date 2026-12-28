@@ -810,6 +810,8 @@ The v2 shape is:
   An operator may select a profile by name with `resolve --breadth <name>`;
   otherwise the rigor profile’s breadth pointer applies. `[breadth.fleet]`
   supplies 30 agent runs, 5 parallel lanes and 15 in-flight issues.
+  Each of the three limits also accepts a number. Lane and in-flight limits
+  then apply to the whole session, and the agent-run limit applies per issue.
   Review passes spend the rounds
   envelope instead. These ceilings bound orchestrated and council execution,
   including the milestone's parallel implementers. Mandatory fix dispatches

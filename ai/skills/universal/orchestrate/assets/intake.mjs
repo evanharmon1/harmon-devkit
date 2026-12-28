@@ -252,7 +252,7 @@ function readSession(repoRoot, args) {
   const marker = { at, mode, run: args.run, breadth }
   const flags = args.run ? ['--run', args.run] : breadth ? ['--breadth', breadth] : []
   if (supplied.length) for (const [id, field, , flag] of SESSION_LIMITS) {
-    if (id !== 'agent-runs' || Object.hasOwn(given, id)) flags.push(flag, String(effective.breadth[field]))
+    if (id !== 'agent-runs' || args.run || breadth || Object.hasOwn(given, id)) flags.push(flag, String(effective.breadth[field]))
   }
   if (flags.length) marker.limit_args = savedArgs({ ...marker, limit_args: flags })
   if (!last.id) return { marker, rows }

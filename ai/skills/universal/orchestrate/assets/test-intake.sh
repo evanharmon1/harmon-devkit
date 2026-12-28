@@ -247,7 +247,7 @@ try {
     assert.match(text, /^Session card: defaults accepted, run profile standardize-repo, 2026-12-22$/m)
     assert.match(text, /^ {2}parallel-lanes: 5\n {2}in-flight: 15$/m)
     const recorded = JSON.parse(ok('pins', ...answers({ 'parallel-lanes': 2 }), ...fleet))
-    assert.deepEqual(recorded, ['intake recorded = {"at":"2026-12-22","mode":"customize","run":"standardize-repo","limit_args":["--run","standardize-repo","--lanes","2","--max-in-flight","15"]}',
+    assert.deepEqual(recorded, ['intake recorded = {"at":"2026-12-22","mode":"customize","run":"standardize-repo","limit_args":["--run","standardize-repo","--lanes","2","--max-in-flight","15","--max-agent-runs","30"]}',
       'intake parallel-lanes = {"answer":2,"default":5,"source":"operator"}',
       'intake in-flight = {"answer":15,"default":15,"source":"profile"}',
       'intake agent-runs = {"answer":30,"default":30,"source":"profile"}'])
@@ -260,7 +260,8 @@ try {
     refused(/answer to rigor: must be one of: standard$/m, 'pins', ...answers({ rigor: 'deep' }), ...fleet)
     refused(/run profile "standardize-repo" conflicts with explicit operator rigor "deep"/, 'questions', '--rigor', 'deep', ...fleet)
     const higher = answers({ 'parallel-lanes': 6 })
-    assert.deepEqual(JSON.parse(ok('args', ...higher, ...fleet)), [...fleet, '--lanes', '6', '--max-in-flight', '15'])
+    assert.deepEqual(JSON.parse(ok('args', ...higher, ...fleet)), [...fleet, '--lanes', '6', '--max-in-flight', '15', '--max-agent-runs', '30'])
+    assert.deepEqual(JSON.parse(ok('args', ...answers({}, 'defaults'), ...fleet)), fleet)
     assert.match(ok('card', ...higher, ...fleet), /parallel-lanes: 6 .*source operator.*\n  in-flight: 15 .*source profile.*\n  agent runs per issue: 30 .*source profile/)
     for (const command of [['questions'], ['card', '--unattended'], ['pins', '--unattended']]) refused(/run profile "unknown" has no \[run\.unknown\] table/, ...command, '--run', 'unknown')
     assert.equal(run('resume', '--slate', 'fleet', ...fleet).status, 2)
@@ -465,6 +466,7 @@ try {
       'typed with the command is an answer in the mode they then choose, not asked again; only "use the defaults" with typed answers is recorded with mode `customize`',
       'pass `--run <profile>` or `--breadth <name>` to each new-session intake call',
       'from `intake.mjs args --answers <file>` to every `resolve` for the slate and every lane',
+      'After genesis the plan holds the numbers. Use `intake.mjs args --slate <id>` for every addition, replacement and fix.',
       'Replay `intake.mjs args --slate <id>` on every resolution',
       '`plan.policy.operator_pins`', 'With no operator present ask nothing', 'and ask nothing, also when it reports', 'The recorded answers govern the later steps']) {
       assert.ok(words.includes(part), part)
