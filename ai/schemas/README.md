@@ -47,7 +47,7 @@ top-level documents, never as an envelope's `payload`.
 A confidence-stage pass for a `labelled-text` finder — all of the Codex
 finders today — is assembled by the `challenger`/`reviewer` role agent from the
 finder's badged output. A local-CLI finder **runner** in `--envelope` mode
-(`scripts/codex-review.sh`, `scripts/finder-review.sh`; harmon-devkit#941) is
+(`scripts/codex-review.sh`, `ai/skills/universal/dev-flow-support/assets/finder-review.sh`, harmon-devkit#941) is
 an additional producer for a finder whose runner can publish, and needs no
 role agent, so any harness that can run the task can use it. The runner asks
 the finder for the role's payload, with the payload schema in its prompt

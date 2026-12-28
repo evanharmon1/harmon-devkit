@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test-stage-review.sh — offline guards for scripts/stage-review.sh, the
+# test-stage-review.sh — offline guards for the vendored stage-review.sh, the
 # dispatcher behind `task challenge` / `task review` (harmon-devkit#942).
 #
 # The runners are stubbed (they record their argv and copy the --policy
@@ -23,6 +23,7 @@ command -v jq >/dev/null 2>&1 || fail "jq is required"
 command -v node >/dev/null 2>&1 || fail "node is required"
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-stage-review.XXXXXX")"
+tmp="$(cd "$tmp" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
 assets=ai/skills/universal/dev-flow-support/assets
 
@@ -33,11 +34,11 @@ git_t() { git -c user.email=fixture@example.invalid -c user.name=Fixture "$@"; }
 make_fixture() {
     local dir="$1" with_policy="${2:-yes}"
     git init -q -b main "$dir"
-    mkdir -p "$dir/scripts/lib" "$dir/$assets/lib"
-    cp "$repo/scripts/stage-review.sh" "$dir/scripts/"
-    cp "$repo/scripts/lib/review-scope.sh" "$dir/scripts/lib/"
-    for runner in codex-review.sh finder-review.sh; do
-        cat >"$dir/scripts/$runner" <<'STUB'
+    mkdir -p "$dir/scripts" "$dir/$assets/lib"
+    cp "$repo/$assets/stage-review.sh" "$dir/$assets/"
+    cp "$repo/$assets/lib/"{review-scope,finder-policy}.sh "$dir/$assets/lib/"
+    for runner in scripts/codex-review.sh "$assets/finder-review.sh"; do
+        cat >"$dir/$runner" <<'STUB'
 #!/usr/bin/env bash
 {
     printf '%s' "$(basename "$0")"
@@ -57,7 +58,7 @@ if [ -n "${STUB_MUTATE:-}" ] && [ ! -e "${STUB_MUTATE}.done" ]; then
 fi
 exit "${STUB_STATUS:-0}"
 STUB
-        chmod +x "$dir/scripts/$runner"
+        chmod +x "$dir/$runner"
     done
     cp "$repo/agent-registry.json" "$dir/"
     if [ "$with_policy" = yes ]; then
@@ -83,7 +84,7 @@ dispatch() {
     : >"$log"
     rm -f "$copy"
     rc=0
-    out="$(cd "$dir" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" ./scripts/stage-review.sh "$@" 2>&1)" || rc=$?
+    out="$(cd "$dir" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" "./$assets/stage-review.sh" "$@" 2>&1)" || rc=$?
 }
 finder_model() { # STAGE SLUG FIELD
     jq -r --arg s "$1" --arg f "$2" --arg k "$3" '.finder_models[$s][] | select(.finder == $f) | .[$k]' "$copy"
@@ -232,7 +233,7 @@ dispatch "$work" challenge --policy "$tmp/agent.json" --finder agent-a --envelop
 # Unavailable is a failure of that finder, and no other one runs for it.
 : >"$log"
 rc=0
-out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" STUB_STATUS=1 ./scripts/stage-review.sh challenge --policy "$tmp/agent.json" \
+out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" STUB_STATUS=1 "./$assets/stage-review.sh" challenge --policy "$tmp/agent.json" \
     --finder agent-a --envelope --base main 2>&1)" || rc=$?
 [ "$rc" -eq 1 ] && [ "$(wc -l <"$log")" -eq 1 ] && grep -q '\[agent-a\]' "$log" || fail "an unavailable agent finder was hidden or replaced (rc $rc): $(cat "$log")"
 # Without the envelope flags nothing runs, not even the CLI finder beside it.
@@ -285,7 +286,7 @@ dispatch "$nobase" challenge --policy "$tmp/caller.json" --uncommitted
 echo "==> a failing finder fails the task, and every selected finder still runs"
 : >"$log"
 rc=0
-out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" STUB_STATUS=7 ./scripts/stage-review.sh challenge \
+out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" STUB_STATUS=7 "./$assets/stage-review.sh" challenge \
     --finder codex-adversarial --finder copilot-adversarial 2>&1)" || rc=$?
 [ "$rc" -eq 7 ] && [ "$(wc -l <"$log")" -eq 2 ] || fail "runner failure not propagated after running both (rc $rc): $(cat "$log")"
 
@@ -308,7 +309,7 @@ git -C "$target" checkout -qb feature
 printf 'change\n' >"$target/app.txt"
 git_t -C "$target" commit -qam 'test: target change'
 [ ! -e "$target/agent-registry.json" ] && [ ! -e "$target/.devflow.toml" ] || fail "the target fixture is not bare"
-dispatch "$work" review --repo-root "$target"
+GIT_DIR="$target/.git" GIT_WORK_TREE="$target" dispatch "$work" review --repo-root "$target"
 [ "$rc" -eq 0 ] || fail "--repo-root without a target registry exited $rc: $out"
 [ "$(cat "$log")" = "codex-review.sh [review] [--repo-root] [$target]" ] ||
     fail "the built-in fallback did not run the Codex runner at the target: $(cat "$log")"
@@ -385,9 +386,10 @@ rm -f "$noreg/agent-registry.json"
 echo "==> no default branch: explicit --commit/--uncommitted run policy-free; a candidate policy is never trusted (#942 r1-5)"
 remoteless="$tmp/remoteless"
 git init -q -b develop "$remoteless"
-mkdir -p "$remoteless/scripts/lib"
-cp "$work/scripts/stage-review.sh" "$work/scripts/codex-review.sh" "$work/scripts/finder-review.sh" "$remoteless/scripts/"
-cp "$work/scripts/lib/review-scope.sh" "$remoteless/scripts/lib/"
+mkdir -p "$remoteless/scripts" "$remoteless/$assets/lib"
+cp "$work/scripts/codex-review.sh" "$remoteless/scripts/"
+cp "$work/$assets/"{stage,finder}-review.sh "$remoteless/$assets/"
+cp "$work/$assets/lib/review-scope.sh" "$remoteless/$assets/lib/"
 printf 'one\n' >"$remoteless/app.txt"
 git -C "$remoteless" add -A
 git_t -C "$remoteless" commit -qm 'test: develop only'
@@ -418,7 +420,7 @@ dispatch "$remoteless" challenge --commit HEAD
 echo "==> a preview is refused, never run and never counted as a review (#942 r1-9)"
 : >"$log"
 rc=0
-out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" FINDER_REVIEW_DRY_RUN=1 ./scripts/stage-review.sh challenge \
+out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" FINDER_REVIEW_DRY_RUN=1 "./$assets/stage-review.sh" challenge \
     --finder copilot-adversarial 2>&1)" || rc=$?
 [ "$rc" -eq 2 ] && [ ! -s "$log" ] && grep -Fq 'a preview, which is not a review' <<<"$out" ||
     fail "a preview ran or counted as a review (rc $rc): $(cat "$log") $out"
@@ -427,7 +429,7 @@ echo "==> a multi-finder run stops when the review subject moves between finders
 : >"$log"
 rm -f "$work/moved.txt" "$work/moved.txt.done"
 rc=0
-out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" STUB_MUTATE="$work/moved.txt" ./scripts/stage-review.sh challenge \
+out="$(cd "$work" && STUB_LOG="$log" STUB_POLICY_COPY="$copy" STUB_MUTATE="$work/moved.txt" "./$assets/stage-review.sh" challenge \
     --finder codex-adversarial --finder copilot-adversarial 2>&1)" || rc=$?
 rm -f "$work/moved.txt" "$work/moved.txt.done"
 [ "$rc" -eq 1 ] && [ "$(wc -l <"$log")" -eq 1 ] && grep -Fq 'the review subject changed while codex-adversarial ran' <<<"$out" ||
@@ -445,5 +447,70 @@ for args in "--finder" "--finder Bad_Slug" "--focus" "--bogus" "--policy $tmp/ab
 done
 dispatch "$work" nonesuch
 [ "$rc" -eq 2 ] || fail "an unknown stage was accepted"
+
+echo "==> both stages and every direct finder task run the sole tracked copies"
+for name in stage finder; do
+    path="$assets/$name-review.sh"
+    [ -x "$repo/$path" ] && [ "$(git -C "$repo" ls-files -- "*/$name-review.sh" "$name-review.sh")" = "$path" ] ||
+        fail "expected exactly one executable $name-review.sh at $path"
+done
+for mode in review challenge; do
+    [ "$(yq -r ".tasks.$mode.cmds[]" "$repo/Taskfile.yml")" = "./$assets/stage-review.sh $mode {{.CLI_ARGS}}" ] ||
+        fail "task $mode does not start the vendored stage runner"
+    for tool in copilot coderabbit; do
+        [ "$(yq -r ".tasks.\"$mode:$tool\".cmds[]" "$repo/Taskfile.yml")" = "./$assets/finder-review.sh $mode $tool {{.CLI_ARGS}}" ] ||
+            fail "task $mode:$tool does not start the vendored finder runner"
+    done
+done
+
+# Exercise the logical spelling even on Git versions that canonicalize it.
+ln -s "$work" "$tmp/linked"
+mkdir "$tmp/logical-bin"
+cat >"$tmp/logical-bin/git" <<'GIT'
+#!/usr/bin/env bash
+if [ "$1" = -C ] && [ "${3:-} ${4:-}" = 'rev-parse --show-toplevel' ]; then
+    echo "$LINKED_ROOT"
+    exit 0
+fi
+exec "$REAL_GIT" "$@"
+GIT
+chmod +x "$tmp/logical-bin/git"
+real_git="$(command -v git)"
+REAL_GIT="$real_git" LINKED_ROOT="$tmp/linked" PATH="$tmp/logical-bin:$PATH" dispatch "$tmp/linked" challenge
+[ "$rc" = 0 ] && grep -qF -- '[--finder-registry]' "$log" || fail "linked DevKit lost registry binding: $out"
+
+echo "==> a flattened installation speaks the template Codex interface"
+consumer="$tmp/consumer with spaces"
+make_fixture "$consumer"
+git -C "$consumer" checkout -q main
+mkdir -p "$consumer/.claude/skills"
+mv "$consumer/ai/skills/universal/dev-flow-support" "$consumer/.claude/skills/"
+assets=.claude/skills/dev-flow-support/assets
+cat >"$consumer/scripts/codex-review.sh" <<'CODEX'
+#!/usr/bin/env bash
+echo "$*" >>"${STUB_LOG:?}"
+[ "$#" = 5 ] && [ "$2" = --policy ] && [ "$4" = --finder ] || exit 9
+cp "$3" "${STUB_POLICY_COPY:?}"
+CODEX
+git -C "$consumer" add -A
+git_t -C "$consumer" commit -qm 'test: synced layout and strict Codex runner'
+for pair in 'challenge codex-adversarial' 'review codex-verification'; do
+    dispatch "$consumer" "${pair% *}"
+    [ "$rc" = 0 ] && [ "$(wc -l <"$log")" -eq 1 ] && grep -q "^${pair% *} .* --finder ${pair#* }$" "$log" &&
+        jq -e --arg stage "${pair% *}" --arg slug "${pair#* }" '.finder_models[$stage] | any(.finder == $slug)' "$copy" >/dev/null ||
+        fail "wrong public Codex arguments for $pair: $out $(cat "$log")"
+done
+for missing in non-executable absent; do
+    if [ "$missing" = absent ]; then
+        rm "$consumer/scripts/codex-review.sh"
+    else
+        chmod -x "$consumer/scripts/codex-review.sh"
+    fi
+    dispatch "$consumer" challenge --finder copilot-adversarial --finder codex-adversarial
+    [ "$rc" = 2 ] && [ ! -s "$log" ] && grep -Fq "$consumer/scripts/codex-review.sh" <<<"$out" ||
+        fail "$missing Codex should stop the whole list before Copilot: $out $(cat "$log")"
+done
+dispatch "$consumer" challenge --finder copilot-adversarial
+[ "$rc" = 0 ] && grep -q '^finder-review.sh ' "$log" || fail "Copilot required Codex: $out"
 
 echo "stage-review dispatch OK"
