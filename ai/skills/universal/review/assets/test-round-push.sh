@@ -122,7 +122,7 @@ export GH_STUB_RC=0
 # with room for many gates, and takes its slots in a directory of the test's
 # own. A verify that itself runs under a runner would otherwise make every
 # gate here a nested one.
-unset DEVFLOW_GATE_SLOT DEVFLOW_GATE_KEEP_FREE
+unset DEVFLOW_GATE_SLOT DEVFLOW_GATE_KEEP_FREE TASK_CONCURRENCY DEVFLOW_GATE_WORKERS
 export DEVFLOW_GATE_PROBE_ROOT="${test_tmp}/machine"
 export DEVFLOW_GATE_DIR="${test_tmp}/gates"
 mkdir -p "${DEVFLOW_GATE_PROBE_ROOT}/proc" "${DEVFLOW_GATE_PROBE_ROOT}/sys/devices/system/cpu" \

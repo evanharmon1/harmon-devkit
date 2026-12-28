@@ -118,7 +118,8 @@ with the runner, `task <gate>` is still how a gate starts.
 The runner sets `TASK_CONCURRENCY` and `DEVFLOW_GATE_WORKERS` for the gate.
 It uses the class's cores, capped by the machine's known cores and any
 smaller positive whole `TASK_CONCURRENCY` the caller set. Nested gates inherit
-both values. Pass `DEVFLOW_GATE_WORKERS` to test runners with their own pools.
+both values. When `DEVFLOW_GATE_WORKERS` is set, a test runner with its own
+pool uses the smaller of its own worker count and `DEVFLOW_GATE_WORKERS`.
 
 **Inside a run the full gate is counted, and the runner is told one thing: the
 record directory of the run.**

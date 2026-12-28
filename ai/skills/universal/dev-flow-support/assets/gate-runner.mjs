@@ -706,8 +706,9 @@ async function run(opts) {
       if (line !== announced) {
         say(line);
         announced = line;
-        if (dir.path !== null && (need.cores >= first.capacity.cores || need.memory_mb >= first.capacity.memory_mb)) {
-          say(`${gate} takes this whole machine (${first.capacity.cores} core(s), ${first.capacity.memory_mb} MB usable): it runs alone`);
+        if (dir.path !== null && machine.unread.length === 0 &&
+            (need.cores >= machine.capacity.cores || need.memory_mb >= machine.capacity.memory_mb)) {
+          say(`${gate} takes this whole machine (${machine.capacity.cores} core(s), ${machine.capacity.memory_mb} MB usable): it runs alone`);
         }
       }
       const no = countedRefusal(count, ledger.held) ?? refusal(need, machine, ledger, first);

@@ -16,7 +16,6 @@ if [ "$#" -eq 0 ]; then launch=(exec node); fi
 "${launch[@]}" --input-type=module - "$0" "$@" <<'SUPERVISOR'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -28,8 +27,6 @@ if (!/^[1-4]$/.test(jobs)) {
   console.error('HANDOFF_TEST_JOBS must be 1, 2, 3 or 4')
   process.exit(2)
 }
-// Isolate the probes from the caller while the real suite keeps its limits.
-const { TASK_CONCURRENCY, DEVFLOW_GATE_WORKERS, HANDOFF_TEST_JOBS, ...clean } = process.env
 
 // IDs are the first six words of the original PASS lines. Insertion order
 // is serial order. Keep the interleaved disclosure cases with the f chain.
@@ -106,21 +103,16 @@ async function supervise(requested, { DEVFLOW_GATE_WORKERS: limit }, runPart) {
   }))
 }
 
-// Probe the same scheduler with short-lived children. Each waits for a line
-// from its parent, so even the first wave overlaps without a timing guess.
+// Each part yields once so every worker starts before the first part finishes.
 for (const [requested, limit, expected] of [[4, '2', 2], [4, '1', 1], [4, undefined, 4], [1, '2', 1], [3, '2x', 3]]) {
-  const launched = [], live = new Set()
-  let peak = 0
+  const launched = []
+  let open = 0, peak = 0
   await supervise(requested, { DEVFLOW_GATE_WORKERS: limit }, async part => {
-    const child = spawn('bash', ['-c', 'read -r line'], { env: clean })
-    const closed = once(child, 'close')
-    await once(child, 'spawn')
     launched.push(part)
-    live.add(child.pid)
-    peak = Math.max(peak, live.size)
-    child.stdin.end('release\n')
-    assert.deepEqual(await closed, [0, null])
-    live.delete(child.pid)
+    open++
+    peak = Math.max(peak, open)
+    await Promise.resolve()
+    open--
   })
   if (stopping) process.exit(1)
   assert.equal(peak, expected)

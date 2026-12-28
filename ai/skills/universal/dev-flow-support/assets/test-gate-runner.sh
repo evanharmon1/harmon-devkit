@@ -487,6 +487,7 @@ let_go
 ended "$launched"
 [ "$ended_status" -eq 0 ] || fail "the gate did not run after the slot was released"
 workers_are "verify 2 2"
+said resize.err "verify takes this whole machine (2 core(s), 24576 MB usable)" || fail "the warning missed the new quota"
 pass "the admitted worker count follows a quota change while waiting"
 
 # ── Usage and settings ──────────────────────────────────────────────────────

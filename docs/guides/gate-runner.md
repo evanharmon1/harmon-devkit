@@ -647,6 +647,8 @@ the outer one, and it leaves no slot record of its own.
 | `DEVFLOW_GATE_KEEP_FREE` | Share of memory kept free. Default `0.25`. |
 | `DEVFLOW_GATE_COST_RUNS` | Green runs needed to reduce the memory estimate. Integer from 1 to 32, default 5. |
 | `DEVFLOW_GATE_SLOT` | Set by the runner for its gate. Do not set it by hand. |
+| `TASK_CONCURRENCY` | The caller can lower the worker count with a positive whole number. The runner sets it to the admitted count. |
+| `DEVFLOW_GATE_WORKERS` | The runner sets this to the admitted worker count for test pools, overwriting any value from the caller. |
 | `--wait-max SECONDS` | The wait deadline. Default 14400. For a counted gate, the first request's value is the deadline of the hold. |
 | `--record DIR` | A counted gate: see "Counted gates". |
 | `--spent-budget-permission TEXT` | With `--record`: the operator's word for one more attempt over a spent budget. See "The way out of a spent budget". |
