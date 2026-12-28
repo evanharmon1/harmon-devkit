@@ -1671,7 +1671,7 @@ assert_gate 0 pass ready
 ! compgen -G "${record_dir}/passes/integration-*.json" >/dev/null ||
     fail "checker-only test accidentally supplied an integrator pass"
 
-echo "==> #1532: checker-only promoted checks use only the run's declared notices"
+echo "==> #1532: checker-only draft and promoted checks use only the run's declared notices"
 tail -1 <<<"$gate_out" | jq -e 'has("expected_activity") | not' >/dev/null || fail "unexpected opt-in"
 declare_notice() {
     jq --argjson actor "$1" '.stages.integration.expected_activity =
@@ -1687,9 +1687,20 @@ declare_notice 55
 run_checker_gate
 assert_gate 0 pass ready
 [ "$(gate_field activity_conflict)" = null ] || fail "advisory notice conflicts with Codex"
+before_notice=$(gate_field fingerprint)
+jq -cn '[[{id:88,user:{id:55,type:"Bot",login:"trial"},body:"Trial ended.",state:"COMMENTED"}]]' >"$fixtures/reviews.pages.json"
+run_checker_gate
+assert_gate 0 pass ready
+[ "$(gate_field fingerprint)" != "$before_notice" ] || fail "the check digest lost an earlier notice"
+jq -cn --argjson table "$(gate_field expected_activity)" '{expected_activity:$table,old:{review:[],comment:[]}}' >"$fixtures/activity.json"
+comparison="$("$watchdog_bin" -k 5 "$watchdog_sec" "$gate" fingerprint --repo example/repo --pr 493 \
+    --promotion-activity "$fixtures/activity.json" 2>"$fixtures/activity.err")" || fail "manual comparison failed"
+jq -e --arg before "$before_notice" --arg full "$(gate_field fingerprint)" \
+    '.fingerprint == $before and .full_fingerprint == $full and .notices == ["review 88"]' <<<"$comparison" >/dev/null ||
+    fail "expected the two digests and the listed review in JSON: $comparison"
+! grep -q 'review 88' "$fixtures/activity.err" || fail "the listed review leaked to stderr"
 jq '.isDraft=false' "$fixtures/pr-view.json" >"$fixtures/non-draft"
 mv "$fixtures/non-draft" "$fixtures/pr-view.json"
-jq -cn '[[{id:88,user:{id:55,type:"Bot",login:"trial"},body:"Trial ended.",state:"COMMENTED"}]]' >"$fixtures/reviews.pages.json"
 checker_mode=promoted run_checker_gate
 assert_gate 0 pass promoted
 accepted="$fixtures/accepted.json"
@@ -7177,7 +7188,7 @@ while IFS= read -r gate_flag; do
         gate_probe="$("$gate" fingerprint --repo example/repo --pr 493 --status-rules '[]' "$gate_flag" "$fixtures/activity.json")" ||
             fail "fingerprint rejected $gate_flag"
         jq -e '.status == "fingerprint" and (.fingerprint | length == 64) and
-            .fingerprint == .full_fingerprint and (has("accepted") | not)' <<<"$gate_probe" >/dev/null ||
+            .fingerprint == .full_fingerprint and .notices == [] and (has("accepted") | not)' <<<"$gate_probe" >/dev/null ||
             fail "unexpected promotion fingerprint output: $gate_probe"
         continue
         ;;

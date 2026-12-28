@@ -1057,8 +1057,7 @@ if [ "$command_name" = fingerprint ]; then
     if [ -n "$promotion_activity" ]; then
         baseline=$(jq -cse 'select(length == 1) | .[0] | select([.old.review,.old.comment] | all(type == "array"))' "$promotion_activity") || usage
         filter_notices "$baseline"
-        jq -r '[.[][] | .notice // empty] | join(", ")' <<<"$filtered" >&2
-        activity_fields="$(jq -cn --arg full "$fingerprint" '{full_fingerprint:$full}')"
+        activity_fields="$(jq -c --arg full "$fingerprint" '{full_fingerprint:$full,notices:[.[][] | .notice // empty]}' <<<"$filtered")"
         fp_reviews=$kept_reviews fp_top=$kept_top
         compute_fingerprint
     fi
@@ -1886,9 +1885,9 @@ if [ -z "$integrator_result" ]; then
         <<<"$required_finders" >/dev/null 2>&1 ||
         indeterminate checker-fast-path-unavailable "resolved integration finders are not proven to be codex-cloud alone; dispatch an integrator and supply --integrator-result"
     # Closed allowlist: do not parse finding prose or exempt the caller.
-    # Empty review bodies carry no prose; every top-level comment counts.
+    # Ignore only empty reviews, exact triggers and the run's declared notices, including on retry.
     kept_top=$fp_top kept_reviews=$fp_reviews
-    if [ "$command_name" = promoted ] && jq -e '.expected_activity and (.activity_conflict == null)' <<<"$activity_fields" >/dev/null; then
+    if jq -e '.expected_activity and (.activity_conflict == null)' <<<"$activity_fields" >/dev/null; then
         filter_notices "$activity_fields"
     fi
     non_codex_findings="$(jq -cn --argjson top "$kept_top" --argjson reviews "$kept_reviews" \

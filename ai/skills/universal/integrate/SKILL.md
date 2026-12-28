@@ -3372,17 +3372,23 @@ that loops indefinitely:
    and `pull_request_target`, plus review and top-level comment IDs separately.
    Save the resolved table and ID arrays, then compare after the poll below.
    `jq -n --argjson expected_activity "$table" --argjson review "$reviews" --argjson comment "$comments" '{expected_activity:$expected_activity,old:{review:$review,comment:$comment}}' >activity.json`
-   `readiness-gate.sh fingerprint --repo "$repo" --pr "$pr" --status-rules "$status_rules" --promotion-activity activity.json`
+   `readiness-gate.sh fingerprint --repo "$repo" --pr "$pr" --promotion-activity activity.json`
    Only new Bot entries matching numeric `actor_id`, surface and whole raw text
    qualify. Require COMMENTED reviews or comments with equal creation and update
    times. Never list findings or verdicts. Inline comments and threads always count.
    Poll every 10s for a complete sample at or after 30s and before 300s including
    reads. Skip unreadable samples. Reject retries, vanished runs and unlisted paths.
    Require success or skipped for every new run. Record excused IDs and paths.
-   On failure undo once and confirm draft. Both immediate promoted checks must
-   match the full digest. Later checker-only checks recognize exact notices
-   from the run's own policy. A mismatch after recording withdraws readiness.
+   Recheck the base. By hand, compare `.fingerprint` with the pre-promotion
+   value, keep `.full_fingerprint` and repeat the same read a moment later.
+   Require the same full value. On failure undo once and confirm draft.
+   For recorded runs, if either immediate promoted check differs, read again.
+   Require the original filtered value and that check's full value, then keep
+   the new full value. A mismatch after recording withdraws readiness.
+   Checker-only checks recognize exact notices from the run's own policy.
 
+   Run the sibling command in the background, or under a supervisor, with a
+   timeout at or above the documented bound (including gate/runtime overhead).
    Use the same resolved gate inputs and the run's existing owner identity:
 
    ```sh
@@ -3420,7 +3426,10 @@ that loops indefinitely:
    reads, head re-read, one undo, one confirm read). Including the record
    writer's two mutex waits of up to 15s each, the bound is
    10 × 60s + 10 × 1s kill grace + 2 × 15s = 640s.
-   Add up to 300s for polling plus baseline reads, gates, labels and runtime.
+   The pre-mutation gate is bounded by its own per-read limits. Callers must
+   allow at least 640s after that gate completes and add gate/runtime overhead
+   to their tool timeout. With a table, also allow 300s for polling plus
+   baseline reads, fresh checks and labels.
    The driver's 1,080s default supervisor limit can expire before completion.
    A run killed
    before it exits is treated as exit 14 (remote state unknown). Re-run the
@@ -3428,7 +3437,7 @@ that loops indefinitely:
    promotion to reconciliation, or exit 12 routes a recorded promotion to `promoted`.
 
    The command runs check → promotion precheck → ready (exactly once) → scalar
-   read → poll if configured → fingerprint → head re-read → record. Both reads
+   read → poll and recheck base if configured → fingerprint → head re-read → record. Both scalar reads
    require the expected open, non-draft head. The filtered fingerprint must be
    identical to the passing gate's.
    The head re-read follows the fingerprint because the hash excludes the head.

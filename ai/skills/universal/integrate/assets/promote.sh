@@ -12,8 +12,9 @@
 # 10 × 60s + 10 × 1s kill grace + two writer mutex waits × 15s = 640s.
 # The pre-mutation gate uses its own per-read limits. Callers must allow at least
 # 640s after it completes, plus gate/runtime overhead in the tool timeout.
+# With a table add 300s for polling plus baseline reads and fresh checks.
 # A run killed before exit is exit 14
-# (remote state unknown), never a confirmed handoff. No read retries.
+# (remote state unknown), never a confirmed handoff.
 # An exit-0 writer warning about incomplete active-pointer retirement is success.
 set -euo pipefail
 
@@ -291,41 +292,42 @@ poll_runs() {
     done
     return 1
 }
+block_activity() {
+    echo "BLOCKER: $1; no promotion attempted" >&2
+    exit 16
+}
 activity= full_fingerprint=
 if jq -e '.expected_activity' "$gate_document" >/dev/null; then
     conflict=$(jq -r '.activity_conflict // empty' "$gate_document")
-    if [ -n "$conflict" ]; then
-        echo "BLOCKER: cannot exclude required finder $conflict from promotion notices" >&2
-        exit 16
-    fi
-    activity_base=$(jq -er '.activity_base | select(test("^[0-9a-fA-F]{40}$"))' "$gate_document") || exit 16
-    paths=$(jq -r '.expected_activity.workflows[]' "$gate_document") || exit 16
+    [ -z "$conflict" ] || block_activity "cannot exclude required finder $conflict from promotion notices"
+    activity_base=$(jq -er '.activity_base | select(test("^[0-9a-fA-F]{40}$"))' "$gate_document") || block_activity 'cannot read activity base'
+    paths=$(jq -r '.expected_activity.workflows[]' "$gate_document") || block_activity 'cannot read workflow paths'
     while IFS= read -r path; do
         [ -n "$path" ] || continue
-        if ! run_gh api "repos/$repo/contents/$path?ref=$activity_base" --jq '.content | @base64d' | awk '
+        content=$(run_gh api "repos/$repo/contents/$path?ref=$activity_base" --jq '.content | @base64d') || block_activity "cannot read workflow at base for $path"
+        if ! awk '
           {sub(/#.*/, ""); if ($0 ~ /^[[:space:]]*$/) next}
           block && /^[[:space:]]*-[[:space:]]+/ {sub(/^[[:space:]]*-[[:space:]]+/, ""); if (ready($0)) found=1; next}
           {block = /^[[:space:]]*types:[[:space:]]*$/}
           /^[[:space:]]*types:[[:space:]]*\[.*\][[:space:]]*$/ {
             sub(/^[^[]*\[/, ""); sub(/\][[:space:]]*$/, ""); n=split($0,a,","); for(i=1;i<=n;i++) if(ready(a[i])) found=1}
           function ready(s) {return s ~ /^[[:space:]]*(ready_for_review|"ready_for_review"|\047ready_for_review\047)[[:space:]]*$/}
-          END {exit !found}'; then
-            echo "BLOCKER: cannot confirm ready_for_review at base for $path" >&2
-            exit 16
+          END {exit !found}' <<<"$content"; then
+            block_activity "ready_for_review not declared at base for $path"
         fi
     done <<<"$paths"
-    work=$(mktemp -d) || exit 16
+    work=$(mktemp -d) || block_activity 'cannot create baseline directory'
     activity=$work/activity
     trap 'rm -f "$gate_document" && rm -rf "$work"' EXIT
-    list_runs >"$activity.runs" || exit 16
-    cp "$activity.runs" "$activity.seen" || exit 16
+    list_runs >"$activity.runs" || block_activity 'cannot read workflow run baseline'
+    cp "$activity.runs" "$activity.seen" || block_activity 'cannot save workflow run baseline'
     reviews='[]' comments='[]'
     if jq -e '.expected_activity.notices | length > 0' "$gate_document" >/dev/null; then
-        reviews=$(notice_ids "pulls/$pr/reviews") || exit 16
-        comments=$(notice_ids "issues/$pr/comments") || exit 16
+        reviews=$(notice_ids "pulls/$pr/reviews") || block_activity 'cannot read review baseline'
+        comments=$(notice_ids "issues/$pr/comments") || block_activity 'cannot read comment baseline'
     fi
     printf '%s\n' "$reviews" "$comments" | jq -s --slurpfile gate "$gate_document" \
-        '{expected_activity:$gate[0].expected_activity,old:{review:.[0],comment:.[1]}}' >"$activity" || exit 16
+        '{expected_activity:$gate[0].expected_activity,old:{review:.[0],comment:.[1]}}' >"$activity" || block_activity 'cannot save notice baseline'
 fi
 ready_rc=0
 run_gh pr ready "$pr" --repo "$repo" >&2 || ready_rc=$?
@@ -339,18 +341,19 @@ scalars="$(read_scalars)" || undo
 if ! jq -e --arg head "$head" '.state == "OPEN" and .isDraft == false and .headRefOid == $head' <<<"$scalars" >/dev/null; then
     undo
 fi
+read_fingerprint() {
+    fingerprint="$("$gate" fingerprint --repo "$repo" --pr "$pr" --status-rules "$status_rules" ${activity:+--promotion-activity "$activity"})" || return 1
+    jq -e --arg fp "$gate_fingerprint" '.status == "fingerprint" and .fingerprint == $fp' <<<"$fingerprint" >/dev/null || return 1
+    [ -z "$activity" ] || full_fingerprint="$(jq -er '.full_fingerprint | select(length > 0)' <<<"$fingerprint")"
+}
 if [ -n "$activity" ]; then
     [ "$ready_rc" -eq 0 ] || undo
     poll_runs || undo
+    reason='base moved or head and base could not be confirmed after polling'
+    "$gate" behind --repo "$repo" --pr "$pr" | jq -e --arg head "$head" '.head == $head' >/dev/null || undo
     reason='post-promotion readback mismatch or unknown'
-    fingerprint="$("$gate" fingerprint --repo "$repo" --pr "$pr" --status-rules "$status_rules" --promotion-activity "$activity" 2>"$activity.notices")" || undo
-    full_fingerprint="$(jq -er '.full_fingerprint | select(length > 0)' <<<"$fingerprint")" || undo
-else
-    fingerprint="$("$gate" fingerprint --repo "$repo" --pr "$pr" --status-rules "$status_rules")" || undo
 fi
-if ! jq -e --arg fp "$gate_fingerprint" '.status == "fingerprint" and .fingerprint == $fp' <<<"$fingerprint" >/dev/null; then
-    undo
-fi
+read_fingerprint || undo
 # This read MUST follow the fingerprint, which deliberately excludes the head.
 scalars="$(read_scalars)" || undo
 jq -e --arg head "$head" '.state == "OPEN" and .isDraft == false and .headRefOid == $head' <<<"$scalars" >/dev/null || undo
@@ -382,9 +385,12 @@ verify_promoted_gate() {
         promoted_fail_cond="${cond:-exit $gate_rc}"
         return 1
     fi
-    if [ -n "$activity" ] && ! jq -e --arg full "$full_fingerprint" '.fingerprint == $full' <<<"$verdict" >/dev/null; then
-        promoted_fail_cond=content-moved
-        return 1
+    # A late notice must explain the entire change in this exact promoted snapshot.
+    if [ -n "$activity" ] && [ "$(jq -r .fingerprint <<<"$verdict")" != "$full_fingerprint" ]; then
+        if ! read_fingerprint || ! jq -e --arg full "$full_fingerprint" '.fingerprint == $full' <<<"$verdict" >/dev/null; then
+            promoted_fail_cond=content-moved
+            return 1
+        fi
     fi
     if [ -n "$out_file" ]; then
         printf '%s\n' "$verdict" >"$out_file"
@@ -412,5 +418,5 @@ fi
 if ! verify_promoted_gate ""; then
     abort_post_record_readiness "post-label promoted gate check failed ($promoted_fail_cond)"
 fi
-if [ -n "$activity" ]; then printf 'Expected activity: notices [%s], runs [%s]\n' "$(<"$activity.notices")" "$run_summary" >&2; fi
+if [ -n "$activity" ]; then printf 'Expected activity: notices [%s], runs [%s]\n' "$(jq -r '.notices | join(", ")' <<<"$fingerprint")" "$run_summary" >&2; fi
 printf 'Promoted and recorded %s#%s at %s\n' "$repo" "$pr" "$head"
