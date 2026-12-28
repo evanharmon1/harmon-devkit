@@ -3368,11 +3368,9 @@ that loops indefinitely:
    `types` inline or block list. GitHub reports only the event. This cannot
    prove the action or catch late registration. `review_requested` alone does not qualify.
    With notices, refuse a listed or unidentified required reviewer.
-   Before promotion save `.fingerprint` from
-   `readiness-gate.sh fingerprint --repo "$repo" --pr "$pr"` without the option.
-   Snapshot every head run ID and attempt for `pull_request`
-   and `pull_request_target`, plus review and top-level comment IDs separately.
-   Save the resolved table and ID arrays, then compare after the poll below.
+   Before promotion save `.fingerprint` from `readiness-gate.sh fingerprint --repo "$repo" --pr "$pr"`.
+   Snapshot every `pull_request` and `pull_request_target` head run ID and attempt,
+   plus review and top-level comment IDs separately. Compare after polling.
    `jq -n --argjson expected_activity "$table" --argjson review "$reviews" --argjson comment "$comments" '{expected_activity:$expected_activity,old:{review:$review,comment:$comment}}' >activity.json`
    `readiness-gate.sh fingerprint --repo "$repo" --pr "$pr" --promotion-activity activity.json`
    Match new Bot entries by numeric `actor_id`, surface and exact raw text.
@@ -3476,8 +3474,8 @@ that loops indefinitely:
    The following marker documents the command's internal record call; it is
    not a second caller-side step. `head` and `gate_fingerprint` come verbatim
    from the confirmed reads. `promoted_at` is captured before the writer
-   precheck, then passed unchanged to the real writer after remote
-   confirmation; it is not the confirmation time. With `support_dir` resolved
+   precheck. With an activity table the command takes it again after the
+   wait and uses that value for the write. With `support_dir` resolved
    physically, the command invokes:
 
    <!-- promotion-record-command -->

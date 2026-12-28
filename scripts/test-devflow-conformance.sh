@@ -2078,14 +2078,20 @@ for (const [name, edit, opts, pattern] of refused) {
   assert.equal(projected(governed(v3Table, v2)), undefined);
   assert.equal(projected(resolvePolicy(v3Table, { ...V3, mergeBasePolicyAbsent: true })), undefined);
   assert.throws(() => requireStageResolution(resolvePolicy(v3Table, V3)), /stage cannot operate/);
-  // Replaying a disclosed override checks authored conflicts against the repository.
-  const override = { run_id: "run-1", instruction: "require this reviewer", finders: [{ id: finder.id, gates: true }] };
-  const effective = resolvePolicy(v2Table, { runId: override.run_id, finderOverrides: override });
-  assert.equal(effective.stages.integration.finder[0].gates, true);
-  validateResolvedPolicy(JSON.parse(JSON.stringify(effective)));
-  effective.finder_repository[0].gates = true;
-  assert.throws(() => validateResolvedPolicy(effective), /finder that gates/);
-  console.log("  ✓ expected activity follows the governing policy and survives finder override replay");
+  // An override can introduce a conflict by changing either gates or the actor.
+  const override = (doc, fields) => resolvePolicy(doc, {
+    runId: "run-1", finderOverrides: { run_id: "run-1", instruction: "update reviewer", finders: [{ id: finder.id, ...fields }] },
+  });
+  assert.throws(() => override(v2Table, { gates: true }), /finder that gates/);
+  const other = { ...finder, gates: true, completion: { kind: "review", actor_id: 43 } };
+  const distinct = policy(v2, "integration", activity, other);
+  assert.throws(() => override(distinct, { completion: finder.completion }), /finder that gates/);
+  const retained = JSON.parse(JSON.stringify(override(distinct, { gates: false })));
+  validateResolvedPolicy(retained);
+  retained.finder_repository[0].completion.actor_id = notice.actor_id;
+  retained.stages.integration.finder[0].completion.actor_id = notice.actor_id;
+  assert.throws(() => validateResolvedPolicy(retained), /finder that gates/);
+  console.log("  ✓ expected activity refuses conflicting finder overrides and replays a valid override");
 }
 
 // The merge-base rule holds for v3 unchanged: the branch is validated under

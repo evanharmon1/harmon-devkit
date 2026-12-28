@@ -1555,6 +1555,7 @@ function applyFinderOverrides(resolved, override, runId) {
     byId.set(entry.id, merged);
   }
   stage.finder = [...byId.values()];
+  if (stage.expected_activity !== undefined) resolveExpectedActivity(stage.expected_activity, stage.finder);
   resolved.run_id = runId;
   resolved.finder_overrides = { ...structuredClone(override), instruction_sha256: instructionDigest(override.instruction) };
   return resolved;
@@ -1576,6 +1577,8 @@ function validateFinderDisclosure(policy) {
   if (disclosure !== undefined) {
     requireClosedStageTable(disclosure, ["run_id", "instruction", "instruction_sha256", "finders"], "finder_overrides");
     const { instruction_sha256, ...input } = disclosure;
+    // The override must not mask a conflict in the recorded repository settings.
+    if (stage.expected_activity !== undefined) resolveExpectedActivity(stage.expected_activity, baseline);
     applyFinderOverrides(replay, input, policy.run_id);
     if (instruction_sha256 !== replay.finder_overrides.instruction_sha256) {
       throw new PolicyError("finder_overrides.instruction_sha256 does not match the instruction");
@@ -1623,7 +1626,7 @@ function resolveExpectedActivity(table, finders = [], stage = "integration") {
   return { notices, workflows };
 }
 
-function resolveStages(doc, repositoryFinders) {
+function resolveStages(doc) {
   if (doc.expected_activity !== undefined) throw new PolicyError("expected_activity belongs under [stage.integration]");
   if (doc.stage !== undefined) {
     try {
@@ -1687,8 +1690,7 @@ function resolveStages(doc, repositoryFinders) {
       result[stage].review_trigger = resolveReviewTrigger(table?.review_trigger);
       if (entries !== undefined) result[stage].finder = entries;
       if (table?.expected_activity !== undefined) {
-        // Replay checks the authored settings. The gate checks effective finders after overrides.
-        result[stage].expected_activity = resolveExpectedActivity(table.expected_activity, repositoryFinders ?? entries);
+        result[stage].expected_activity = resolveExpectedActivity(table.expected_activity, entries);
       }
     }
   }
@@ -3388,9 +3390,9 @@ function resolveV2Core(doc, opts = {}) {
   // permitted variation is the bottom rung's spelling (BUILTIN_TIER_ORDER's
   // comment): the previous ladder, `local` at the bottom, is still accepted.
   requireAcceptedTierOrder(tierOrder);
-  const replay = opts[REPLAY] !== undefined;
+  const replay = opts[REPLAY] === true;
   const roles = resolveRoles(doc, profile, level, tierOrder, { replay, warnings: runWarnings });
-  const stages = resolveStages(doc, opts[REPLAY]?.finder_repository);
+  const stages = resolveStages(doc);
   const strategy = resolveStrategy(doc, requestedStrategy);
 
   // A present-but-wrong-typed tier_escalation (e.g. the string "true", a
@@ -4240,7 +4242,7 @@ export function validateResolvedPolicy(policy) {
       }
     }
   }
-  const checked = resolveV2WithSources(doc, { ...checkedOptions, [REPLAY]: policy });
+  const checked = resolveV2WithSources(doc, { ...checkedOptions, [REPLAY]: true });
   // Defaults in authored TOML must not silently repair an incomplete resolved
   // document: the retained execution fields must already be the full output.
   const fields = {

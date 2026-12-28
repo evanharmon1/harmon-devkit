@@ -299,7 +299,7 @@ block_activity() {
 activity= full_fingerprint=
 if jq -e '.expected_activity' "$gate_document" >/dev/null; then
     conflict=$(jq -r '.activity_conflict // empty' "$gate_document")
-    [ -z "$conflict" ] || block_activity "cannot exclude required finder $conflict from promotion notices"
+    [ -z "$conflict" ] || block_activity "required finder $conflict matches a listed notice actor or lacks completion.actor_id in [[stage.integration.finder]]"
     activity_base=$(jq -er '.activity_base | select(test("^[0-9a-fA-F]{40}$"))' "$gate_document") || block_activity 'cannot read activity base'
     paths=$(jq -r '.expected_activity.workflows[]' "$gate_document") || block_activity 'cannot read workflow paths'
     while IFS= read -r path; do
