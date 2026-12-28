@@ -156,9 +156,7 @@ In a repository whose `.devflow.toml` has no `[tier.matrix]`, a classified
 issue whose Tier the **derived rung would decide** resolves indeterminate
 (exit 3) and keeps its profile tier. That means no operator tier, no honored
 pin, no `tier:implementer:*` label and no chosen rigor. When one of those
-decides instead, it applies with exit 0; do not stop that run. This includes
-harmon-devkit until its template update to the release carrying
-harmon-init#1475. Disclose it; never guess a Tier.
+decides instead, it applies with exit 0; do not stop that run. Disclose it; never guess a Tier.
 
 **Under a schema v3 policy, rigor follows the issue's Risk as of the
 orchestration's start** (harmon-devkit#2262). When the orchestration starts,
@@ -195,9 +193,8 @@ Runs once per slate, after the session preflight and before
 [Planning](#planning), when an operator is present. The questions live in
 `assets/intake-questions.json`; `assets/intake.mjs` resolves their defaults from
 the policy and asks nothing itself. Run it from the conductor checkout and pass
-`--slate <slate-id>` once the id is chosen. When a run profile of the policy
-(`[run.*]`) governs the session, as in a fleet run, pass `--run <profile>` to
-every call but `resume`, and to the policy resolution.
+`--slate <slate-id>` once the id is chosen. For a named profile, pass
+`--run <profile>` or `--breadth <name>` to each new-session intake call.
 
 1. **Gate question.** Run `intake.mjs questions` and ask its `gate` question
    first, alone: use the defaults, same as the last slate, or customize. Show the
@@ -225,17 +222,18 @@ every call but `resume`, and to the policy resolution.
    before any lane is provisioned. Put the strings from
    `intake.mjs pins --answers <file>` in the genesis input's
    `plan.policy.operator_pins`, never typed by hand. Resolve the plan's policy
-   with the answered rigor and full-gate limits. When the card names an envelope,
-   pass it with `--breadth` for the slate's policy and also when resolving the
-   policy of every lane. The plan's policy cannot change after genesis
-   (harmon-devkit#1023), so an answer changed mid-slate is followed and disclosed
-   but not recorded in the plan.
+   with the answered rigor and full-gate limits. Before genesis, append the JSON
+   array from `intake.mjs args --answers <file>` to every `resolve` for the slate
+   and every lane. After genesis the plan holds the numbers. Use
+   `intake.mjs args --slate <id>` for every addition, replacement and fix.
+   Drop any duplicate `--run` pair from tier output. Stop on conflict.
 
 **Unattended.** With no operator present ask nothing. Record what the command
 says as answers with mode `unattended`; when it says nothing, use `--unattended`
 instead of `--answers`. Every other value comes from the policy.
 **Resumed.** For a slate that has a plan, print `intake.mjs resume --slate <id>`
 and ask nothing, also when it reports that the slate was never asked.
+Replay `intake.mjs args --slate <id>` on every resolution. Use the saved flags verbatim.
 
 The recorded answers govern the later steps, over the default a step names. They
 never skip a gate, a handoff-check condition or an approval § "Orchestrator
@@ -249,6 +247,7 @@ skipped, and the lane is still retired.
 | `session-end` | When dispatch from the ready set stops |
 | `rigor`, `rigor-exceptions` | Policy resolution for the slate and for the named issues |
 | `parallel-lanes`, `in-flight`, `refill-slots` | Every dispatch, and refilling a slot after a handoff |
+| `agent-runs` | The monitor's budget for agent runs per issue |
 | `full-gates-per-issue`, `full-gates-at-once` | The command for the full gate in each lane brief: its budget and its ceiling |
 | `implementer`, `challenger`, `reviewer` | Implementer selection and each role dispatch |
 | `review-bots`, `gating-bots` | Each run's `--finder-overrides`, and the handoff check |
@@ -375,13 +374,12 @@ Build and publish the plan in this order:
    `[breadth].max_parallel_agents` directly. Only when Foreman is the dispatcher
    is that working-lane cap intersected with `.foreman.toml`'s `max_parallel`; a
    configured Foreman limit never lowers an interactive run's cap.
-   An operator instruction naming only a lane count ("up to N parallel lanes")
-   sets the working-lane cap. Keep the profile's in-flight cap, raised to N
-   if N is larger, and announce both values. Limits above the profile's need an
-   envelope that has both; with none, the [session intake](#session-intake)
-   refuses them and names the envelopes that allow more. A lower limit is a pin
-   the orchestrator keeps itself; the plan's `parallel_cap` stays the policy's
-   value. Open tabs follow the in-flight
+   Breadth profiles are named defaults. `--breadth standard --max-in-flight 6`
+   keeps three lanes and six agent runs per issue. Any numeric answer fixes
+   lanes and issues in flight across live and retained lanes. Runs follow each
+   issue's rigor unless set by number, named breadth or run profile. Show
+   reader refusals unchanged.
+   Open tabs follow the in-flight
    set, including idle handed-off lanes, rather than the working set; a parked
    or blocked lane's pane may close under § Orchestrator autonomy contract.
 
@@ -1302,7 +1300,7 @@ table before their intended sections.
 | `{{full-gate-budget}}` | Resolved `[rounds.*].full_gate_runs` per-issue full-gate ceiling (or `unbounded`) |
 | `{{full-gate-command}}` | The command the lane starts its own full gate with, built by `lane-brief-values.mjs`: the gate runner of the checkout that provisions the lane and the record directory of the run, complete as printed; a profile that names no full gate gets a sentence that says so |
 | `{{post-budget-fix-gate}}` | Lighter gate of a fix round after a green full gate, once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
-| `{{max-agent-runs}}` | Selected breadth envelope |
+| `{{max-agent-runs}}` | The lane's profile (`breadth.max_agent_runs`) |
 | `{{max-parallel-agents}}` | Selected breadth envelope |
 | `{{max-in-flight}}` | Selected breadth max_in_flight, defaulting to max_parallel_agents for older profiles |
 | `{{strategy}}` | Trusted policy resolution |
@@ -1623,7 +1621,7 @@ always the tab/pane ID recorded when the orchestrator created the surface.
 | Delete a stale local branch, or unset a stale upstream | The remote branch is gone (live read) and, for a deletion, `assets/delete-merged-branch.sh` accepts it: the local tip is the merged PR's head or an ancestor of it; local only |
 | Add or remove `parked`, `blocked`, `merge-ready`, `stage:integration` | Its condition changed; the label transition table decides which; a `blocked` label links its reason; route `review-entry`, `review-clear`, `fix-round`, `park`, `unpark`, `promote`, `unpromote`, `block`, `unblock`, `resume` and `close` through `track-work/assets/lifecycle-labels.sh` without `--record-file`; `claim` restoration stays with `/claim` and `plan-revise.mjs reactivate` (see the paragraph that coordinates these labels) |
 | Reply in review threads with the adjudication; resolve settled threads | The finding is adjudicated and the reply carries the evidence; resolve only a thread the reviewer acknowledged or the agent answered last |
-| Re-run a CI job once | Flake policy: the failing file is untouched by the PR; record the re-run; the second sighting is filed, never re-run |
+| Re-run a CI job once | Only under the CI failure check and workflow safety check in `integrate` |
 | Post a Codex or Greptile trigger comment; post the stage ledger | The `/integrate` cadence calls for it on the current head |
 | Record a fence expansion | The file is inside the lane's repository and issue scope and no other live fence overlaps (§ File-scope fences) |
 | Release the slate lock | Every slate issue is `done` |
@@ -2272,6 +2270,7 @@ the issue or any delivery PR) and fires `unpromote` on gate failures;
 promoted PR; and `claim/assets/claim-transaction.sh --approve-review-pullback`
 fires `fix-round`.
 
+Before any re-run, apply the CI failure check in `integrate`.
 For a failure in a file the PR does not touch, permit one recorded re-run.
 On the second sighting, file and fix the flake; never re-run it again. Follow
 [AGENTS.md § Flake policy](https://github.com/evanharmon1/harmon-devkit/blob/main/AGENTS.md#flake-policy)

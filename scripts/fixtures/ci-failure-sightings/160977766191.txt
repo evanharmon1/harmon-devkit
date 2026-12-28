@@ -1,0 +1,6 @@
+2026-12-27T05:47:10.2949414Z ::group::test:gate-runner
+2026-12-27T05:47:10.3139160Z   PASS: a spent budget with a red gate is blocked in status and in the runner, and status always says how the last attempt ended
+2026-12-27T05:47:10.3140970Z TEST FAIL: timed out waiting for the third runner to look twice more
+2026-12-27T05:47:10.3142327Z ##[endgroup]
+2026-12-27T05:47:10.3143400Z task: "test:gate-runner" failed: exit status 1
+2026-12-27T05:51:24.5903683Z ##[error]The operation was canceled.

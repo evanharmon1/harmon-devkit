@@ -75,9 +75,7 @@ if (process.argv.length > 3) {
   process.exit(2)
 }
 const first = ['f', 'status', 'resume', 'exits']
-const queue = jobs === '1' ? names : [...first, ...names.filter(name => !first.includes(name))]
 const active = new Set()
-const completed = []
 // An interruption stops scheduling, fails the run and stops worker groups within
 // seconds. We remove their folders once writers stop. Detached probes run to
 // their own limits and can still write after the group is gone.
@@ -97,9 +95,41 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
 })
 
 const seconds = start => ((performance.now() - start) / 1000).toFixed(3) + 's'
-async function slot() {
-  while (!stopping && queue.length) {
-    const part = queue.shift()
+async function supervise(requested, runPart) {
+  const limit = process.env.DEVFLOW_GATE_WORKERS
+  const count = /^0*[1-9]\d*$/.test(limit) ? Math.min(requested, Number(limit)) : requested
+  const queue = count === 1 ? [...names] : [...first, ...names.filter(name => !first.includes(name))]
+  await Promise.all(Array.from({ length: count }, async () => {
+    while (!stopping && queue.length) await runPart(queue.shift())
+  }))
+}
+
+const originalLimit = process.env.DEVFLOW_GATE_WORKERS
+function setProbeLimit(limit) {
+  if (limit === undefined) delete process.env.DEVFLOW_GATE_WORKERS
+  else process.env.DEVFLOW_GATE_WORKERS = limit
+}
+// Each part yields once so every worker starts before the first part finishes.
+for (const [requested, limit, expected] of [[4, '2', 2], [4, '1', 1], [4, undefined, 4], [1, '2', 1], [3, '2x', 3]]) {
+  setProbeLimit(limit)
+  const launched = []
+  let open = 0, peak = 0
+  await supervise(requested, async part => {
+    launched.push(part)
+    open++
+    peak = Math.max(peak, open)
+    await Promise.resolve()
+    open--
+  })
+  assert.equal(peak, expected)
+  if (expected === 1) assert.deepEqual(launched, names)
+  assert.deepEqual(launched.sort(), [...names].sort())
+}
+setProbeLimit(originalLimit)
+
+const completed = []
+await supervise(Number(jobs),
+  async part => {
     const started = performance.now(), seen = [], output = []
     let root, since = started
     try {
@@ -139,9 +169,7 @@ async function slot() {
         process.exitCode = 1
       }
     }
-  }
-}
-await Promise.all(Array.from({ length: Number(jobs) }, slot))
+  })
 if (!process.exitCode) check(inventory.sort(), completed.sort())
 SUPERVISOR
 exec 2>&1

@@ -1,0 +1,6 @@
+2026-12-21T06:10:11.1271230Z ##[group]test:setup-remote
+2026-12-21T06:10:11.5239884Z   File "<stdin>", line 19, in <module>
+2026-12-21T06:10:11.5277667Z AssertionError: hook waited 1.90s instead of returning at the short deadline
+2026-12-21T06:10:11.5386008Z ##[endgroup]
+2026-12-21T06:30:51.4311999Z task: Failed to run task "ci:repo-guards": task: Failed to run task "test:suite": task: Failed to run task "test:setup-remote": exit status 1
+2026-12-21T06:30:51.4373829Z ##[error]Process completed with exit code 201.

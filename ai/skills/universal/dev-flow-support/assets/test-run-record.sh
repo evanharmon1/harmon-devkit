@@ -4803,6 +4803,38 @@ assert.deepEqual(lanePolicyProjection(plan, plan.lanes[0], recorded).disclosures
 NODE
 pass "a fresh run that starts from a recorded projection lists each operator pin once"
 
+# #2659: an omitted value, an explicit equal value and a changed value each have one row.
+acquire limits-lane alice --issues 337
+write_plan limits-lane 337:run-limits-lane
+node --input-type=module - "$asset_dir" "$state/slates/limits-lane/plan.json" "$tmp/limits-policy.json" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+const [assets, file, output] = process.argv.slice(2)
+process.argv[1] = file
+const { chainDigest, planPolicy } = await import(join(assets, 'run-record.mjs'))
+const { resolvePolicy, readBranchPolicy } = await import(join(assets, 'devflow-policy.mjs'))
+// Extra explicit equality at replay must not turn a profile pin into an operator disclosure.
+const policy = resolvePolicy(readBranchPolicy(join(assets, '../../../../../.devflow.toml')), { breadth: 'standard', lanes: 3, maxInFlight: 6, maxAgentRuns: 6 })
+writeFileSync(output, JSON.stringify(policy))
+const document = JSON.parse(readFileSync(file))
+const revision = document.revisions[0]
+revision.plan.policy = planPolicy(policy, { operatorPins: [
+  'intake parallel-lanes = {"answer":3,"default":3,"source":"operator"}',
+  'intake in-flight = {"answer":6,"default":3,"source":"operator"}',
+  'intake agent-runs = {"answer":6,"default":6,"source":"profile"}'] })
+revision.plan.dispatcher.parallel_cap = 3
+revision.digest = chainDigest({ seq: revision.seq, plan: revision.plan, at: revision.at, reason: revision.reason }, revision.prev_digest)
+writeFileSync(file, JSON.stringify(document))
+NODE
+(cd "$repo" && node "$writer" lane-init --slate limits-lane --session alice \
+    --owner-token "$(token_for limits-lane)" --lane l337 --policy "$tmp/limits-policy.json" --at 2026-01-01T00:00:00Z) >/dev/null
+bash "$asset_dir/render-dev-flow.sh" policy-disclosure --record "$state/runs/run-limits-lane" >"$tmp/limits.md"
+for row in 'parallel-lanes 3 (default 3, source operator)' 'in-flight 6 (default 3, source operator)' 'agent-runs 6 (default 6, source profile)'; do
+    [ "$(grep -Fc -- "- session limit: $row" "$tmp/limits.md")" -eq 1 ] || fail "missing or repeated $row: $(cat "$tmp/limits.md")"
+done
+if grep -qF 'operator pin: intake' "$tmp/limits.md"; then fail "the disclosure repeats a sourced pin"; fi
+pass "the three session limits disclose their defaults and sources once"
+
 # A fresh retained run must be usable by confidence-stage consumers immediately.
 acquire retained-lane alice --issues 334
 PLAN_REVIEWER_TIER=economy write_plan retained-lane 334:run-retained-old
