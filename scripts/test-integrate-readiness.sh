@@ -1671,7 +1671,7 @@ assert_gate 0 pass ready
 ! compgen -G "${record_dir}/passes/integration-*.json" >/dev/null ||
     fail "checker-only test accidentally supplied an integrator pass"
 
-echo "==> #1532: only the resolved table can excuse accepted IDs on the checker-only path"
+echo "==> #1532: checker-only promoted checks use only the run's declared notices"
 tail -1 <<<"$gate_out" | jq -e 'has("expected_activity") | not' >/dev/null || fail "unexpected opt-in"
 declare_notice() {
     jq --argjson actor "$1" '.stages.integration.expected_activity =
@@ -1690,15 +1690,14 @@ assert_gate 0 pass ready
 jq '.isDraft=false' "$fixtures/pr-view.json" >"$fixtures/non-draft"
 mv "$fixtures/non-draft" "$fixtures/pr-view.json"
 jq -cn '[[{id:88,user:{id:55,type:"Bot",login:"trial"},body:"Trial ended.",state:"COMMENTED"}]]' >"$fixtures/reviews.pages.json"
-accepted="$fixtures/accepted.json"
-printf '%s\n' '{"accepted":{"review":[88],"comment":[]}}' >"$accepted"
-checker_mode=promoted run_checker_gate --promotion-activity "$accepted"
-assert_gate 0 pass promoted
 checker_mode=promoted run_checker_gate
-assert_gate 2 indeterminate checker-fast-path-unavailable
-declare_notice 56
-jq -cn '{accepted:{review:[88],comment:[]},expected_activity:{notices:[{actor_id:55,surface:"review",body:"Trial ended."}]}}' >"$accepted"
+assert_gate 0 pass promoted
+accepted="$fixtures/accepted.json"
+jq -cn '{expected_activity:{notices:[{actor_id:55,surface:"review",body:"Trial ended."}]}}' >"$accepted"
 checker_mode=promoted run_checker_gate --promotion-activity "$accepted"
+[ "$gate_rc" -ne 0 ] && grep -q 'Usage:' <<<"$gate_out" || fail "promoted accepted policy input"
+declare_notice 56
+checker_mode=promoted run_checker_gate
 assert_gate 2 indeterminate checker-fast-path-unavailable
 write_checker_defaults
 
@@ -7166,10 +7165,22 @@ gate_flags="$(printf '%s\n' "$gate_usage" |
     awk '/^Usage:/{inblock=1; next} inblock && /^[[:space:]]*$/{exit} inblock' |
     grep -oE -- '--[a-z][a-z-]*' | sort -u)"
 [ -n "$gate_flags" ] || fail "could not extract any flag from the gate's usage text"
+grep -qxF -- '--promotion-activity' <<<"$gate_flags" || fail "usage omits --promotion-activity"
 while IFS= read -r gate_flag; do
     [ -n "$gate_flag" ] || continue
     case "$gate_flag" in
     --help) continue ;;
+    --promotion-activity)
+        # Only fingerprint may accept the caller's notice baseline.
+        write_defaults
+        jq -cn '{expected_activity:{notices:[],workflows:[]},old:{review:[],comment:[]}}' >"$fixtures/activity.json"
+        gate_probe="$("$gate" fingerprint --repo example/repo --pr 493 --status-rules '[]' "$gate_flag" "$fixtures/activity.json")" ||
+            fail "fingerprint rejected $gate_flag"
+        jq -e '.status == "fingerprint" and (.fingerprint | length == 64) and
+            .fingerprint == .full_fingerprint and (has("accepted") | not)' <<<"$gate_probe" >/dev/null ||
+            fail "unexpected promotion fingerprint output: $gate_probe"
+        continue
+        ;;
     esac
     # Unlike the checker's probe, this one has to supply every REQUIRED flag
     # first: the gate prints usage for a missing one, so a bare probe reports

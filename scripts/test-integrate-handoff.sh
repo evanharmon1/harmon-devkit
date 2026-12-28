@@ -34,6 +34,7 @@ const parts = {
   cycle: ['a result with a real recorded'],
   status: ['a declared status rewrite holds through'],
   notices: ['promotion accepts only new exact bot'],
+  watch: ['checker-only promotion survives two later plain'],
   runs: ['promotion waits for every declared workflow'],
   f: ['command timeouts retry without recording progress;', 'timeout kills a sleep grandchild and',
     'interrupts sent to the driver PID', 'the watchdog kills gated writers after', 'the driver stops the reported group',
@@ -64,7 +65,7 @@ const parts = {
     'R3 Finding 6 preserves unresolved catch-up', '#1405 noncanonical owned current and retained'],
 }
 const inventory = Object.values(parts).flat()
-assert.equal(inventory.length, 57)
+assert.equal(inventory.length, 58)
 assert.equal(new Set(inventory).size, inventory.length)
 const check = (expected, actual) => assert.deepEqual(actual, expected)
 const [a, b] = inventory
@@ -282,7 +283,7 @@ if (a[0] === 'pr' && a[1] === 'ready') {
     d.pr.isDraft = isUndo
     if (!isUndo && d.activity) {
       const { comments, reviews, inline } = d.activity
-      d.comments[d.pr.number] = comments || []
+      if (comments) d.comments[d.pr.number] = comments
       d.reviews = reviews || []
       d.inline = inline || []
     }
@@ -357,7 +358,8 @@ if (/^pulls\/[0-9]+\/reviews$/.test(path)) {
 }
 if (/^pulls\/[0-9]+\/comments$/.test(path)) page(d.inline || [])
 if (['contents/.github/workflows/ready.yml', 'contents/.github/workflows/other.yml'].includes(path)) {
-  if (!endpoint.endsWith('?ref=' + d.pr.baseRefOid)) die(1, 'workflow read off base')
+  if (!d.pr.isDraft || !endpoint.endsWith('?ref=' + d.pr.baseRefOid)) die(1, 'workflow read too late or off base')
+  if (d.activity.missing === path) die(1, 'HTTP 404')
   out({ content: Buffer.from(d.activity.workflow ?? '  pull_request:\n    types: [opened, ready_for_review]').toString('base64') })
 }
 if ((m = /^issues\/comments\/([0-9]+)\/reactions$/.exec(path))) page((d.reactions || {})[m[1]] || [])
@@ -426,12 +428,13 @@ if ((m = /^actions\/runs\/([0-9]+)$/.exec(path))) {
 if (/^actions\/runs$/.test(path)) {
   const headSha = new URLSearchParams(endpoint.split('?')[1] || '').get('head_sha') || d.pr.headRefOid
   if (d.activity) {
-    if (!slurp || !a.includes('--paginate') || headSha !== d.pr.headRefOid) die(1, 'incomplete run request')
+    if (!slurp || !a.includes('--paginate') || headSha !== (d.activity.move || d.pr.headRefOid)) die(1, 'incomplete run request')
     const { samples = [[]], before = [] } = d.activity
     const ticks = Number(fs.readFileSync(file + '.clock', 'utf8'))
     const runs = ticks === 0 ? before : samples[Math.min(ticks / 10 - 1, samples.length - 1)]
     if (d.activity.failBaseline && d.pr.isDraft && d.baseline === 2) die(1, 'lost baseline')
     if (d.activity.overdue && ticks === 30) fs.writeFileSync(file + '.clock', '301')
+    if (d.activity.move && ticks === 20) { d.pr.headRefOid = d.pr.baseRefOid; save() }
     if (!runs) die(1, 'cannot list workflow runs')
     if (d.pr.isDraft) {
       d.baseline = (d.baseline || 0) + 1
@@ -912,6 +915,19 @@ assert.equal(y.writeCount('ready'), 0)
 console.log('PASS: a result with a real recorded Codex cycle is receipted through --codex-state and reaches progress')
 }
 
+function promotionClock(fx) {
+  const bin = join(tmp, 'clock')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'date'), `#!/bin/sh
+if [ "$1" = +%s ]; then cat "$HANDOFF_GH_DB.clock"; else exec date-real "$@"; fi
+`.replace('date-real', fx.sh('sh', ['-c', 'command -v date'])), { mode: 0o755 })
+  writeFileSync(join(bin, 'sleep'), `#!/bin/sh
+[ "$1" = 10 ] || exit 1
+echo "$(( $(cat "$HANDOFF_GH_DB.clock") + $1 ))" >"$HANDOFF_GH_DB.clock"
+`, { mode: 0o755 })
+  return bin
+}
+
 if (part === 'notices' || part === 'runs') {
   const fx = fixture()
   const result = fx.result('collection-clean-stable-head')
@@ -926,15 +942,7 @@ if (part === 'notices' || part === 'runs') {
   const notices = ['review', 'comment'].map(surface => ({ actor_id: bot.id, surface, body }))
   const table = { workflows: [workflow], notices }
   const clock = fx.env.HANDOFF_GH_DB + '.clock'
-  const bin = join(tmp, 'clock')
-  mkdirSync(bin)
-  writeFileSync(join(bin, 'date'), `#!/bin/sh
-if [ "$1" = +%s ]; then cat "$HANDOFF_GH_DB.clock"; else exec date-real "$@"; fi
-`.replace('date-real', fx.sh('sh', ['-c', 'command -v date'])), { mode: 0o755 })
-  writeFileSync(join(bin, 'sleep'), `#!/bin/sh
-[ "$1" = 10 ] || exit 1
-echo "$(( $(cat "$HANDOFF_GH_DB.clock") + $1 ))" >"$HANDOFF_GH_DB.clock"
-`, { mode: 0o755 })
+  const bin = promotionClock(fx)
   const original = fx.github()
   const state = join(fx.repo, '.git/dev-flow-v2')
   const saved = join(tmp, 'before-promotion')
@@ -953,10 +961,13 @@ echo "$(( $(cat "$HANDOFF_GH_DB.clock") + $1 ))" >"$HANDOFF_GH_DB.clock"
     { cwd: fx.repo, env: { ...fx.env, PATH: bin + ':' + fx.env.PATH, ...env }, encoding: 'utf8' })
     assert.equal(r.status, expected, name + '\n' + r.stdout + r.stderr)
     assert.equal(fx.writeCount('ready') - ready, expected === 16 ? 0 : 1, name)
-    assert.equal(fx.writeCount('ready-undo') - undo, expected === 13 ? 1 : 0, name)
-    assert.equal(fx.github().pr.isDraft, [13, 16].includes(expected), name)
+    assert.equal(fx.writeCount('ready-undo') - undo, [13, 15].includes(expected) ? 1 : 0, name)
+    assert.equal(fx.github().pr.isDraft, [13, 15, 16].includes(expected), name)
     if (expected === 11) assert.match(r.stderr, /content-moved.*readiness withdrawn/)
-    return { calls: fx.calls().slice(start), seconds: Number(readFileSync(clock, 'utf8')) }
+    const calls = fx.calls().slice(start)
+    assert.equal(calls.filter(c => c.startsWith('pr ready --undo')).length, [13, 14, 15].includes(expected) ? 1 : 0, name)
+    assert.equal(r.stderr.includes('Expected activity:'), expected === 0 && !!expected_activity, name)
+    return { calls, seconds: Number(readFileSync(clock, 'utf8')), stderr: r.stderr }
   }
   if (part === 'notices') {
     const human = { ...comment, user: { ...bot, type: 'User' } }
@@ -966,37 +977,58 @@ echo "$(( $(cat "$HANDOFF_GH_DB.clock") + $1 ))" >"$HANDOFF_GH_DB.clock"
     promote('person at comparison', { reviews: [review], comments: [human] }, 13)
     promote('other bot', { comments: [{ ...comment, user: { ...bot, id: 99 } }] }, 13)
     for (const state of ['APPROVED', 'CHANGES_REQUESTED']) promote(state, { reviews: [{ ...review, state }] }, 13)
+    // The review is excused, but the inline surface is always hashed in full.
     promote('inline comment', { reviews: [review], inline: [{ ...comment, pull_request_review_id: 55 }] }, 13)
     promote('edited comment', { comments: [{ ...comment, updated_at: '2026-01-02T00:00:00Z' }] }, 13)
     promote('wrong surface', { comments: [comment] }, 13, { workflows: [], notices: [notices[0]] })
     promote('head moved', {}, 13, table, { STUB_GH_READY_MISMATCH: fx.base })
+    const moved = promote('head moved during wait', { move: fx.head }, 13)
+    assert.equal(moved.seconds, 30)
+    const lost = promote('failed ready after mutation', {}, 15, table, { STUB_GH_FAIL: 'after:ready' })
+    assert.equal(lost.seconds, 0)
+    assert.equal(lost.calls.filter(c => c.includes('actions/runs?')).length, 3)
+    promote('failed undo', { comments: [human] }, 14, table, { STUB_GH_FAIL: 'before:ready-undo' })
     const plain = promote('no table', {}, 0, null)
     assert.equal(plain.seconds, 0)
     assert.deepEqual(['actions/runs?', '/reviews', '/issues/' + fx.PR + '/comments'].map(key =>
       plain.calls.filter(call => call.includes(key)).length), [6, 7, 7], plain.calls.join('\n'))
     const accepted = promote('new notices', { reviews: [review], comments: [comment] }, 0, { notices, workflows: [] })
     assert.equal(accepted.seconds, 30)
+    assert.match(accepted.stderr, /Expected activity: notices \[review 55, comment 65\], runs \[\]/)
     console.log('PASS: promotion accepts only new exact bot notices and watches the full digest')
   } else {
     const run = { id: 1, run_attempt: 1, head_sha: fx.head, path: workflow, event: 'pull_request', status: 'completed', conclusion: 'success' }
     const pending = { ...run, status: 'in_progress', conclusion: null }
     const unexpected = { ...run, id: 101, path: '.github/workflows/other.yml' }
     const first = Array.from({ length: 100 }, (_, i) => ({ ...run, id: i + 1, event: 'push' }))
-    promote('unlisted on page two', { samples: [[...first, unexpected]] }, 13)
+    const missing = promote('unused second path missing', { missing: 'contents/' + unexpected.path }, 16,
+      { workflows: [workflow, unexpected.path], notices: [] })
+    assert.ok(missing.stderr.includes(unexpected.path))
+    const wrong = promote('comment is no declaration', { workflow: '# types: [ready_for_review]\ntypes: [opened] # ready_for_review\nname: ready_for_review' }, 16)
+    assert.ok(wrong.stderr.includes(workflow))
+    const retry = promote('failed sample between pending and green', { samples: [[pending], null, null, [run]] }, 0)
+    assert.equal(retry.seconds, 40)
+    assert.match(retry.stderr, /Expected activity: notices \[\], runs \[\.github\/workflows\/ready.yml 1\]/)
+    const unlisted = promote('unlisted on page two', { samples: [[...first, unexpected]] }, 13)
+    assert.ok(unlisted.stderr.includes('unlisted workflow ' + unexpected.path))
     promote('unlisted on notice-only policy', { samples: [[run]] }, 13, { workflows: [], notices })
-    promote('rerun', { before: [run], samples: [[{ ...run, run_attempt: 2 }]] }, 13)
-    promote('vanished pending run', { samples: [[pending], []] }, 13)
-    promote('list failed', { samples: [null] }, 13)
+    assert.match(promote('rerun', { before: [run], samples: [[{ ...run, run_attempt: 2 }]] }, 13).stderr, /vanished or restarted/)
+    assert.match(promote('vanished pending run', { samples: [[pending], null, []] }, 13).stderr, /vanished or restarted/)
+    assert.match(promote('list failed', { samples: [[run], [run], null] }, 13).stderr, /no complete run list before deadline/)
     promote('baseline read failed', { failBaseline: true }, 16)
     promote('overdue read', { samples: [[run]], overdue: true }, 13)
-    promote('wrong entry', { workflow: '# types: [ready_for_review]\nname: ready_for_review', samples: [[run]] }, 13)
+    promote('unrelated block list', { workflow: 'types:\n  - opened\n  # - ready_for_review\npaths:\n  - ready_for_review' }, 16)
+    promote('quoted inline list', { workflow: 'types: [opened, "ready_for_review"] # note' }, 0)
+    promote('quoted block list', { workflow: "types:\n  - opened\n  - 'ready_for_review' # note" }, 0)
     for (const conclusion of ['failure', 'cancelled', 'neutral']) {
-      promote(conclusion, { samples: [[{ ...run, conclusion }, { ...run, id: 2 }]] }, 13)
+      const failed = promote(conclusion, { samples: [[{ ...run, conclusion }, { ...run, id: 2 }]] }, 13)
+      assert.ok(failed.stderr.includes(workflow + ' ended with ' + conclusion))
     }
     const timeout = promote('timeout', { samples: [[pending]] }, 13)
     assert.equal(timeout.seconds, 290)
+    assert.match(timeout.stderr, /runs still going at deadline/)
     const skipped = { ...run, event: 'pull_request_target', conclusion: 'skipped' }
-    promote('skipped on page two', { samples: [[...first, { ...skipped, id: 101 }]] }, 0)
+    promote('skipped on page two', { workflow: 'types:\n  - ready_for_review', samples: [[...first, { ...skipped, id: 101 }]] }, 0)
     const accepted = promote('pending then green', { samples: [[pending], [pending], [pending], [run]] }, 0, { notices: [], workflows: [workflow] })
     assert.equal(accepted.seconds, 40)
     assert.equal(accepted.calls.filter(c => c.includes('contents/' + workflow)).length, 1)
@@ -2034,6 +2066,35 @@ const addBehindCatchup = (fx, { touch = 'other.txt', content = 'base update\n', 
     }]
   })
   return { baseTip, catchupSha }
+}
+
+if (part === 'watch') {
+  const fx = fixture({ policy: shipToml })
+  const { stateFile } = setupCodexClean(fx)
+  const policyFile = join(fx.dir, 'policy.json')
+  const policy = read(policyFile)
+  const notice = { actor_id: 165735046, surface: 'review', body: 'Trial ended.' }
+  policy.stages.integration.expected_activity = { workflows: [], notices: [notice] }
+  put(policyFile, policy)
+  fx.edit(d => { d.activity = { reviews: [{ id: 55, state: 'COMMENTED', body: notice.body, submitted_at: d.now,
+    user: { id: notice.actor_id, login: 'greptile[bot]', type: 'Bot' } }] } })
+  writeFileSync(fx.env.HANDOFF_GH_DB + '.clock', '0')
+  expect(fx.drive(null, ['--promote', '--codex-state', stateFile, '--codex-repo-dir', fx.repo],
+    { PATH: promotionClock(fx) + ':' + fx.env.PATH }), 20, 'handoff-complete', 'checker-only promotion with notice')
+  const check = () => spawnSync('bash', [join(integrate, 'readiness-gate.sh'), 'promoted', '--repo', 'example/repo',
+    '--pr', String(fx.PR), '--head', fx.head, '--record', fx.dir, '--integration-cap', String(policy.rounds.integration),
+    '--remediation-cap', String(policy.rounds.remediation), '--codex-recheck', stateFile, '--codex-repo-dir', fx.repo],
+  { cwd: fx.repo, env: fx.env, encoding: 'utf8' })
+  for (let i = 0; i < 2; i++) {
+    const live = check()
+    assert.equal(live.status, 0, live.stdout + live.stderr)
+    assert.equal(JSON.parse(live.stdout).fingerprint, fx.activity())
+  }
+  fx.edit(d => { d.reviews[0].body += ' Stop the migration.' })
+  const changed = check()
+  assert.equal(changed.status, 2)
+  assert.equal(JSON.parse(changed.stdout).condition, 'checker-fast-path-unavailable')
+  console.log('PASS: checker-only promotion survives two later plain checks and rejects added text')
 }
 
 if (part === 'promotion') {

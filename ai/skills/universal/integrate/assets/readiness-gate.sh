@@ -40,8 +40,6 @@
 # gate attached — it is the post-promotion read the caller compares against
 # `check`'s value. `--status-rules JSON`, the `status_rules` of that verdict,
 # makes it use the same list and read none (harmon-devkit#1787).
-# promote.sh supplies --promotion-activity FILE with pre-ready IDs for
-# fingerprint and accepted IDs only for the immediate promoted checks.
 #
 # Exit codes:
 #   0  pass — every condition held; fingerprint and cycle_evidence are on stdout
@@ -185,7 +183,7 @@ Usage:
       [--integrator-result FILE] [--codex-recheck STATE_FILE] [--codex-repo-dir DIR]
       [--allow-edited-root ID]...
   readiness-gate.sh checks --repo OWNER/REPO --pr N --head SHA
-  readiness-gate.sh fingerprint --repo OWNER/REPO --pr N
+  readiness-gate.sh fingerprint --repo OWNER/REPO --pr N [--promotion-activity FILE]
   readiness-gate.sh behind --repo OWNER/REPO --pr N
 
 The checks command never authorizes promotion. It classifies
@@ -359,14 +357,9 @@ while [ "$#" -gt 0 ]; do
         --remediation-cap) remediation_cap=$2 ;;
         --codex-recheck) codex_recheck_state=$2 ;;
         --codex-repo-dir) codex_repo_dir=$2 ;;
-        --promotion-activity)
-            [[ $command_name == fingerprint || $command_name == promoted ]] || usage
-            promotion_activity=$2
-            ;;
-        --status-rules)
-            # A caller may name the list only where nothing is judged by it.
+        --promotion-activity | --status-rules)
             [ "$command_name" = fingerprint ] && [ -n "$2" ] || usage
-            status_rules_arg=$2
+            if [ "$1" = --status-rules ]; then status_rules_arg=$2; else promotion_activity=$2; fi
             ;;
         --allow-edited-root)
             grep -Eq '^[1-9][0-9]*$' <<<"$2" ||
@@ -887,30 +880,21 @@ load_status_rules() {
     esac
 }
 
-# Only raw new notices from ready_for_review, before status-span projection.
-# A deciding gate rechecks accepted IDs against its own resolved policy.
 filter_notices() {
-    filtered="$(printf '%s\n' "$fp_reviews" "$fp_top" "$fp_inline" | jq -cs \
-        --slurpfile input "$promotion_activity" --argjson policy "$activity_fields" --arg mode "$command_name" '
-      $input[0] as $doc | .[2] as $inline |
-      (if $mode == "fingerprint" then $doc else $policy end) as $rules |
-      def partition($surface):
+    filtered="$(printf '%s\n' "$1" "$fp_reviews" "$fp_top" | jq -cs '
+      .[0] as $doc | def partition($surface):
         (add // []) | map(. as $item | .id as $id |
           if ($id | type == "number") and .user.type == "Bot" and
-            (if $mode == "fingerprint" then ($doc.old[$surface] | index($id) == null)
-             else ($doc.accepted[$surface] | index($id) != null) end) and
-            any($rules.expected_activity.notices[]; .surface == $surface and
-              .actor_id == $item.user.id and .body == $item.body) and
-            (if $surface == "review" then .state == "COMMENTED" and
-              all($inline[][]; .pull_request_review_id != $id)
-             else (.created_at | type == "string" and length > 0) and .created_at == .updated_at end)
-          then {accepted:$id} else {keep:.} end) |
-        {pages:[map(.keep // empty)], ids:map(.accepted // empty)};
-      (.[0] | partition("review")) as $r | (.[1] | partition("comment")) as $c |
-      {reviews:$r.pages, top:$c.pages, accepted:{review:$r.ids,comment:$c.ids}}')" ||
+             (($doc.old[$surface] // []) | index($id) == null) and
+             any($doc.expected_activity.notices[]; .surface == $surface and
+                 .actor_id == $item.user.id and .body == $item.body) and
+             (if $surface == "review" then .state == "COMMENTED" else
+               (.created_at | type == "string" and length > 0) and .created_at == .updated_at end)
+          then {notice:"\($surface) \($id)"} else {keep:.} end);
+      [(.[1] | partition("review")), (.[2] | partition("comment"))]')" ||
         indeterminate malformed-data "cannot classify promotion notices"
-    kept_reviews="$(jq -c .reviews <<<"$filtered")"
-    kept_top="$(jq -c .top <<<"$filtered")"
+    kept_reviews="$(jq -c '[.[0] | map(.keep // empty)]' <<<"$filtered")"
+    kept_top="$(jq -c '[.[1] | map(.keep // empty)]' <<<"$filtered")"
 }
 
 compute_fingerprint() {
@@ -1071,13 +1055,15 @@ if [ "$command_name" = fingerprint ]; then
     fetch_fingerprint_surfaces
     compute_fingerprint
     if [ -n "$promotion_activity" ]; then
-        filter_notices
-        activity_fields="$(jq -c --arg full "$fingerprint" '{accepted,full_fingerprint:$full}' <<<"$filtered")"
+        baseline=$(jq -cse 'select(length == 1) | .[0] | select([.old.review,.old.comment] | all(type == "array"))' "$promotion_activity") || usage
+        filter_notices "$baseline"
+        jq -r '[.[][] | .notice // empty] | join(", ")' <<<"$filtered" >&2
+        activity_fields="$(jq -cn --arg full "$fingerprint" '{full_fingerprint:$full}')"
         fp_reviews=$kept_reviews fp_top=$kept_top
         compute_fingerprint
     fi
-    jq -cn --arg fingerprint "$fingerprint" --argjson extra "$activity_fields" \
-        '{status:"fingerprint",fingerprint:$fingerprint} + $extra'
+    jq -cn --arg fingerprint "$fingerprint" \
+        --argjson extra "$activity_fields" '{status:"fingerprint",fingerprint:$fingerprint} + $extra'
     exit 0
 fi
 
@@ -1902,8 +1888,8 @@ if [ -z "$integrator_result" ]; then
     # Closed allowlist: do not parse finding prose or exempt the caller.
     # Empty review bodies carry no prose; every top-level comment counts.
     kept_top=$fp_top kept_reviews=$fp_reviews
-    if [ -n "$promotion_activity" ] && jq -e '.expected_activity and (.activity_conflict == null)' <<<"$activity_fields" >/dev/null; then
-        filter_notices
+    if [ "$command_name" = promoted ] && jq -e '.expected_activity and (.activity_conflict == null)' <<<"$activity_fields" >/dev/null; then
+        filter_notices "$activity_fields"
     fi
     non_codex_findings="$(jq -cn --argjson top "$kept_top" --argjson reviews "$kept_reviews" \
         --argjson bot "$codex_actor_id" '

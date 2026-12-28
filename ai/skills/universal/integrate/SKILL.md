@@ -3362,29 +3362,27 @@ that loops indefinitely:
    the automation rather than promoting speculatively.
 
    **Expected activity in the post-promotion compare.** Without
-   `[stage.integration.expected_activity]` nothing changes. With it, use the
-   run's resolved `policy.json`. For a hand-run AGENTS.md gate use the same
-   base policy and `gh-ro.sh` with `--paginate --slurp` for lists. Immediately
-   before promotion snapshot all head run IDs and attempts for `pull_request`
-   and `pull_request_target`. With `notices`, also snapshot review and top-level
-   comment IDs separately. Refuse an unresolved required reviewer identity or
-   a listed required reviewer before promotion.
-   Only a new entry by a Bot matching a notice's numeric `actor_id`, surface and
-   entire raw body qualifies. Require a COMMENTED review without inline comments
-   or a comment with equal creation and update times. Never list findings or
-   verdicts. Keep all other activity, threads, title, body and head checks.
-   Poll every 10s through a sample at or after 30s, within 300s including reads.
-   Reject retries, missing runs and unlisted new paths. Require every new run
-   to complete with success or skipped. Check each listed path seen against
-   the base file for `ready_for_review` in an uncommented `types: [...]` line.
-   This catches wrong entries. GitHub reports the event only, so it cannot
-   prove the action or rule out runs first visible after the last sample.
-   Compare with only qualifying notices removed, then recheck the head.
-   On failure undo once and confirm draft. Record what was excused by hand.
-   Both immediate promoted checks must match the full post-promotion digest
-   including notices. A mismatch after recording withdraws readiness.
+   `[stage.integration.expected_activity]` nothing changes. For a hand-run
+   AGENTS.md gate use the same base policy and `gh-ro.sh --paginate --slurp`.
+   Check every listed workflow at the base for `ready_for_review` in a
+   `types` inline or block list. GitHub reports only the event. This cannot
+   prove the action or catch late registration. `review_requested` alone does not qualify.
+   With notices, refuse a listed or unidentified required reviewer.
+   Before promotion snapshot every head run ID and attempt for `pull_request`
+   and `pull_request_target`, plus review and top-level comment IDs separately.
+   Save the resolved table and ID arrays, then compare after the poll below.
+   `jq -n --argjson expected_activity "$table" --argjson review "$reviews" --argjson comment "$comments" '{expected_activity:$expected_activity,old:{review:$review,comment:$comment}}' >activity.json`
+   `readiness-gate.sh fingerprint --repo "$repo" --pr "$pr" --status-rules "$status_rules" --promotion-activity activity.json`
+   Only new Bot entries matching numeric `actor_id`, surface and whole raw text
+   qualify. Require COMMENTED reviews or comments with equal creation and update
+   times. Never list findings or verdicts. Inline comments and threads always count.
+   Poll every 10s for a complete sample at or after 30s and before 300s including
+   reads. Skip unreadable samples. Reject retries, vanished runs and unlisted paths.
+   Require success or skipped for every new run. Record excused IDs and paths.
+   On failure undo once and confirm draft. Both immediate promoted checks must
+   match the full digest. Later checker-only checks recognize exact notices
+   from the run's own policy. A mismatch after recording withdraws readiness.
 
-   Run the sibling command in the background or under a supervisor.
    Use the same resolved gate inputs and the run's existing owner identity:
 
    ```sh
@@ -3430,8 +3428,8 @@ that loops indefinitely:
    promotion to reconciliation, or exit 12 routes a recorded promotion to `promoted`.
 
    The command runs check → promotion precheck → ready (exactly once) → scalar
-   read → fingerprint → head re-read → record. Both scalar reads require an
-   open PR, the expected head and `isDraft == false`; the fingerprint must be
+   read → poll if configured → fingerprint → head re-read → record. Both reads
+   require the expected open, non-draft head. The filtered fingerprint must be
    identical to the passing gate's.
    The head re-read follows the fingerprint because the hash excludes the head.
    The command will re-read the content fingerprint using
