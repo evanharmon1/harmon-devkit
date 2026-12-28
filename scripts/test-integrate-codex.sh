@@ -10236,6 +10236,39 @@ done
 # in the procedure is pinned ahead of the watch and the dispatch.
 echo "==> /integrate resolves the review order before its checks watch, for each value"
 integrate_md="$repo_root/ai/skills/universal/integrate/SKILL.md"
+python3 - "$integrate_md" "$test_tmp" <<'PYEFFORT'
+import os, re, subprocess, sys
+from pathlib import Path
+
+skill, tmp = map(Path, sys.argv[1:])
+block, = (b for b in re.findall(r"^ *```sh\n(.*?)^ *```$", skill.read_text(), re.M | re.S)
+          if "codex -a never exec -s read-only" in b)
+work = tmp / "snapshot"
+work.mkdir()
+(work / "brief").touch()
+for key, value in {"checkout": "my checkout", "operator-chosen-model": "model",
+                   "effort": "low", "result-file": "result", "snapshot-brief-file": "brief",
+                   "stderr-file": "banner"}.items():
+    block = block.replace(f"<{key}>", value)
+stub = work / "codex"
+stub.write_text("""#!/bin/sh
+printf '%s\\n' "$@" >> args
+if [ "$*" = 'exec --help' ]; then echo "$HELP"; exit 0; fi
+echo 'reasoning effort: low' >&2
+""")
+stub.chmod(0o700)
+for help_text, effort in [("--effort <LEVEL>", ["--effort", "low"]),
+                          ("--model <MODEL>", ["-c", 'model_reasoning_effort="low"'])]:
+    (work / "args").write_text("")
+    (work / "banner").write_text("")
+    subprocess.run(["sh", "-eu", "-c", block], cwd=work, check=True,
+                   env={"PATH": f"{work}:{os.defpath}", "HELP": help_text})
+    assert (work / "args").read_text().splitlines() == [
+        "exec", "--help", "-a", "never", "exec", "-s", "read-only", "-C", "my checkout",
+        "--model", "model", *effort, "-o", "result", "-"], help_text
+    assert (work / "banner").read_text() == "reasoning effort: low\n", help_text
+PYEFFORT
+
 skill_timing_snippet="$(awk '
     /^ *```sh$/ { block = ""; inside = 1; next }
     /^ *```$/ && inside { if (block ~ /trigger-timing/) { printf "%s", block; exit } inside = 0; next }
