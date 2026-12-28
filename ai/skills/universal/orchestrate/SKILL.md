@@ -2270,14 +2270,14 @@ the issue or any delivery PR) and fires `unpromote` on gate failures;
 promoted PR; and `claim/assets/claim-transaction.sh --approve-review-pullback`
 fires `fix-round`.
 
-**CI failure check.** Check the record and slate rulings first. A prior sighting vetoes a retry. Without a record, log checks and retries on the PR.
+**CI failure check.** Check the record and slate rulings first. A prior sighting vetoes a retry. Without a run record, log checks and retries on the PR.
 Use each `databaseId` from `gh run view <run-id> --repo "$repo" --json jobs` in `node <integrate-dir>/assets/ci-failure-sightings.mjs --repo "$repo" --job <job-id>`.
 Check every failed or timed-out job except those that only report others' results. If there are none or the answer omits a failed test, treat it as 2.
-Only 0 for every such job permits one recorded re-run for untouched files. On 1, never re-run. Fix or file the failure. On 2, do not re-run. Ask the maintainer and say what was missing.
+Only 0 for every such job permits one recorded re-run for untouched files. On 1, never re-run. Fix or file the failure and report the blocker if it is outside your control. On 2, do not re-run. Ask the maintainer and say what was missing.
 For a failure in a file the PR does not touch, permit one recorded re-run.
 On the second sighting, file and fix the flake; never re-run it again. Follow
 [AGENTS.md § Flake policy](https://github.com/evanharmon1/harmon-devkit/blob/main/AGENTS.md#flake-policy)
-only. Record the failure, affected file and re-run result as an intervention
+and the CI failure check above. Record the failure, affected file and re-run result as an intervention
 in the run record while the run is open, otherwise in the slate's rulings file.
 The record names the PR, head, run and job IDs and the failing test.
 A resumed session reads that record before re-running so it cannot spend the

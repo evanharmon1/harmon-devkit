@@ -1,4 +1,11 @@
 2026-12-25T23:36:58.3883650Z ::group::test:dev-flow-exit
 2026-12-25T23:36:58.4228660Z FAIL: closure-probe/dev-flow-exit: checks the flags a reader supports in the file that Node starts — expected the flag refusal, got exit 0, stdout "", stderr ""
+2026-12-25T23:36:58.4245061Z ##[endgroup]
 2026-12-25T23:42:48.2939547Z task: Failed to run task "test:project:skills": task: Failed to run task "test:dev-flow-exit": exit status 1
+2026-12-25T23:42:48.2940129Z == test-skills groups: 21m08s elapsed; slowest: test:skills 14m07s, test:run-record 7m53s, test:record-pass 7m29s ==
+2026-12-25T23:42:48.2942125Z      2m10s  failed      test:dev-flow-exit
+2026-12-25T23:42:48.2948371Z      0m00s  finished    test:serverless-functions
+2026-12-25T23:42:48.2948569Z      0m00s  finished    test:shared-issue-assets
+2026-12-25T23:42:48.2948755Z      0m00s  finished    test:lane-brief-p3
+2026-12-25T23:42:48.2948937Z      0m00s  finished    test:skill-index-lifecycle
 2026-12-25T23:42:48.2951825Z ##[error]Process completed with exit code 201.

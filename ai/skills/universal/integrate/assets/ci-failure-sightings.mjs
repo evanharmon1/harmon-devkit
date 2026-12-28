@@ -20,7 +20,8 @@ async function read(path, log = false) {
   const [cmd, ...args] = agent ? ['/usr/local/bin/gh-api-read']
     : log ? ['gh', 'api', '--method', 'GET', '--allow-escape-sequences'] : [wrapper]
   const timeout = Math.min(limits.callMs, Math.floor(deadline - performance.now()))
-  requireRead(timeout > 0 && report.requests + 1 <= limits.requests && (!log || report.logs + 1 <= limits.logs), 'search limit')
+  requireRead(timeout > 0 && report.requests + 1 <= limits.requests, 'request or time limit')
+  requireRead(!log || (report.logs + 1 <= limits.logs && report.bytes < limits.total), 'log count or byte limit')
   report.requests++
   if (log) report.logs++
   try {
@@ -38,34 +39,42 @@ async function read(path, log = false) {
   throw new Error(`unreadable, incomplete or over limit: ${path}`)
 }
 
+const gaps = new Set()
+function check(ok, reason) {
+  if (!ok) gaps.add(display(clean(reason)))
+  return ok
+}
+const available = () => check(report.requests < limits.requests && performance.now() < deadline, 'request or time limit')
+
 async function list(path, key) {
   const rows = new Map()
-  let total
-  for (let page = 1; ; page++) {
-    const data = await read(`${path}&per_page=100&page=${page}`)
+  let total, pages = 2 // If page one fails, the next page can still supply the total.
+  for (let page = 1; page <= pages && available(); page++) {
+    const url = `${path}&per_page=100&page=${page}`
+    const data = await read(url).catch(() => null)
+    if (!check(Number.isSafeInteger(data?.total_count) && data.total_count >= 0, `missing page: ${url}`)) continue
     total ??= data.total_count
+    pages = Math.ceil(Math.min(total, key === 'workflow_runs' ? 1000 : Infinity) / 100)
     const batch = data[key]
-    requireRead(Number.isSafeInteger(total) && total >= 0 && data.total_count === total &&
-      (key !== 'workflow_runs' || total < 1000) && Array.isArray(batch) &&
-      batch.length === Math.min(100, total - rows.size), `incomplete ${key} page ${page}`)
+    check(data.total_count === total && (key !== 'workflow_runs' || total < 1000) &&
+      batch?.length === Math.min(100, total - 100 * (page - 1)), `incomplete page: ${url}`)
+    if (!check(Array.isArray(batch), `invalid page: ${url}`)) continue
     for (const row of batch) {
-      requireRead(validId(row.id) && !rows.has(row.id), `invalid or duplicate ${key} ID`)
-      rows.set(row.id, row)
+      if (check(validId(row?.id) && !rows.has(row.id), `invalid or duplicate ID: ${url}`)) rows.set(row.id, row)
     }
-    if (rows.size === total) return rows
   }
+  return rows
 }
 
-// Consume successful reads in input order before reporting any gap in the batch.
+// A failed read cannot invalidate evidence from another page, run or log.
 async function* batches(items, fetch) {
-  for (let i = 0; i < items.length; i += 4) {
+  for (let i = 0; i < items.length && available(); i += 4) {
     const batch = items.slice(i, i + 4)
     const results = await Promise.allSettled(batch.map(fetch))
     for (const [index, result] of results.entries()) {
       if (result.status === 'fulfilled') yield [batch[index], result.value]
+      else gaps.add(result.reason.message)
     }
-    const gap = results.find(result => result.status === 'rejected')
-    if (gap) throw gap.reason
   }
 }
 
@@ -74,8 +83,8 @@ const clean = raw => stripVTControlCharacters(raw).replace(stamp, '').replace(/[
   .trim().replace(/^(?:(?:##\[error\]|::error(?: .*?)?::|[✗✘✖❌])\s*)+/, '')
 const duration = /\b(?:(?:\d+h)?(?:\d+m)?\d+(?:\.\d+)?\s*(?:[munµ]?s|sec(?:onds?)?|min(?:utes?)?|hours?|[hm])|\d+:\d\d:\d\d(?:\.\d+)?)\b/gi
 const normalize = line => clean(line)
-  .replace(/(\/(?:tmp|_temp)\/)[^/\s]+/g, '$1<tmp>')
-  .replace(/\b[0-9a-f]{7,40}\b/gi, id => /[a-f]/i.test(id) && /\d/.test(id) ? '<commit>' : id)
+  .replace(/(\/(?:tmp|_temp)\/)([^/\s]+\/)*([^/\s]+)/g, (_, root, dir, tail) => root + '<tmp>' + (dir ? '/' + tail : ''))
+  .replace(/\b[0-9a-f]{7,64}\b/gi, id => /[a-f]/i.test(id) && /\d/.test(id) ? '<commit>' : id)
   .replace(duration, '<duration>')
 const numeric = line => line.replace(/\d+(?:\.\d+)?/g, '#')
 const display = line => line.slice(0, 300)
@@ -91,30 +100,30 @@ function subject(rows, job) {
   const exit = lines.findLastIndex(line => /^##\[error\]Process completed with exit code \d+\.?$/i.test(line))
   if (exit >= 0) lines.length = exit
   const target = [...lines.join('\n').matchAll(/task: Failed to run task "([^"\n]+)"/g)].at(-1)?.[1]
-  const stack = [], marked = new Set(), errors = new Set()
+  const stack = [], whole = [], marked = new Set(), errors = new Set()
   let scoped, last
   for (const raw of lines) {
     const start = raw.match(/^(?:##\[group\]|::group::)(.+)/)?.[1]
     if (start) {
       stack.push(clean(start))
-      if (stack.at(-1) === target) scoped ??= new Set()
-      continue
+      if (stack.at(-1) === target) scoped ??= []
+    } else if (/^(?:##\[endgroup\]|::endgroup::)/.test(raw)) stack.pop()
+    else {
+      whole.push(raw)
+      if (stack.includes(target)) scoped.push(raw)
     }
-    if (/^(?:##\[endgroup\]|::endgroup::)/.test(raw)) { stack.pop(); continue }
+  }
+  for (const raw of scoped ?? whole) {
     const line = normalize(raw)
-    const diagnostic = line.replace(/^(?:(?:TEST |ASSERT |--- )?FAIL(?:ED)?:? |AssertionError: )/, '')
+    const diagnostic = line.replace(/^(?:TEST |ASSERT |--- )?FAIL(?:ED)?:? /, '')
     if (!diagnostic || /^(?:process completed with |command )?exit(?:ed)?(?: with)?(?: status| code)? \d+\.?$/i.test(diagnostic)) continue
     last = line
     if (raw.startsWith('##[error]')) errors.add(line)
-    if (diagnostic !== line || /^[✗✘✖❌]/.test(raw)) {
-      marked.add(line)
-      if (stack.includes(target)) scoped.add(line)
-    }
+    if (diagnostic !== line || /^AssertionError\b/.test(line) || /^[✗✘✖❌]/.test(raw)) marked.add(line)
   }
-  const failures = scoped ?? marked
   report.test = display(clean(target ?? step.name ?? ''))
   requireRead(report.test && last, 'cannot name failed test or failure line')
-  return failures.size ? [...failures] : errors.size ? [...errors] : [last]
+  return marked.size ? [...marked] : errors.size ? [...errors] : [last]
 }
 
 async function search() {
@@ -124,6 +133,7 @@ async function search() {
     validId(Number(job)) && /^(?:[1-9]|[12]\d|30)$/.test(days), 'expected --repo OWNER/REPO --job ID [--days 1..30]')
   report.repo = repo
   const current = await read(`jobs/${job}`)
+  requireRead(current.conclusion !== 'timed_out', 'timed out, no failure line')
   const end = Date.parse(current.completed_at)
   requireRead(current.id === Number(job) && validId(current.run_id) && current.conclusion === 'failure' &&
     validId(current.run_attempt) && Number.isFinite(end), 'invalid or non-failing subject')
@@ -143,35 +153,34 @@ async function search() {
 
   const period = encodeURIComponent(`${from.slice(0, 19)}Z..${current.completed_at}`)
   const runs = await list(`workflows/${owner.workflow_id}/runs?created=${period}`, 'workflow_runs')
-  requireRead(runs.get(owner.id)?.run_attempt === owner.run_attempt, 'subject missing or changed')
+  check(runs.get(owner.id)?.run_attempt === owner.run_attempt, 'subject missing or changed')
   const candidates = new Map()
-  const pending = [...runs.values()].filter(run => {
-    requireRead(run.workflow_id === owner.workflow_id && validId(run.run_attempt) && run.head_sha &&
-      Date.parse(run.created_at) >= Date.parse(from) && Date.parse(run.created_at) <= end, 'invalid run')
-    return run.conclusion !== 'success' || run.run_attempt > 1 || run.id === owner.id
-  })
+  const pending = [...runs.values()].filter(run => check(run.workflow_id === owner.workflow_id &&
+    validId(run.run_attempt) && run.head_sha && Date.parse(run.created_at) >= Date.parse(from) &&
+    Date.parse(run.created_at) <= end, `invalid run ${run.id}`) &&
+    (run.conclusion !== 'success' || run.run_attempt > 1 || run.id === owner.id))
   for await (const [run, jobs] of batches(pending, r => list(`runs/${r.id}/jobs?filter=all`, 'jobs'))) {
     const attempts = new Set()
     for (const j of jobs.values()) {
-      requireRead(j.run_id === run.id && validId(j.run_attempt) && j.run_attempt <= run.run_attempt, 'invalid job')
+      if (!check(j.run_id === run.id && validId(j.run_attempt) && j.run_attempt <= run.run_attempt, `invalid job ${j.id}`)) continue
       attempts.add(j.run_attempt)
       if (j.conclusion !== 'failure' || (run.id === owner.id && j.run_attempt === current.run_attempt)) continue
       const date = Date.parse(j.completed_at)
-      requireRead(Number.isFinite(date) && j.name && !candidates.has(j.id), 'missing job evidence')
+      if (!check(Number.isFinite(date) && typeof j.name === 'string' && j.name && !candidates.has(j.id), `missing evidence for job ${j.id}`)) continue
       if (date >= end) continue
       candidates.set(j.id, { run: run.id, job: j.id, name: display(clean(j.name)), attempt: j.run_attempt,
-        branch: display(clean(run.head_branch || 'unknown')), date: j.completed_at, sha: run.head_sha })
+        branch: display(clean(typeof run.head_branch === 'string' && run.head_branch || 'unknown')), date: j.completed_at, sha: run.head_sha })
     }
     if (run.conclusion === 'cancelled') attempts.add(run.run_attempt)
-    if (jobs.size && run.status === 'completed') requireRead(attempts.size === run.run_attempt, `missing attempt of run ${run.id}`)
+    if (jobs.size && run.status === 'completed') check(attempts.size === run.run_attempt, `missing attempt of run ${run.id}`)
     if (run.id === owner.id) {
       const listed = jobs.get(current.id)
-      requireRead(listed?.conclusion === 'failure' && listed.run_attempt === current.run_attempt &&
+      check(listed?.conclusion === 'failure' && listed.run_attempt === current.run_attempt &&
         listed.completed_at === current.completed_at && listed.head_sha === current.head_sha, 'subject job missing or changed')
     }
   }
 
-  const earlier = [...candidates.values()].sort((a, b) => a.date.localeCompare(b.date))
+  const earlier = [...candidates.values()].sort((a, b) => b.date.localeCompare(a.date))
   for await (const [evidence, rows] of batches(earlier, j => read(`jobs/${j.job}/logs`, true))) {
     const found = new Set()
     for (const raw of rows) {
@@ -183,17 +192,18 @@ async function search() {
     }
     for (const result of found) result.matches.push(evidence)
   }
-  requireRead(performance.now() < deadline, 'search timed out')
+  check(performance.now() < deadline, 'search timed out')
 }
 
-await search().catch(error => { report.reason = display(clean(error.message)) || 'incomplete search' })
+await search().catch(error => gaps.add(display(clean(error.message)) || 'incomplete search'))
 for (const result of report.failures) {
   result.status = result.matches.length ? 'seen-before'
-    : report.reason || result.ambiguous.length ? 'could-not-tell' : 'first-sighting'
+    : gaps.size || result.ambiguous.length ? 'could-not-tell' : 'first-sighting'
 }
-if (report.failures.some(r => r.ambiguous.length)) report.reason ??= 'lines differ only in numbers'
+if (report.failures.some(r => r.ambiguous.length)) gaps.add('lines differ only in numbers')
 const seen = report.failures.some(r => r.matches.length)
-if (seen && report.reason) report.reason = display(`sighting list may be incomplete: ${report.reason}`)
+report.gaps = [...gaps].sort()
+if (gaps.size) report.reason = display((seen ? 'sighting list may be incomplete: ' : '') + report.gaps.join(', '))
 process.exitCode = seen ? 1 : report.reason ? 2 : 0
 report.status = ['first-sighting', 'seen-before', 'could-not-tell'][process.exitCode]
 console.log(JSON.stringify(report))

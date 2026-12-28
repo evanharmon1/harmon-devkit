@@ -2180,6 +2180,11 @@ to the same section in the body edit that answers it, so the next
 current-head cycle can be answered from the record instead of re-litigating
 what this one decided.
 
+**CI failure check.** Check the record and slate rulings first. A prior sighting vetoes a retry. Without a run record, log checks and retries on the PR.
+Use each `databaseId` from `gh run view <run-id> --repo "$repo" --json jobs` in `node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs --repo "$repo" --job <job-id>`.
+Check every failed or timed-out job except those that only report others' results. If there are none or the answer omits a failed test, treat it as 2.
+Only 0 for every such job permits one recorded re-run for untouched files. On 1, never re-run. Fix or file the failure and report the blocker if it is outside your control. On 2, do not re-run. Ask the maintainer and say what was missing.
+
 Failing CI/CD workflows are findings too — first-class ones, not background
 noise behind the reviewer:
 
@@ -2195,13 +2200,8 @@ noise behind the reviewer:
   a missing wiring step, a broken workflow file — fix it in this round.
 - Distinguish unfixable failures: external-service quotas, runner or
   infra outages, and permissions/secrets only the maintainer controls are
-  **not** yours to fix. **CI failure check.** Check the record and slate rulings first. A prior sighting vetoes a retry. Without a record, log checks and retries on the PR.
-  Use each `databaseId` from `gh run view <run-id> --repo "$repo" --json jobs` in
-  `node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs --repo "$repo" --job <job-id>`.
-  Check every failed or timed-out job except those that only report others' results. If there are none or the answer omits a failed test, treat it as 2.
-  Only 0 for every such job permits one recorded re-run for untouched files. On 1, never re-run. Fix or file the failure.
-  On 2, do not re-run. Ask the maintainer and say what was missing.
-  Confirm the same head and attempt and check the **whole workflow graph** is safe
+  **not** yours to fix. A re-run allowed by the CI failure check above on this head and attempt
+  is fine — but only after checking the **whole workflow graph** is safe
   to repeat: a run whose earlier jobs mutated external state is unsafe,
   and so is one where a newly-passing job would unleash a downstream
   deploy/publish for the first time — `--failed` reruns failed jobs

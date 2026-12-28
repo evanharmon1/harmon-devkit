@@ -503,7 +503,7 @@ assert case("C owns the failing task chain", 0, both, sample(159918949983))["tes
 assert case("D also appears in C's job", 1, sample(159918949983), both)["test"] == "test:consumer-pin-audit"
 assert case("named closure failure", 0, sample(160343693545))["test"] == "test:dev-flow-exit"
 diff = case("format diff before exit", 0, sample(160497939319))
-assert diff["failures"][0]["line"].startswith("--- ai/skills/")
+assert diff["failures"][0]["line"] == "# commit made between that moment and the start of the gate (here: when the"
 
 a = sample(159532851858)
 b = sample(156121979021)
@@ -550,7 +550,8 @@ case("duration crosses a second", 1, lines("FAIL after 980ms"), lines("FAIL afte
 case("dot folders", 0, lines("FAIL /repo/.claude/file"), lines("FAIL /repo/.agents/file"))
 case("temporary component", 1, lines("FAIL /tmp/name-a1B2c3/out"), lines("FAIL /tmp/name-z9Y8x7/out"))
 case("runner temporary component", 1, lines("FAIL /work/_temp/one/out"), lines("FAIL /work/_temp/two/out"))
-case("only one component", 0, lines("FAIL /tmp/one/a/out"), lines("FAIL /tmp/two/b/out"))
+case("different files", 0, lines("FAIL /tmp/one/a/out"), lines("FAIL /tmp/two/b/log"))
+case("64 digit ID", 1, lines("FAIL " + "abcd1234"*8), lines("FAIL " + "9876dcba"*8))
 curl = lines("download", "curl: (56) connection reset", "##[error]Process completed with exit code 56.")
 case("plain curl", 1, curl, lines("curl: (56) connection reset"))
 case("cleanup in the same second", 1, curl + lines("Post job cleanup."), lines("curl: (56) connection reset"))
@@ -612,7 +613,52 @@ for label, changed in [
     ("wrong run", {"runs_10_jobs_1": page("jobs", [green, job])}),
     ("missing date", {"runs_10_jobs_1": page("jobs", [green, dict(old, completed_at=None)])}),
 ]:
-    assert case(label, 2, a, b, **changed)["reason"], label
+    result = case(label, 2, a, lines("other failure"), **changed)
+    assert result["reason"], label
+    if label == "timeout":
+        assert result["reason"] == "timed out, no failure line"
+
+
+def skills_log(*body, final):
+    return lines("##[error]other job", "::group::suite", *body, "::endgroup::",
+                 'task: Failed to run task "suite": exit status 1', "== test-skills groups ==", final)
+
+
+node = skills_log("AssertionError [ERR_ASSERTION]: missing row", "at test.js:42", final="1s finished test:one")
+same = skills_log("AssertionError [ERR_ASSERTION]: missing row", "at test.js:17", final="3s finished test:two")
+case("Node mark", 1, node, same.replace("other job", "another job"))
+different = skills_log("AssertionError [ERR_ASSERTION]: wrong flag", final="3s finished test:two")
+assert case("different tables", 0, different, node)["failures"][0]["line"].startswith("AssertionError [")
+case("bare assertion", 1, skills_log("AssertionError", "at file", final="done"), lines("AssertionError"))
+case("scoped annotation", 1, skills_log("##[error]HTTP 502", "at file", final="done"), lines("HTTP 502"))
+assert case("scoped tail", 1, skills_log("}", final="1s finished test:one"), lines("}"))["failures"][0]["line"] == "}"
+case("outside error ignored", 0, skills_log("unexpected EOF", final="done"), lines("other job", "done"))
+case("nested temp", 1, lines("FAIL /tmp/a-x1/tmp.Q9/run.json"), lines("FAIL /tmp/b-x2/tmp.R8/run.json"))
+case("nested runner temp", 1, lines("FAIL /_temp/one/two/file"), lines("FAIL /_temp/three/file"))
+case("temporary file only", 1, lines("FAIL /tmp/random.123"), lines("FAIL /tmp/random.456"))
+
+other = dict(run, id=15)
+beside = dict(runs_1=page("workflow_runs", [run, prior, other]), runs_10_jobs_1=page("jobs", [green]),
+              runs_15_jobs_1=page("jobs", [dict(old, id=16, run_id=15)]), jobs_16_logs=b)
+assert "attempt" in case("attempt gap beside match", 1, a, **beside)["reason"]
+case("page gap beside match", 1, a, **{**beside, "runs_10_jobs_1": None})
+case("missing middle page", 1, a, b, runs_1=page("workflow_runs", first, 201), runs_2=None,
+     runs_3=page("workflow_runs", [prior], 201))
+case("missing first page", 1, a, b, runs_1=None, runs_2=page("workflow_runs", [prior], 101))
+case("partial job page", 1, a, b, runs_10_jobs_1=page("jobs", [old], 2))
+
+ordered = [dict(old, id=40+i, completed_at=f"2026-12-22T00:00:0{i}Z") for i in range(5)]
+after_gap = dict(runs_10_jobs_1=page("jobs", [green, *[dict(old, id=i) for i in range(44, 39, -1)]]), jobs_44_logs=None,
+                 jobs_43_logs="", jobs_42_logs=lines("other"), jobs_41_logs=lines("other"), jobs_40_logs=b)
+result = case("log gap before later batch", 1, a, **after_gap)
+assert result["failures"][0]["matches"][0]["job"] == 40
+assert all(str(i)+"/logs" in result["reason"] for i in (43, 44))
+after_gap["jobs_40_logs"] = lines("other")
+result = case("multiple gaps without match", 2, a, **after_gap)
+assert all(str(i)+"/logs" in result["reason"] for i in (43, 44))
+after_gap.update(runs_10_jobs_1=page("jobs", [green, *ordered]), jobs_44_logs=b, jobs_43_logs=b, jobs_40_logs=b)
+result = case("newest first", 1, a, **after_gap)
+assert [m["job"] for m in result["failures"][0]["matches"]] == [44, 43, 40]
 
 # The first batch contains a match. The second batch is unreadable.
 many = [old, green] + [dict(old, id=i) for i in range(40, 44)]
@@ -655,6 +701,9 @@ for limit, reduced in [("searchMs", 0), ("callMs", 0), ("requests", 6), ("logs",
     case(limit, 2, a, b, program=copy)
 copy.write_text(source.replace(marker, f"limits.requests = 7\nlimits.logs = 2\n{marker}"))
 case("inclusive request and log limits", 1, a, b, program=copy)
+copy.write_text(source.replace(marker, f"limits.logs = 2\n{marker}"))
+result = case("newest inside budget", 1, a, program=copy, **after_gap)
+assert [m["job"] for m in result["failures"][0]["matches"]] == [44] and "log count" in result["reason"]
 copy.unlink()
 
 # Replace only the installed absolute wrapper path, never call the live one.
@@ -678,9 +727,11 @@ for skill, pointer in (("integrate", "flaked job only"), ("orchestrate", "Re-run
     prose = " ".join(body.split())
     assert prose.count(helper.name) == 1
     assert pointer in prose and "CI failure check below" in prose.split(pointer)[1][:110]
-    rule = prose.split("**CI failure check.**")[1][:720]
+    assert "\n\n**CI failure check.**" in body and "CI failure check above" in body
+    rule = prose.split("**CI failure check.**")[1][:780]
     for phrase in (helper.name, "Only 0 for every such job", "On 1, never re-run. Fix or file the failure",
-                   "On 2, do not re-run. Ask the maintainer and say what was missing", "prior sighting vetoes", "on the PR",
+                   "On 2, do not re-run. Ask the maintainer and say what was missing", "prior sighting vetoes",
+                   "report the blocker", "Without a run record, log checks and retries on the PR",
                    'gh run view <run-id> --repo "$repo" --json jobs', "databaseId", "every failed or timed-out job",
                    "only report others' results", "If there are none or the answer omits a failed test, treat it as 2"):
         assert phrase in rule, (skill, phrase)
