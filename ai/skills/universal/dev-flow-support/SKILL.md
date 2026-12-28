@@ -115,6 +115,11 @@ ends with the gate's own exit status. A light gate, such as the lint gate or
 the secret scan, starts with `task` as before. Where this skill is not vendored
 with the runner, `task <gate>` is still how a gate starts.
 
+The runner sets `TASK_CONCURRENCY` and `DEVFLOW_GATE_WORKERS` for the gate.
+It uses the class's cores, capped by the machine's known cores and any
+smaller positive whole `TASK_CONCURRENCY` the caller set. Nested gates inherit
+both values. Pass `DEVFLOW_GATE_WORKERS` to test runners with their own pools.
+
 **Inside a run the full gate is counted, and the runner is told one thing: the
 record directory of the run.**
 

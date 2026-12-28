@@ -16,6 +16,7 @@ if [ "$#" -eq 0 ]; then launch=(exec node); fi
 "${launch[@]}" --input-type=module - "$0" "$@" <<'SUPERVISOR'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -27,6 +28,8 @@ if (!/^[1-4]$/.test(jobs)) {
   console.error('HANDOFF_TEST_JOBS must be 1, 2, 3 or 4')
   process.exit(2)
 }
+// Isolate the probes from the caller while the real suite keeps its limits.
+const { TASK_CONCURRENCY, DEVFLOW_GATE_WORKERS, HANDOFF_TEST_JOBS, ...clean } = process.env
 
 // IDs are the first six words of the original PASS lines. Insertion order
 // is serial order. Keep the interleaved disclosure cases with the f chain.
@@ -75,9 +78,7 @@ if (process.argv.length > 3) {
   process.exit(2)
 }
 const first = ['f', 'status', 'resume', 'exits']
-const queue = jobs === '1' ? names : [...first, ...names.filter(name => !first.includes(name))]
 const active = new Set()
-const completed = []
 // An interruption stops scheduling, fails the run and stops worker groups within
 // seconds. We remove their folders once writers stop. Detached probes run to
 // their own limits and can still write after the group is gone.
@@ -97,9 +98,39 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
 })
 
 const seconds = start => ((performance.now() - start) / 1000).toFixed(3) + 's'
-async function slot() {
-  while (!stopping && queue.length) {
-    const part = queue.shift()
+async function supervise(requested, { DEVFLOW_GATE_WORKERS: limit }, runPart) {
+  const count = /^0*[1-9]\d*$/.test(limit) ? Math.min(requested, Number(limit)) : requested
+  const queue = count === 1 ? [...names] : [...first, ...names.filter(name => !first.includes(name))]
+  await Promise.all(Array.from({ length: count }, async () => {
+    while (!stopping && queue.length) await runPart(queue.shift())
+  }))
+}
+
+// Probe the same scheduler with short-lived children. Each waits for a line
+// from its parent, so even the first wave overlaps without a timing guess.
+for (const [requested, limit, expected] of [[4, '2', 2], [4, '1', 1], [4, undefined, 4], [1, '2', 1], [3, '2x', 3]]) {
+  const launched = [], live = new Set()
+  let peak = 0
+  await supervise(requested, { DEVFLOW_GATE_WORKERS: limit }, async part => {
+    const child = spawn('bash', ['-c', 'read -r line'], { env: clean })
+    const closed = once(child, 'close')
+    await once(child, 'spawn')
+    launched.push(part)
+    live.add(child.pid)
+    peak = Math.max(peak, live.size)
+    child.stdin.end('release\n')
+    assert.deepEqual(await closed, [0, null])
+    live.delete(child.pid)
+  })
+  if (stopping) process.exit(1)
+  assert.equal(peak, expected)
+  if (expected === 1) assert.deepEqual(launched, names)
+  assert.deepEqual(launched.sort(), [...names].sort())
+}
+
+async function runSuite() {
+  const completed = []
+  await supervise(Number(jobs), process.env, async part => {
     const started = performance.now(), seen = [], output = []
     let root, since = started
     try {
@@ -139,10 +170,10 @@ async function slot() {
         process.exitCode = 1
       }
     }
-  }
+  })
+  if (!process.exitCode) check(inventory.sort(), completed.sort())
 }
-await Promise.all(Array.from({ length: Number(jobs) }, slot))
-if (!process.exitCode) check(inventory.sort(), completed.sort())
+await runSuite()
 SUPERVISOR
 exec 2>&1
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
