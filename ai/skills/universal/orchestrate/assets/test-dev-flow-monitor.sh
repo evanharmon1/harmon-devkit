@@ -1043,7 +1043,7 @@ save(join(root, 'slates', planDoc.slate_id, 'plan.json'), planDoc)
 const briefTemplate = readFileSync(join(fixture, 'brief.envelope/valid/minimal.md'), 'utf8')
 const facts = JSON.parse(briefTemplate.match(/```json\n([\s\S]*?)\n```/)[1])
 Object.assign(facts, { run_id: lane.run_id, branch: lane.branch, generation: 2, record_directory: runDir,
-  active_state_path: pointer, worktree_path: repo, deadline: '2099-01-01T00:00:00Z',
+  active_state_path: pointer, worktree_path: repo, report_path: join(runDir, 'lane-report-a1.md'), deadline: '2099-01-01T00:00:00Z',
   issue: { number: 935, title: 'fixture', url: 'https://github.com/example/repo/issues/935' } })
 facts.claim_handoff.branch = lane.branch
 facts.sentinels = { ready: 'MERGE-READY-planning-a1', handoff: 'DRAFT-PUBLISHED-planning-a1', blocked: 'BLOCKED-planning-a1', attempt_nonce: 'a1' }
@@ -1255,6 +1255,65 @@ Object.assign(retainedIssue, priorIssue)
 delete revision.plan.retained_lanes
 rehash()
 assert.equal(invoke().status, 0)
+// An optional launch record may change argv, never the state root. Even failed identity
+// checks stay offline. The expected report is the exact path from the validated brief.
+const surfaceFile = join(root, 'slates', planDoc.slate_id, 'orchestrator', lane.run_id, 'a1', 'surface.json')
+const launch = { slate: planDoc.slate_id, run_id: lane.run_id, nonce: 'a1', lane: lane.lane, branch: lane.branch,
+  repo: 'bound/delivery', agent: 'local-agent', workspace: 'w23', tab: 'w23:tQ', pane: 'w23:pQ' }
+const offlineCalls = join(temporary, 'unexpected-resume-calls')
+const offlineBin = join(temporary, 'offline-bin')
+for (const cli of ['gh', 'herdr']) {
+  save(join(offlineBin, cli), `#!/bin/sh\necho ${cli} >> '${offlineCalls}'\nexit 1\n`)
+  chmodSync(join(offlineBin, cli), 0o755)
+}
+const offline = () => {
+  const before = snapshot(root)
+  const oldPath = process.env.PATH
+  process.env.PATH = offlineBin + ':' + oldPath
+  const result = invoke()
+  process.env.PATH = oldPath
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  assert.deepEqual(snapshot(root), before)
+  assert.ok(!readdirSync(temporary).includes('unexpected-resume-calls'))
+  return JSON.parse(result.stdout)
+}
+const expectCloud = () => {
+  const projected = offline()
+  assert.deepEqual(projected.watcher.argv, view.watcher.argv)
+  assert.equal(projected.lanes[0].pane_watch.mode, 'cloud')
+  assert.ok(projected.lanes[0].pane_watch.reason)
+}
+expectCloud()
+save(surfaceFile, launch)
+const local = offline()
+assert.ok(local.watcher.argv.includes(`local-agent:935-plan:a1:bound/delivery:${facts.report_path}:planning`))
+assert.equal(local.watcher.argv[local.watcher.argv.indexOf('--pane') + 1], 'planning=w23:pQ')
+assert.equal(local.watcher.argv[local.watcher.argv.indexOf('--pr') + 1], 'planning=123')
+const prRows = join(root, 'slates', planDoc.slate_id, 'lane-watch.state')
+save(prRows, `PR\tlocal-agent\t#123 OPEN head=${head}\t\nPR\tplanning\t#123 OPEN head=${'b'.repeat(40)}\t\n`)
+const latest = offline().lanes[0].facts.newest_known_head
+rmSync(prRows)
+save(surfaceFile, { ...launch, repo: 'Bound/Delivery' })
+assert.deepEqual([latest.head, latest.named_by?.includes('watcher'), offline().lanes[0].pane_watch.mode], [head, true, 'local'])
+for (const [key, value] of Object.entries({ slate: 'other', run_id: 'earlier', nonce: 'a0', lane: 'Planning',
+  branch: '935-Plan', repo: 'bound/other', agent: 'bad:name', pane: 'w23:pQ\n', workspace: null, tab: [] })) {
+  save(surfaceFile, { ...launch, [key]: value })
+  expectCloud()
+}
+save(surfaceFile, '{cut')
+expectCloud()
+rmSync(surfaceFile)
+const decoySurface = join(temporary, 'decoy-surface.json')
+save(decoySurface, launch)
+symlinkSync(decoySurface, surfaceFile)
+expectCloud()
+rmSync(surfaceFile)
+save(surfaceFile, launch)
+save(join(runDir, 'lane-brief-a1.md'), brief.replace(JSON.stringify(facts.report_path), '"/report:bad"'))
+expectCloud()
+save(join(runDir, 'lane-brief-a1.md'), brief)
+rmSync(surfaceFile)
+console.log('  PASS: resume checks every launch field, rejects links and unusable paths, and never calls gh or Herdr')
 // Conflicting attempts and corrupted records never yield an actionable watcher.
 save(join(runDir, 'lane-brief-a2.md'), brief.replaceAll('-a1', '-a2').replace('"attempt_nonce":"a1"', '"attempt_nonce":"a2"'))
 const ambiguous = invoke()

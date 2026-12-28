@@ -1,0 +1,4 @@
+# Byte copy of harmon-init's .devflow.toml, pinned by blob id and never edited
+# (scripts/test-devflow-conformance.sh). It defines finder trigger phrases,
+# which lint-hygiene.sh already exempts for .devflow.toml itself.
+ai/schemas/fixtures/devflow-conformance/corpus-policy.toml

@@ -4803,6 +4803,38 @@ assert.deepEqual(lanePolicyProjection(plan, plan.lanes[0], recorded).disclosures
 NODE
 pass "a fresh run that starts from a recorded projection lists each operator pin once"
 
+# #2659: an omitted value, an explicit equal value and a changed value each have one row.
+acquire limits-lane alice --issues 337
+write_plan limits-lane 337:run-limits-lane
+node --input-type=module - "$asset_dir" "$state/slates/limits-lane/plan.json" "$tmp/limits-policy.json" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+const [assets, file, output] = process.argv.slice(2)
+process.argv[1] = file
+const { chainDigest, planPolicy } = await import(join(assets, 'run-record.mjs'))
+const { resolvePolicy, readBranchPolicy } = await import(join(assets, 'devflow-policy.mjs'))
+// Extra explicit equality at replay must not turn a profile pin into an operator disclosure.
+const policy = resolvePolicy(readBranchPolicy(join(assets, '../../../../../.devflow.toml')), { breadth: 'standard', lanes: 3, maxInFlight: 6, maxAgentRuns: 6 })
+writeFileSync(output, JSON.stringify(policy))
+const document = JSON.parse(readFileSync(file))
+const revision = document.revisions[0]
+revision.plan.policy = planPolicy(policy, { operatorPins: [
+  'intake parallel-lanes = {"answer":3,"default":3,"source":"operator"}',
+  'intake in-flight = {"answer":6,"default":3,"source":"operator"}',
+  'intake agent-runs = {"answer":6,"default":6,"source":"profile"}'] })
+revision.plan.dispatcher.parallel_cap = 3
+revision.digest = chainDigest({ seq: revision.seq, plan: revision.plan, at: revision.at, reason: revision.reason }, revision.prev_digest)
+writeFileSync(file, JSON.stringify(document))
+NODE
+(cd "$repo" && node "$writer" lane-init --slate limits-lane --session alice \
+    --owner-token "$(token_for limits-lane)" --lane l337 --policy "$tmp/limits-policy.json" --at 2026-01-01T00:00:00Z) >/dev/null
+bash "$asset_dir/render-dev-flow.sh" policy-disclosure --record "$state/runs/run-limits-lane" >"$tmp/limits.md"
+for row in 'parallel-lanes 3 (default 3, source operator)' 'in-flight 6 (default 3, source operator)' 'agent-runs 6 (default 6, source profile)'; do
+    [ "$(grep -Fc -- "- session limit: $row" "$tmp/limits.md")" -eq 1 ] || fail "missing or repeated $row: $(cat "$tmp/limits.md")"
+done
+if grep -qF 'operator pin: intake' "$tmp/limits.md"; then fail "the disclosure repeats a sourced pin"; fi
+pass "the three session limits disclose their defaults and sources once"
+
 # A fresh retained run must be usable by confidence-stage consumers immediately.
 acquire retained-lane alice --issues 334
 PLAN_REVIEWER_TIER=economy write_plan retained-lane 334:run-retained-old
@@ -6236,12 +6268,10 @@ JS
     git init -q -b main "$repo"
     state="$repo/.git/dev-flow-v2"
     # Only what the runner loads: the sandbox hashes the whole reviewed tree.
-    mkdir -p "$repo/scripts/lib" "$repo/prompts" "$repo/ai/skills/universal/dev-flow-support/assets"
-    cp -R "$asset_dir"/{lib,schemas,*.mjs} "$repo/ai/skills/universal/dev-flow-support/assets/"
+    support="$repo/ai/skills/universal/dev-flow-support/assets"
+    mkdir -p "$repo/prompts" "$support"
+    cp -R "$asset_dir"/{lib,schemas,*.mjs,stage-review.sh,finder-review.sh} "$support/"
     cp "$source_root/.devflow.toml" "$repo/"
-    cp "$source_root/scripts/stage-review.sh" "$source_root/scripts/finder-review.sh" "$repo/scripts/"
-    cp "$source_root/scripts/lib/"{review-scope,finder-policy,readonly-sandbox}.sh "$repo/scripts/lib/"
-    cp -R "$source_root/scripts/lib/review-instructions" "$repo/scripts/lib/"
     printf 'Attack the change.\n' >"$repo/prompts/challenger.md"
     printf 'Check the change.\n' >"$repo/prompts/reviewer.md"
     jq '(.families[] | select(.slug == "gemini") | .models[]) |= (.cli_ids = {antigravity: ("fixture-gemini-" + .slug)}) |
@@ -6298,7 +6328,7 @@ JS
             printf 'ANSWER\n'
         } >"$tmp/bin/agy"
         chmod +x "$tmp/bin/agy"
-        (cd "$repo" && FOREMAN_DEVCONTAINER='' ./scripts/stage-review.sh challenge --policy "$af_dir/policy.json" --finder gemini-low --envelope \
+        (cd "$repo" && FOREMAN_DEVCONTAINER='' "$support/stage-review.sh" challenge --policy "$af_dir/policy.json" --finder gemini-low --envelope \
             --run-id "$af" --head "$head" --stage challenge --round 1 --slot gemini-low --tier standard \
             --record-dir "$af_dir" --base main 2>"$tmp/agent-dispatch.err")
     }
@@ -6394,7 +6424,7 @@ ROWS
             printf 'ANSWER\n'
         } >"$tmp/bin/$tool"
         chmod +x "$tmp/bin/$tool"
-        candidate="$(cd "$repo" && FOREMAN_DEVCONTAINER='' ./scripts/stage-review.sh review --policy "$af_dir/policy.json" --finder "$finder" --envelope \
+        candidate="$(cd "$repo" && FOREMAN_DEVCONTAINER='' "$support/stage-review.sh" review --policy "$af_dir/policy.json" --finder "$finder" --envelope \
             --run-id "$af" --head "$head" --stage review --round 1 --slot "$finder" --tier "$(jq -r .tier <<<"$entry")" \
             --record-dir "$af_dir" --base main 2>"$tmp/agent-dispatch.err")" || fail "$finder failed in the review stage: $(cat "$tmp/agent-dispatch.err")"
         jq -e --arg harness "$harness" --argjson entry "$entry" '.role == "reviewer" and .payload.stage == "review" and

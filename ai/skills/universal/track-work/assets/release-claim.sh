@@ -125,7 +125,7 @@ require_closed=0
 match_branch=""
 pr_number=""
 dry_run=0
-idempotency_key=""
+idempotency_key="" # empty default, no key
 reconcile_merged=0
 expected_ids=""
 while [ "$#" -gt 0 ]; do

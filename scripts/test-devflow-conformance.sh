@@ -13,26 +13,30 @@
 # Tier, the pin, the `adaptive` retirement, the absent-policy fallback)
 # answers here exactly as it does in harmon-init.
 #
-# The vendored inputs from harmon-init SOURCE_REV below (the registry stays
-# pinned to REGISTRY_SOURCE_REV; its later diff only removes label metadata):
+# The vendored inputs, all from harmon-init SOURCE_REV below:
 #   ai/skills/universal/dev-flow-support/assets/.devflow-conformance-v2.json
 #                                         ← .devflow-conformance-v2.json
 #   scripts/test-devflow-conformance.py   ← scripts/test-devflow-conformance.py
-#   ai/schemas/fixtures/devflow-conformance/policy.toml
+#   ai/schemas/fixtures/devflow-conformance/corpus-policy.toml
 #                                         ← .devflow.toml (the corpus's base
 #                                           policy; its replacements are
 #                                           written against these exact bytes)
-#   ai/schemas/fixtures/devflow-conformance/agent-registry.json
+#   ai/schemas/fixtures/devflow-conformance/corpus-registry.json
 #                                         ← agent-registry.json
 # Each is checked against its recorded git blob id first, so a hand edit to
 # any of them fails here instead of quietly redefining the contract. To
 # re-vendor, copy the four files from a newer harmon-init revision and update
-# SOURCE_REV (and REGISTRY_SOURCE_REV when applicable) and the blob ids
-# together. To confirm a harmon-init RELEASE still carries these bytes (the human follow-up on harmon-init#1464):
+# SOURCE_REV and the blob ids together. Only the corpus run and its mutation
+# control read the last two. To confirm a harmon-init RELEASE still carries
+# these bytes (the human follow-up on harmon-init#1464):
 #   for p in .devflow-conformance-v2.json scripts/test-devflow-conformance.py \
 #       .devflow.toml agent-registry.json; do
 #       git -C <harmon-init checkout> rev-parse "<tag>:$p"; done
 # and compare with the ids below.
+#
+# policy.toml and agent-registry.json beside them are NOT vendored: they are
+# this repository's own test data (an earlier harmon-init copy), read by the
+# tests below and by other suites, and carry no blob pin.
 #
 # The fixture task-targets.json is devkit's own: the runner resolves with
 # --taskfile-dir, and the corpus's base policy names these gate and local
@@ -53,12 +57,11 @@
 # Run via `task test:devflow-conformance`. Needs node, python3, and task.
 set -euo pipefail
 
-SOURCE_REV="ccdda7afeff49d0185363512cd1e38505fa986da"
-REGISTRY_SOURCE_REV="81bbe78784c0b146e754e80030274ff95e10cf51"
-CORPUS_BLOB="11391429ee19b9d0b97bb83105bc5779cab7d443"
-RUNNER_BLOB="270360cdf06dc0de160fee496e1ad4ac49b9e489"
-POLICY_BLOB="4709813e99dba75ec21721629fb4d62dbbf1c91f"
-REGISTRY_BLOB="27844622efb4a7f8508729e6b413170b67bd7b3f"
+SOURCE_REV="c01f870771c363e0cbce1faecf723671784adb45"
+CORPUS_BLOB="b5051dc1098bbb78dcab53392736575c5afa236e"
+RUNNER_BLOB="af4ab72c5e9f040b6da626fd6951455bb8aae142"
+POLICY_BLOB="26efa754dcb68c732cb29b72f629eaeece00af65"
+REGISTRY_BLOB="acb6eef7cf520bcee7628b80eeed4f2f7f909fd6"
 
 # Resolved from this script's own location, not the caller's directory.
 repo_root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
@@ -82,7 +85,7 @@ done
 
 echo "==> vendored inputs match harmon-init ${SOURCE_REV:0:8}"
 check_blob() {
-    local file="$1" want="$2" source_rev="${3:-$SOURCE_REV}" got
+    local file="$1" want="$2" got
     if [ ! -f "$file" ]; then
         err "${file#"$repo_root"/} is missing"
         return 0
@@ -91,29 +94,29 @@ check_blob() {
     if [ "$got" = "$want" ]; then
         echo "  ✓ ${file#"$repo_root"/}"
     else
-        err "${file#"$repo_root"/} is blob $got, expected $want (harmon-init ${source_rev:0:8}) — re-vendor it, never hand-edit it"
+        err "${file#"$repo_root"/} is blob $got, expected $want (harmon-init ${SOURCE_REV:0:8}) — re-vendor it, never hand-edit it"
     fi
     return 0
 }
 check_blob "$corpus" "$CORPUS_BLOB"
 check_blob "$runner" "$RUNNER_BLOB"
-check_blob "$fixtures/policy.toml" "$POLICY_BLOB"
-check_blob "$fixtures/agent-registry.json" "$REGISTRY_BLOB" "$REGISTRY_SOURCE_REV"
+check_blob "$fixtures/corpus-policy.toml" "$POLICY_BLOB"
+check_blob "$fixtures/corpus-registry.json" "$REGISTRY_BLOB"
 [ "$fail" -eq 0 ] || exit 1
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/devflow-conformance.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 
-# make_repo DIR READER — the layout the runner expects: the reader at
-# scripts/devflow-policy.mjs beside its lib/, the base policy, the registry,
-# and a Taskfile declaring exactly the fixture's target names.
+# make_repo DIR READER [POLICY REGISTRY] — the layout the runner expects: the
+# reader at scripts/devflow-policy.mjs beside its lib/, the base policy, the
+# registry, and a Taskfile declaring exactly the fixture's target names.
 make_repo() {
-    local dir="$1" reader="$2"
+    local dir="$1" reader="$2" policy="${3:-$fixtures/policy.toml}" registry="${4:-$fixtures/agent-registry.json}"
     mkdir -p "$dir/scripts/lib"
     cp "$reader" "$dir/scripts/devflow-policy.mjs"
     cp "$support/lib/toml-lite.mjs" "$dir/scripts/lib/toml-lite.mjs"
-    cp "$fixtures/policy.toml" "$dir/.devflow.toml"
-    cp "$fixtures/agent-registry.json" "$dir/agent-registry.json"
+    cp "$policy" "$dir/.devflow.toml"
+    cp "$registry" "$dir/agent-registry.json"
     node -e '
 const targets = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
 const lines = ["version: \"3\"", "", "tasks:"];
@@ -310,14 +313,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 const [risk, standard] = process.argv.slice(2).map((file) => JSON.parse(readFileSync(file, "utf8")));
 assert.equal(risk.rigor.chosen_by, "operator");
-assert.equal(risk.roles.implementer.tier, standard.roles.implementer.tier);
-assert.equal(risk.roles.implementer.source, standard.roles.implementer.source);
-assert.equal(risk.roles.implementer.tier, "standard");
+assert.equal(standard.roles.implementer.tier, "standard");
+assert.equal(standard.roles.implementer.source, "rigor-profile");
+assert.equal(risk.roles.implementer.tier, "local");
+assert.equal(risk.roles.implementer.source, "derived");
+assert.equal(risk.roles.implementer.profile_tier, standard.roles.implementer.tier);
 JS
 then
-    echo "  ✓ --run keeps the rigor-profile implementer tier despite a derived issue Tier"
+    echo "  ✓ --run leaves the derived issue Tier in charge of the implementer"
 else
-    err "run profile allowed issue classification to replace its implementer tier (risk exit $run_profile_risk_status, standard exit $run_profile_standard_status)"
+    err "run profile displaced the issue's derived implementer tier (risk exit $run_profile_risk_status, standard exit $run_profile_standard_status)"
 fi
 if [ "$run_profile_text_status" -eq 0 ] && grep -Fxq 'run: lane-test (source: operator)' "$scratch/run-profile.txt"; then
     echo "  ✓ text output announces the named run and its operator source"
@@ -995,7 +1000,7 @@ for recipe in "$repo_root/ai/skills/universal/dev-flow-support/SKILL.md" \
 done
 
 echo "==> conformance corpus against the vendored reader"
-make_repo "$scratch/repo" "$support/devflow-policy.mjs"
+make_repo "$scratch/repo" "$support/devflow-policy.mjs" "$fixtures/corpus-policy.toml" "$fixtures/corpus-registry.json"
 if (cd "$scratch/repo" && python3 "$runner" --repo "$scratch/repo" --fixture "$corpus" --config "$scratch/repo/.devflow.toml"); then
     echo "  ✓ corpus passes"
 else
@@ -1016,7 +1021,7 @@ elif ! sed -E 's/^([[:space:]]*)tier = pin\.tier;$/\1tier = profileTier;/' "$sup
     cmp -s "$support/devflow-policy.mjs" "$mutant"; then
     err "the mutation did not change the reader — the anchor matched but the substitution did not apply"
 else
-    make_repo "$scratch/mutant" "$mutant"
+    make_repo "$scratch/mutant" "$mutant" "$fixtures/corpus-policy.toml" "$fixtures/corpus-registry.json"
     if (cd "$scratch/mutant" && python3 "$runner" --repo "$scratch/mutant" --fixture "$corpus" --config "$scratch/mutant/.devflow.toml") >"$scratch/mutant.log" 2>&1; then
         err "the corpus PASSED a reader that ignores pins — the runner is not exercising the tier rungs"
     elif grep -q 'pin' "$scratch/mutant.log"; then
@@ -1027,7 +1032,7 @@ else
 fi
 
 # harmon-devkit#734: malformed v2 input is refused, never silently accepted.
-# Each row mutates the corpus base policy (the blob-pinned file itself is
+# Each row mutates this repository's fixture base policy (the file itself is
 # never edited) and names the gap it pins. Controls beside the table prove
 # the refusals are no wider than the gaps.
 echo "==> malformed v2 policy input is refused (harmon-devkit#734)"
@@ -1121,7 +1126,7 @@ console.log("  ✓ independent proposals require distinct families under either 
 // Controls: the refusals are no wider than the gaps.
 // #733: an absent spend pointer still means no spend policy, and a pointer
 // naming a present [spend.*] table still resolves.
-assert.ok(!Object.hasOwn(base.rigor.standard, "spend"), "the corpus base must leave [rigor.standard].spend absent");
+assert.ok(!Object.hasOwn(base.rigor.standard, "spend"), "the fixture base must leave [rigor.standard].spend absent");
 assert.deepEqual(resolvePolicy(base).spend, { policy: null, max_tokens: null, max_usd: null, status: "UNENFORCED" });
 const namedSpend = structuredClone(base);
 namedSpend.spend = { capped: { max_tokens: 100 } };
@@ -1687,6 +1692,71 @@ for (const [name, edit, opts, want] of answers) {
   }
   console.log(`  ✓ ${name}`);
 }
+// #2659: numeric choices replace just the requested limits, after profile selection.
+const standard = copy(v2, d => { d.run = { example: { rigor: "standard", breadth: "deep", strategy: "plan" } }; });
+for (const selection of [{}, { breadth: "standard" }, { run: "example" }]) {
+  const [lanes, runs] = selection.run ? [4, 20] : [3, 6];
+  const limits = opts => {
+    const { max_parallel_agents, max_in_flight, max_agent_runs } = resolvePolicy(standard, { ...selection, ...opts }).breadth;
+    return [max_parallel_agents, max_in_flight, max_agent_runs];
+  };
+  assert.deepEqual(limits({}), [lanes, lanes, runs]);
+  assert.deepEqual(limits({ lanes: 2 }), [2, lanes, runs]);
+  assert.deepEqual(limits({ maxInFlight: 6 }), [lanes, 6, runs]);
+  assert.deepEqual(limits({ maxAgentRuns: 1 }), [lanes, lanes, 1]);
+  assert.deepEqual(limits({ lanes: 2, maxInFlight: 6, maxAgentRuns: 101 }), [2, 6, 101]);
+}
+for (const policy of [v2, null]) {
+  assert.throws(() => resolvePolicy(policy, { lanes: "auto" }), /--lanes auto requires schema_version = 3/);
+}
+assert.throws(() => resolvePolicy(v2, { lanes: 4 }), /in-flight 3.*parallel-lanes 4.*in-flight.*4.*parallel-lanes.*3/);
+assert.throws(() => resolve(undefined, { lanes: 6, maxInFlight: 2 }), /in-flight 2.*parallel-lanes 6.*in-flight.*6.*parallel-lanes.*2/);
+for (const key of ["lanes", "maxInFlight", "maxAgentRuns"]) for (const value of [0, -1, 1.5, 2 ** 53, "3", null]) {
+  assert.throws(() => resolvePolicy(v2, { [key]: value }), /integer/);
+  assert.throws(() => resolve(undefined, { [key]: value }), /integer/);
+}
+for (const selection of [{}, { profile: "fleet" }, { breadth: "deep" }]) {
+  const baseline = resolve(undefined, selection);
+  const only = resolve(undefined, { ...selection, maxAgentRuns: 101 });
+  assert.deepEqual(only.orchestration, baseline.orchestration);
+  assert.deepEqual(only.run.breadth.max_agent_runs, { value: 101, source: "operator", overrides: baseline.run.breadth.max_agent_runs });
+  const all = resolve(undefined, { ...selection, lanes: 2, maxInFlight: 6, maxAgentRuns: 9 });
+  assert.deepEqual([all.orchestration.lanes.value, all.orchestration.max_in_flight.value, all.run.breadth.max_agent_runs.value], [2, 6, 9]);
+  assert.deepEqual(all.run.breadth.max_parallel_agents, baseline.run.breadth.max_parallel_agents);
+}
+assert.throws(() => resolvePolicy(v2, { strategy: "council", maxAgentRuns: 2 }), /max_agent_runs=2.*no smaller.*max_agent_runs >= 3/);
+assert.throws(() => resolvePolicy(v2, { strategy: "orchestrate", lanes: 1, maxInFlight: 1 }), /max_parallel_agents >= 2.*max_in_flight >= 2/);
+const team = d => { d.strategy.orchestrate.min_agents = 4; };
+assert.throws(() => resolve(team, { strategy: "orchestrate", maxAgentRuns: 2 }), /min_agents.*3.*max_agent_runs >= 3/);
+assert.equal(resolve(team, { strategy: "orchestrate", maxAgentRuns: 3 }).run.breadth.max_agent_runs.value, 3);
+const governedLimits = resolvePolicy(copy(v2, d => { d.breadth.standard.max_agent_runs = 99; }), { mergeBaseDoc: v2, lanes: 2 });
+assert.equal(governedLimits.breadth.max_agent_runs, 6);
+assert.equal(governedLimits.breadth.max_parallel_agents, 2);
+const smallBranch = copy(v2, d => { d.breadth.standard.max_parallel_agents = 2; });
+assert.equal(resolvePolicy(smallBranch, { mergeBaseDoc: v2, lanes: 3 }).breadth.max_parallel_agents, 3);
+const four = copy(v2, team);
+const parallelFour = (lanes, maxInFlight) => resolvePolicy(four, { strategy: "orchestrate", lanes, maxInFlight });
+assert.throws(() => parallelFour(2, 1), /raise in-flight to 4 and parallel-lanes to 4/);
+assert.equal(parallelFour(4, 4).breadth.max_in_flight, 4);
+assert.throws(() => parallelFour(3, 4), /max_parallel_agents >= 4/);
+assert.throws(() => parallelFour(4, 3), /raise in-flight to 4/);
+assert.throws(() => parallelFour(5, 2), /raise in-flight to 5/);
+for (const [policy, required] of [[opts => resolvePolicy(v2, opts), 2], [opts => resolve(team, opts), 3]]) {
+  const limits = (maxInFlight, maxAgentRuns) => policy({ strategy: "orchestrate", lanes: 4, maxInFlight, maxAgentRuns });
+  assert.throws(() => limits(3, 1), new RegExp(`raise in-flight to 4.*max_agent_runs >= ${required}`));
+  assert.doesNotThrow(() => limits(4, required));
+  assert.throws(() => limits(4, required - 1), /max_agent_runs >=/);
+  assert.throws(() => limits(3, required), /raise in-flight to 4/);
+}
+const oversubscribed = d => Object.assign(d.orchestration, { lanes: 8, max_lanes: 8, max_in_flight: 5 });
+assert.equal(resolve(oversubscribed).orchestration.lanes.value, 8);
+assert.throws(() => resolve(oversubscribed, { maxAgentRuns: 7 }), /in-flight 5.*parallel-lanes 8/);
+for (const opts of [{ lanes: 2 }, { maxInFlight: 4 }, { maxAgentRuns: 1 }, { lanes: 2, maxInFlight: 6, maxAgentRuns: 9 }]) {
+  const b = resolvePolicy(null, opts).breadth;
+  assert.deepEqual([b.max_parallel_agents, b.max_in_flight, b.max_agent_runs], [opts.lanes ?? 3, opts.maxInFlight ?? 9, opts.maxAgentRuns ?? 6]);
+}
+assert.throws(() => resolvePolicy(null, { lanes: 10 }), /in-flight 9.*parallel-lanes 10/);
+console.log("  ✓ independent session limits, strategy minima and merge-base defaults");
 // #2467: the same topology has the same cost under any table name.
 // Cursory allows two runs and one concurrent agent in both fixtures.
 for (const [name, topology, min_agents, parallel, synthesis, v2Needs, v3Needs] of [
@@ -1991,7 +2061,7 @@ console.log("  ✓ a branch that deletes a v3 policy is governed by the merge ba
 const absent = resolvePolicy(copy(v3), { ...V3, mergeBasePolicyAbsent: true });
 assert.equal(absent.policy_schema_version, undefined, "an absent merge base governs with the built-in fallback");
 assert.throws(() => resolvePolicy(copy(v3, (d) => { delete d.orchestration; }), { ...V3, mergeBasePolicyAbsent: true }), /\[orchestration\]/);
-assert.throws(() => resolvePolicy(copy(v3), { ...V3, mergeBasePolicyAbsent: true, lanes: 4 }), /--lanes select schema v3/);
+assert.equal(resolvePolicy(copy(v3), { ...V3, mergeBasePolicyAbsent: true, lanes: 4 }).breadth.max_parallel_agents, 4);
 console.log("  ✓ an added v3 policy is validated and governed by the built-in fallback");
 // A candidate of the other shape is validated with no operator selections;
 // the governing base receives them all.
@@ -2043,6 +2113,13 @@ v3_cli "the JSON output carries the run scope" 3 '"fix_pushes": {' out --policy 
 v3_cli "the text report names an operator override" 3 'lanes=8 (operator; overrides "auto" from default)' out \
     --policy "$v3_base" --lanes 8 --max-in-flight 20
 v3_cli "--profile selects a profile" 3 'tier="frontier" (profile)' out --policy "$v3_base" --profile fleet
+v3_cli "v2 numeric limits" 0 'max_agent_runs=9 max_parallel_agents=2 max_in_flight=6' out \
+    --policy "$fixtures/policy.toml" --registry "$fixtures/agent-registry.json" --task-targets "$fixtures/task-targets.json" --breadth standard --lanes 2 --max-in-flight=6 --max-agent-runs 9
+v3_cli "v3 run override" 3 'max_agent_runs=9 (operator' out --policy "$v3_base" --profile fleet --max-agent-runs=9
+v3_cli "reject a repeated limit" 2 'only once' err --policy "$v3_base" --max-agent-runs 1 --max-agent-runs=2
+v3_cli "missing count" 2 'requires a value' err --policy "$v3_base" --max-agent-runs
+v3_cli "fractional count" 2 'integer >= 1' err --policy "$v3_base" --max-agent-runs 2.5
+v3_cli "old closure cannot drop runs" 1 'predates --max-agent-runs' err --closure "$scratch/anyclosure" --policy "$v3_base" --max-agent-runs=7
 v3_cli "--run against a v3 file names [profile.*]" 1 '[profile.*]' err --policy "$v3_base" --run fleet
 v3_cli "--profile against a v2 file is refused" 1 'select schema v3 orchestration settings' err \
     --policy "$fixtures/policy.toml" --registry "$fixtures/agent-registry.json" --profile fleet
@@ -3211,7 +3288,7 @@ fi
 sd_mbrepo="$scratch/sd-mbrepo"
 rm -rf "$sd_mbrepo"
 make_repo "$sd_mbrepo" "$support/devflow-policy.mjs"
-cp "$support"/lib/* "$sd_mbrepo/scripts/lib/"
+cp -R "$support"/lib/* "$sd_mbrepo/scripts/lib/"
 (
     export GIT_CONFIG_GLOBAL="$scratch/gitconfig" GIT_CONFIG_NOSYSTEM=1
     cd "$sd_mbrepo"

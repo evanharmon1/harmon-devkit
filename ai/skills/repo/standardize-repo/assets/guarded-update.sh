@@ -1870,6 +1870,7 @@ guarded_update_discover() {
     # dev-flow-support/assets/dev-flow-exit.sh — stage exit wrapper
     # dev-flow-support/assets/devflow-policy.mjs — policy resolution
     # dev-flow-support/assets/lib/merge-base-policy.sh — merge-base policy loading
+    # dev-flow-support/assets/lib/review-instructions/README.md — local finder documentation unrelated to the classifier and marker
     # dev-flow-support/assets/lib/toml-lite.mjs — policy parsing
     # dev-flow-support/assets/render-dev-flow.mjs — run record rendering
     # dev-flow-support/assets/render-dev-flow.sh — rendering wrapper
@@ -1879,6 +1880,7 @@ guarded_update_discover() {
     # dev-flow-support/assets/settle-wait.sh — settlement polling
     # dev-flow-support/assets/validate-result-schemas.mjs — result validation
     # implement/assets/record-implementer.sh — implementer record management
+    # integrate/assets/ci-failure-sightings.mjs — read-only CI failure history before a re-run
     # integrate/assets/drive-codex-cycle.sh — owner-only cycle orchestration writes
     # integrate/assets/drive-handoff.sh — owner-only handoff writes after an integrator result
     # integrate/assets/gh-ro.sh — GitHub read operations

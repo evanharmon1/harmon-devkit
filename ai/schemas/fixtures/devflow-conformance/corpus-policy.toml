@@ -1,0 +1,629 @@
+# .devflow.toml — the portable execution-policy vocabulary for the Dev Loop.
+# rigor: how much confidence/effort a change gets. strategy: how the work is
+# organized. New in v2: [gates] (which Taskfile target gates which push),
+# [rounds] (vertical appetite: review rounds + wall clock), [breadth]
+# (horizontal scale: agent runs + parallelism), [convergence] (computed stage
+# exits), [role.*] (per-role tier baselines and family/harness preferences),
+# [stage.*] (stage → registry actors), [review_guidelines] (where the one copy
+# of the reviewer instructions lives), [session_defaults] (start-of-session
+# /orchestrate intake defaults). Model-tier CLASSIFICATION lives in
+# agent-registry.json (each model entry carries its stratum); this file holds
+# tier_order, the per-role/per-rigor tier CHOICES, and [tier.matrix] — the
+# risk × complexity matrix that derives an issue's Tier (ADR 2026-09-30 D4).
+# Anchor spec: specs/dev-flow-v2.md (harmon-devkit).
+#
+# Schema v2 is an incompatible change under ADR 2026-08-25: v1 consumers reject
+# this file with a migration hint; v2 consumers refuse the v1/legacy shapes.
+#
+# After an edit, run `task test:devflow-policy` (part of `task verify`). It fails
+# when the vendored .claude/skills/dev-flow-support/assets/devflow-policy.mjs
+# does not accept this file, and skips until `task sync:skills` has vendored
+# that reader. It does not catch an unknown or mistyped optional key
+# (docs/guides/devflow.md, "Policy check in verify").
+schema_version = 2
+
+default_rigor    = "standard"
+default_strategy = "plan"
+
+# (ranking) Weakest → strongest; the only definition of "strongest" for rigor:* label
+# conflicts. Retunable (validator requires a permutation of [rigor.*] keys).
+rigor_order = ["cursory", "light", "standard", "thorough", "deep", "forensic"]
+
+# (ranking) The model-capability ladder, weakest → strongest. The strata
+# CLASSIFY registry models — every model entry in agent-registry.json
+# families[].models[] carries `tier: "<rung>"` (frontier is opus-class, apex
+# mythos-class), and a family with two models at one rung marks one
+# `default: true` — so resolving a model is a registry lookup: the resolved
+# family's model at the resolved rung. Two tier:<role>:* labels for the same
+# role resolve to whichever sorts later here (a conflict only ever buys more
+# capability). An unqualified tier:<value> label is not a role override: it is
+# the issue's stored Tier — a cache of the derived Tier, or the pinned Tier when
+# tier:pinned is also present.
+# The bottom rung is `micro`: the smallest qualified model, hosted or
+# self-hosted — a capability, not where the model runs (that is the registry's
+# `-local` harness variants). `local` is its deprecated alias (ADR 2026-12-20):
+# a policy may still declare it in place of `micro`, and the other spelling,
+# wherever it appears, resolves as the declared rung with a warning.
+# `adaptive` is retired (ADR 2026-09-30 D8): it is not a rung, a leftover
+# tier:adaptive label resolves as if absent with a warning, and `adaptive` as
+# a configured or operator tier is rejected. Escalation climbs one rung at a time in
+# this order, fires on failure/refusal/operator policy — never cost alone —
+# only where the resolved rigor's tier_escalation allows it, and never
+# switches family or vendor (family fallback is [role.*].families' separate,
+# horizontal axis). An exhausted ladder stops with a report.
+tier_order = ["micro", "economy", "standard", "frontier", "apex"]
+
+# ── Resolution ──────────────────────────────────────────────────────────────
+#   explicit operator instruction (attributable channel; never issue/PR text)
+#     > rigor:*/strategy:* labels > defaults above > built-in fallback
+# tier:<role>:* labels refine the resolved profile ([role.*] baseline, then
+# the rigor level's *_tier override). The implementer tier has two more
+# rungs (ADR 2026-09-30 D5, 2026-12-26), each setting the implementer only:
+#   operator tier instruction > pinned Tier (tier:pinned, provenance of both
+#   the marker and the value verified) > tier:<role>:* label > derived Tier
+#   ([tier.matrix]) > the resolved rigor's profile
+# Choosing a rigor never displaces the derived Tier. The vendored reader follows
+# this from the skills release that carries harmon-devkit#2054; before it, a
+# chosen rigor's profile outranks the derived Tier.
+# Off-default/off-profile resolutions — including a role tier a pin or a
+# derived Tier leaves below the implementer — are disclosed in the PR body,
+# never corrected. Merge-base rule: when the change under review
+# edits THIS FILE or agent-registry.json, every value read during policy
+# resolution comes from the merge-base copy. Nothing here arms anything;
+# .foreman.toml remains the arming surface, and Foreman derives
+# [verify].default from [gates].pre_pr (foreman#183).
+#
+# Announcement line (worked example — fill in what actually resolved):
+#   rigor: standard (default) → rounds standard: challenge ≤3, review ≤3,
+#   integration ≤4, remediation ≤4, min_rounds 1, wall_clock 720m ·
+#   breadth standard: runs ≤6, parallel ≤3 · tiers orch/impl/chal/rev/integ
+#   = frontier/standard/frontier/standard/economy · strategy: plan (default)
+
+# ── Array semantics (every array key's comment names its kind) ──────────────
+#   preference  ordered any-of: first configured+available entry serves; fall
+#               over on failure/quota — substitution disclosed in the PR body
+#   chain       ordered, consumed strictly in sequence
+#   all-of      unordered set: every entry must be satisfied
+#   allowlist   unordered set: membership restricts what MAY be used — never
+#               an ordering
+#   ranking     ordered scale definition, not a selection
+
+# ── Rigor levels ────────────────────────────────────────────────────────────
+# Each names a [rounds.*] policy, a [breadth.*] envelope, five role tiers,
+# and tier_escalation (whether roles may climb tier_order, one rung at a
+# time).
+# Invariants: orchestrator_tier >= implementer_tier; challenger_tier >=
+# implementer_tier; reviewer_tier >= implementer_tier (ladder order — minima,
+# not maxima). challenger vs reviewer: adversarial design attack is
+# judgment-heavy and rides a stratum above verification review at most levels.
+
+[rigor.cursory]
+rounds            = "cursory"
+breadth           = "cursory"
+orchestrator_tier = "standard"
+implementer_tier  = "economy"
+challenger_tier   = "standard"
+reviewer_tier     = "economy"
+integrator_tier   = "economy"
+tier_escalation   = false
+description       = "Rigor: one quick adversarial glance, economy elsewhere — near-zero-risk changes"
+
+[rigor.light]
+rounds            = "light"
+breadth           = "light"
+orchestrator_tier = "frontier"
+implementer_tier  = "economy"
+challenger_tier   = "frontier"
+reviewer_tier     = "standard"
+integrator_tier   = "economy"
+tier_escalation   = false
+description       = "Rigor: light rounds, frontier orchestrator/challenger, economy implementer"
+
+[rigor.standard]
+rounds            = "standard"
+breadth           = "standard"
+orchestrator_tier = "frontier"
+implementer_tier  = "standard"
+challenger_tier   = "frontier"
+reviewer_tier     = "standard"
+integrator_tier   = "economy"
+tier_escalation   = true
+description       = "Rigor: standard rounds and breadth, frontier challenger, standard implementer — the default"
+
+[rigor.thorough]
+rounds            = "thorough"
+breadth           = "thorough"
+orchestrator_tier = "apex"
+implementer_tier  = "standard"
+challenger_tier   = "apex"
+reviewer_tier     = "frontier"
+integrator_tier   = "economy"
+tier_escalation   = true
+description       = "Rigor: thorough rounds, apex orchestrator/challenger, frontier reviewer"
+
+[rigor.deep]
+rounds            = "deep"
+breadth           = "deep"
+orchestrator_tier = "apex"
+implementer_tier  = "frontier"
+challenger_tier   = "apex"
+reviewer_tier     = "frontier"
+integrator_tier   = "economy"
+tier_escalation   = true
+description       = "Rigor: deep rounds, apex orchestrator/challenger, frontier implementer/reviewer"
+
+[rigor.forensic]
+rounds            = "forensic"
+breadth           = "forensic"
+orchestrator_tier = "apex"
+implementer_tier  = "frontier"
+challenger_tier   = "apex"
+reviewer_tier     = "apex"
+integrator_tier   = "standard"
+tier_escalation   = true
+description       = "Rigor: maximum scrutiny at every role — irreversible failure modes, security, data paths"
+
+# A [rigor.<level>.convergence] table may replace `converged`, `diverging`,
+# or both with a full composed expression, but only when the replacement is
+# provably tighter than the matching [convergence] catalog value.
+
+# ── Rounds — vertical appetite: review rounds, fix cycles, wall clock ───────
+# challenge/review: max heuristic passes per confidence stage; 0 disables the
+# stage (exit `capped`, reason `disabled`). min_rounds is the floor per
+# confidence stage below which the single-empty-round exit cannot fire;
+# effective floor is min(min_rounds, cap).
+# Generated projects set challenge/review and min_rounds to 0 when
+# use_codex_review is off, with their local finder arrays empty below.
+# integration: bounds Codex cloud review cycles and opens the stage only when
+# use_codex_cloud_review is on. Non-Codex-only repositories have no integration
+# review stage until evanharmon1/harmon-devkit#1819; their finder entries remain
+# declarative. Human and CI findings are always answered — uncapped. A fix after
+# the last permitted cycle = `capped`: blocker report naming the unreviewed
+# head, PR stays draft. The verdict is never waived.
+# Only a cycle that reviews something NEW is charged. One whose head differs
+# from the last reviewed head ONLY by a base merge that changed nothing under
+# review re-reads identical code by construction, so it is EXEMPT: it runs,
+# and it spends a separate ceiling of the same size — surfaced by the resolver
+# as `integration_exempt` — instead of `integration`. Exempt is not free: a
+# busy base branch could otherwise spend a whole run re-reviewing code nobody
+# changed. A merge that resolves a conflict, or that touches any file the
+# change under review touches, is ordinary work and charges normally. A cycle
+# requested before CI on a head that CI then fails is the other exempt case
+# ([stage.integration].review_trigger below). The
+# ceiling is derived, not authored — on the operating path it equals
+# `integration`, 0 included, so disabling cloud review leaves no cycle of
+# either kind. A historical (legacy/v1) merge-base decode is the exception: it
+# resolves to 0 even where `integration` is positive, because those shapes
+# spend one shared total and never allowed an exemption at all. This
+# file defines the two ceilings; the integration stage spends them, so the
+# exemption takes effect only once that stage's implementation accounts for
+# it.
+# A carry is tried BEFORE the exemption: when the change's canonical diff
+# digest against the new base is identical to the one a clean verdict already
+# covered, that verdict attests the new head — no review runs and neither
+# ceiling is spent (CI still re-runs in full; the ledger names the head as
+# carried). The exemption covers what a carry cannot prove. Carry takes effect
+# only once the vendored checker, readiness gate, integrator agent, and
+# dev-flow-support result schemas and validator all recognise it (harmon-devkit
+# v0.47.0 or later, via the skills pin); until then every head is reviewed.
+# remediation: bounds fix pushes in the integration stage. Terminal action is
+# escalation with the unresolved findings listed — never abandonment, never
+# promotion past them. 0 = the first finding needing a code fix escalates.
+# wall_clock_min: elapsed-time ceiling for the whole run; at it, stop and
+# post a blocker report — never trim an unfinished stage to fit.
+# full_gate_runs (optional, integer 1..100): per-issue ceiling on full
+# definition-of-done gate runs ([gates].round_code). Absent (the shipped
+# default) = unbounded. A spent budget is a ceiling on work and never a
+# verdict: a gate that last ran red or indeterminate stays red. Add to a
+# [rounds.*] table to cap full gate runs (e.g. `full_gate_runs = 1`); requires
+# harmon-devkit v0.84.0 or later (older policy readers silently ignore it).
+# A fully-disabled custom policy (all caps 0) remains schema-valid for repos
+# that want zero AI review at a level; no shipped level uses one.
+
+# The integration cap opens the stage only when Codex cloud review is enabled.
+# Other reviewers' finder entries take effect once harmon-devkit's integration
+# lifecycle counts every configured reviewer (evanharmon1/harmon-devkit#1819).
+# Until then, repositories with only non-Codex reviewers have no integration
+# review stage.
+[rounds.cursory]
+challenge      = 1
+review         = 1
+integration    = 1
+remediation    = 2
+min_rounds     = 1
+wall_clock_min = 180
+
+[rounds.light]
+challenge      = 2
+review         = 2
+integration    = 3
+remediation    = 3
+min_rounds     = 1
+wall_clock_min = 360
+
+[rounds.standard]
+challenge      = 3
+review         = 3
+integration    = 4
+remediation    = 4
+min_rounds     = 1
+wall_clock_min = 720
+
+[rounds.thorough]
+challenge      = 4
+review         = 4
+integration    = 5
+remediation    = 5
+min_rounds     = 1
+wall_clock_min = 1440
+
+[rounds.deep]
+challenge      = 5
+review         = 5
+integration    = 6
+remediation    = 6
+min_rounds     = 1
+wall_clock_min = 2880
+
+[rounds.forensic]
+challenge      = 6
+review         = 6
+integration    = 8
+remediation    = 8
+min_rounds     = 2   # forensic: a single empty round never ends a stage
+wall_clock_min = 4320
+
+# ── Breadth — horizontal scale: how many agents, how wide ───────────────────
+# max_agent_runs: total dispatches across the run (orchestration +
+# implementation work; review passes are [rounds]'s axis, not counted here).
+# Confidence dispatches are not debited from this implementation envelope,
+# but fail-closed validation still requires its numeric allowance to cover a
+# configured primary finder's one retry; every shipped breadth is therefore >= 2.
+# max_parallel_agents: concurrent ceiling. Strategy compatibility reads both:
+# council needs parallel >= min_agents AND runs >= min_agents + 1; orchestrate
+# needs both >= min_agents. council/orchestrate under cursory (2/1) are
+# documented incompatibilities.
+
+[breadth.cursory]
+max_agent_runs      = 2
+max_parallel_agents = 1
+max_in_flight       = 1
+
+[breadth.light]
+max_agent_runs      = 3
+max_parallel_agents = 2
+max_in_flight       = 2
+
+[breadth.standard]
+max_agent_runs      = 6
+max_parallel_agents = 3
+max_in_flight       = 3
+
+[breadth.thorough]
+max_agent_runs      = 12
+max_parallel_agents = 4
+max_in_flight       = 4
+
+[breadth.deep]
+max_agent_runs      = 20
+max_parallel_agents = 4
+max_in_flight       = 4
+
+[breadth.forensic]
+max_agent_runs      = 30
+max_parallel_agents = 6
+max_in_flight       = 6
+
+[breadth.fleet]
+max_agent_runs      = 30
+max_parallel_agents = 5
+max_in_flight       = 15
+
+# ── Spend — cost ceilings (schema-only, unshipped) ──────────────────────────
+# max_tokens / max_usd are defined in .devflow.schema.json but ABSENT from
+# every shipped envelope: a consumer that cannot measure tokens or spend must
+# report the limit as UNENFORCED rather than claim an enforcement it cannot
+# perform. Add a table only when the repo gains that measurement:
+# [spend.standard]
+# max_tokens = 20000000
+# max_usd    = 25
+
+# ── Gates — which Taskfile target gates which push ──────────────────────────
+# Values are BARE Taskfile target names — never argv, paths, or shell. The
+# validator refuses anything that is not an existing target (no spaces, no
+# slashes), so this file can select among the repo's own commands but never
+# mint one. Consumers compose `task <target>`; Foreman derives
+# [verify].default from pre_pr the same way (foreman#183).
+[gates]
+round_code      = "verify"            # round push touching any code path
+round_docs      = "check"             # diff entirely inside docs_only_paths
+secret_scan     = "security:secrets"  # unconditional, every push
+pre_pr          = "security"          # after asserting a round-gate marker on
+                                      # the head; task ci stays on-demand
+# The ONLY copy of the docs-only allowlist; the push helper re-derives the
+# classification from the diff — never trusts the caller's word for it.
+docs_only_paths = ["docs/**", "specs/**", "*.md"]   # (allowlist)
+# Optional slate-wide concurrency ceiling on full gate runs (integer 1..100);
+# absent (the shipped default) = unbounded. Requires harmon-devkit v0.84.0 or
+# later (older policy readers silently ignore it).
+# max_concurrent_full_gates = 1
+
+# ── Review guidelines — what every reviewer is told, from one file ──────────
+# Names the canonical reviewer instructions: review priorities, the P0–P3
+# severity scale (its single normative statement) and the repository's own
+# invariants. scripts/codex-review.sh reads this table AND the file it names
+# from the review's BASE revision (the merge base for a branch review, the
+# parent for --commit, HEAD for --uncommitted), never from the working tree, so
+# a change cannot rewrite the instructions that review it. `text` is the inline
+# alternative to `file` (mutually exclusive); each *_focus string is appended to
+# the matching local pass only when the CLI is given no focus text of its own.
+# The devkit reader projects this table from harmon-devkit#1289 onward and
+# ignores it before that, when codex-review.sh falls back to the conventional
+# path named here. (harmon-init#1530)
+[review_guidelines]
+file            = "docs/review-guidelines.md"
+challenge_focus = ""
+review_focus    = ""
+
+# ── Session defaults — start-of-session /orchestrate intake defaults ────────
+# Optional repository defaults for how an orchestration session behaves around
+# the execution policy (evanharmon1/harmon-devkit#2511). An operator's
+# per-slate intake answer overrides these defaults and is disclosed in the PR
+# body. Session behavior only — no key or value here may disable a
+# deterministic gate, a handoff-check condition, a policy-required follow-up
+# filing, or a mandatory human approval (always_ask may extend, never remove,
+# scope-changes and cap-overrides; teardown_after_merge refuses branches = true
+# when worktrees = false). The session end condition is a per-slate answer
+# defaulting to slate done rather than a repository policy key.
+[session_defaults]
+dispatch_order               = "orchestrator-choice"
+refill_freed_slot            = true
+mid_session_additions        = "same-milestone"
+on_usage_limit               = "pause-until-reset"
+follow_up_filing             = "required-only"
+always_ask                   = ["scope-changes", "cap-overrides"]   # (all-of)
+lane_permission_prompts      = "single-approval-only"
+escalation_channel           = "push-notification"
+teardown_after_merge         = { branches = true, worktrees = true, tabs = true }
+run_retro                    = true
+status_board_cadence_minutes = 30
+status_board_style           = "combined"
+
+[run.standardize-repo]
+rigor    = "standard"
+breadth  = "fleet"
+strategy = "orchestrate"
+
+# ── Convergence — the exit script computes continue|converged|diverging|capped
+# A catalog of named predicates composed per outcome — not fixed knobs.
+# Per-rigor overrides may only tighten. (Predicate names/shapes are the exit
+# script's surface — harmon-devkit#636.)
+[convergence]
+converged = { all = [ { predicate = "no_gating_findings" } ] }
+diverging = { any = [
+  { predicate = "count_rising", increases = 2 },
+  { predicate = "repeat_after_fix" },
+  { predicate = "provenance_share", min = 0.5, exclude_classes = ["design"] },
+] }
+
+# ── Roles — tier baseline per role; the rigor profile's *_tier overrides ────
+# A role is a contract (result schema + permitted writes), declared in
+# agent-registry.json roles[]. challenger and reviewer are distinct roles
+# with distinct contracts: challenger attacks the design (attack scenarios,
+# design-level findings, de-scaffolding recommendations); reviewer verifies
+# the implementation (consistency evidence, test-gap classes). Both share
+# the common finding core the exit script computes over.
+# families (preference): the first family the operator has configured and
+# authenticated serves the role; fall over on failure/quota — horizontal
+# fallback, disclosed. harnesses (preference, optional): among the registry
+# harnesses that implement this role AND can run the resolved family, first
+# available wins; absent = any registered harness serving the resolved
+# family (every shipped role states it explicitly; absence is for consumers
+# trimming the file). Multiplexers like Herdr make running a role in a non-default
+# harness routine, which is why harness is a preference here rather than a
+# fact of the environment. Resolution per role: family first, then harness
+# within that family — a family with no available harness falls through to
+# the next family. Model = the resolved family's registry model at the
+# resolved tier (its `default` where the family has two at that rung). All
+# slugs resolve against agent-registry.json (families[], harnesses[]); a
+# harness that cannot run the resolved family is skipped, not an error.
+# Family diversity (challenger/reviewer differing from the implementer's
+# family where possible) is a constraint layered on top, per docs.
+[role.orchestrator]
+tier      = "apex"     # the session driving the run
+families  = ["claude", "gpt"]              # (preference) moot when a human
+[role.implementer]
+tier      = "standard"
+families  = ["claude", "gpt", "gemini"]    # (preference)
+harnesses = ["claude-code", "codex-cli", "antigravity"]  # (preference)
+[role.challenger]
+tier      = "frontier" # adversarial design attack — judgment-heavy
+families  = ["gpt", "claude", "gemini"]    # (preference) leads off-family
+                                           # from the implementer by default
+harnesses = ["codex-cli", "claude-code"]  # (preference) — for
+                                           # challenger/reviewer this bites
+                                           # only where the stage's finders[]
+                                           # do not already pin a harness:
+                                           # ordering finder_fallbacks, or a
+                                           # stage with no explicit list
+[role.reviewer]
+tier      = "standard" # verification checkpoint — more mechanical
+families  = ["gpt", "claude", "gemini"]    # (preference)
+harnesses = ["codex-cli", "claude-code"]  # (preference) — same
+                                           # finder-pinning caveat as challenger
+[role.integrator]
+tier      = "economy"  # follows the checker protocol; no judgment required
+families  = ["claude", "gpt"]              # (preference)
+harnesses = ["claude-code"]   # (preference) — live every run:
+                                           # the integrator is the dispatched
+                                           # polling agent driving the cycle,
+                                           # NOT the codex-cloud finder whose
+                                           # verdict it collects
+
+# ── Stages — stage → registry actors ────────────────────────────────────────
+# Actor arrays contain agent-registry.json slugs. Integration also supports
+# finder tables with per-reviewer settings; local commands remain behind
+# registry Taskfile targets. The review_trigger scalar controls timing:
+#   finders           (all-of) every listed finder returns a completed pass at
+#                     the same reviewed_head or the round is incomplete
+#                     (finder_unavailable after one retry — never a round
+#                     silently one finder short)
+#   finder_fallbacks  (preference) tried in order when a primary finder is
+#                     unavailable after its retry; a substituted pass is
+#                     recorded and disclosed in the PR body like an
+#                     off-profile tier
+#   pool              (allowlist, OPTIONAL) registry harness slugs
+#                     eligible to implement on this stage. ABSENT (the
+#                     default) = every registered harness implementing the
+#                     stage's role, ordered by the role's `families`. Present
+#                     = restrict to these. Never a preference order — that is
+#                     [role.*].families' job. N and constraints (council's
+#                     distinct_families) come from strategy and breadth
+# Validation: every actor on a stage must implement that stage's role —
+# implement→implementer, challenge→challenger, review→reviewer,
+# integration→integrator — and a pr-cloud-surface finder is refused on a
+# pre-PR stage. Slugs below resolve against agent-registry.json (#635).
+
+[stage.implement]
+# pool = ["claude-code", "codex", "gemini-cli"]   # restriction only; default
+                                                  # is all implementer-capable
+                                                  # registered harnesses
+
+[stage.challenge]
+finders = ["codex-adversarial"]
+# finder_fallbacks = []
+
+[stage.review]
+finders = ["codex-verification"]
+# finder_fallbacks = []
+
+[stage.integration]
+# The integration cap opens the stage only when Codex cloud review is enabled.
+# Other reviewers' finder entries take effect once harmon-devkit's integration
+# lifecycle counts every configured reviewer (evanharmon1/harmon-devkit#1819).
+# Until then, repositories with only non-Codex reviewers have no integration
+# review stage.
+# Per-repository reviewer defaults; a recorded operator instruction may override
+# them per PR. Codex omits budget/rounds to follow the resolved rounds policy.
+# Completion is current-head evidence from the registered actor, never a timer.
+finder = [
+  { id = "codex-cloud", trigger = "@codex review", completion = { kind = "comment", actor_id = 199175422, body = "Reviewed commit:" }, gates = true, carry = "identity" },
+  { id = "claude", trigger = "@claude review", budget = 2, rounds = 2, completion = { kind = "comment", actor_id = 295644852, body = "Claude Review complete." }, gates = false, carry = "identity" },
+  { id = "greptile", trigger = "@greptileai", budget = 1, rounds = 1, completion = { kind = "review", actor_id = 165735046 }, gates = false, carry = "identity" },
+  { id = "coderabbit-cloud", trigger = "@coderabbitai full review", trigger_incremental = "@coderabbitai review", budget = 3, rounds = { full = [1], incremental = [2, 3] }, completion = { kind = "review", actor_id = 136622811 }, gates = false, carry = "identity-or-incremental" },
+  { id = "gemini", trigger = "/gemini review", budget = 3, rounds = 3, completion = { kind = "review", actor_id = 176961590 }, gates = false, carry = "identity" },
+]
+# finder_fallbacks = []
+# review_trigger: WHEN the integration stage requests its PR-side reviews
+# (every finder above) relative to CI on the head. Absent = "after-ci".
+#   "after-ci"        wait for CI to conclude green, then request — on the
+#                     PR's first head and after every remediation push
+#   "with-push"       request with every push; CI runs alongside
+#   "after-ci-first"  wait for CI on the PR's first head, then request; after
+#                     a remediation push, request with the push
+# Trade-off: after-ci never spends a review on a head CI then fails, but every
+# cycle pays CI time plus the reviewer window back to back; the other two
+# trade an occasional wasted cycle for wall-clock time. Timing only: the
+# readiness gate is unchanged (checks green AND a terminal clean current-head
+# review), and carry and the base-merge exemption apply exactly as above.
+# Cap note: under with-push or after-ci-first, a cycle whose head's CI then
+# concludes FAILED spends integration_exempt, not integration — decided from
+# the CI conclusion on that exact head when the cycle is classified, never by
+# judgement; an indeterminate CI result charges integration normally. Its
+# findings are still adjudicated, and the fix push still spends remediation.
+# A CI-only infrastructure re-run never re-requests a review.
+# It decides only WHEN a review is requested: it never suppresses a cycle the
+# resolved [rounds.*] policy requires and never adds a request beyond it — the
+# one legitimate second cycle on an unchanged head is the one forensic's
+# min_rounds = 2 requires. It takes effect only where the vendored integration
+# stage implements it; until then every request waits for CI, as after-ci.
+review_trigger = "after-ci"
+
+# ── Strategies — how the work is organized ──────────────────────────────────
+# topology/planning/delegation/coordination semantics and the
+# strategy-x-rigor compatibility rules are unchanged from schema v1
+# (docs/guides/devflow.md). Actor selection is [stage.*]'s job; strategies
+# state shape and constraints only.
+[strategy.oneshot]
+topology    = "single-agent"
+planning    = "inline"
+delegation  = "none"
+human_gates = []
+description = "Strategy: single agent, no separate plan phase"
+
+[strategy.plan]
+topology    = "single-agent"
+planning    = "explicit"
+delegation  = "optional"
+human_gates = []
+description = "Strategy: agent plans then implements; no human plan gate"
+
+[strategy.plan-approved]
+topology    = "single-agent"
+planning    = "explicit"
+delegation  = "optional"
+human_gates = ["after-plan"]
+description = "Strategy: plan requires human approval before implementation"
+
+[strategy.orchestrate]
+topology     = "lead-and-workers"
+planning     = "explicit"
+delegation   = "required"
+coordination = "parallel-when-independent"
+min_agents   = 2
+human_gates  = []
+description  = "Strategy: lead agent delegates bounded work to parallel workers"
+
+[strategy.council]
+topology         = "independent-proposals"
+planning         = "independent"
+delegation       = "required"
+selection        = "judge"
+synthesis        = true
+min_agents       = 2
+distinct_families = true   # proposers drawn from the implement stage's
+                           # eligible harnesses (pool where present) must span
+                           # distinct families where the eligibility allows it
+human_gates      = []
+description      = "Strategy: independent proposals, judged; best or synthesis wins (2+ agents)"
+
+[strategy.human-led]
+topology    = "human-directed"
+planning    = "collaborative"
+delegation  = "optional"
+human_gates = ["after-discovery", "after-plan", "before-publication"]
+description = "Strategy: human owns central decisions; AI does bounded pieces"
+
+# ── Tier matrix — an issue's Tier from Risk × Complexity ────────────────────
+# Rows are Complexity (xs … xl), columns Risk (trivial … critical); every cell
+# is a tier_order rung. Risk-dominant by design (ADR 2026-09-30 D4). The reader
+# derives an unpinned issue's Tier from this matrix on EVERY read; a Tier
+# stored on the issue is a cache it compares against, never an input. A pinned
+# Tier (tier:pinned) is read as stored. The derived or pinned Tier seeds the
+# implementer tier only; the other roles keep the resolved profile's tiers.
+# Absent matrix + a classified issue = indeterminate, never a guess.
+[tier.matrix]
+xs = { trivial = "micro",    low = "micro",    medium = "economy",  high = "standard", critical = "frontier" }
+s  = { trivial = "micro",    low = "economy",  medium = "standard", high = "standard", critical = "frontier" }
+m  = { trivial = "economy",  low = "standard", medium = "standard", high = "frontier", critical = "apex" }
+l  = { trivial = "standard", low = "standard", medium = "frontier", high = "frontier", critical = "apex" }
+xl = { trivial = "frontier", low = "frontier", medium = "frontier", high = "apex",     critical = "apex" }
+
+# ── Model tiers ─────────────────────────────────────────────────────────────
+# [tier.matrix] above is the only [tier.*] table in schema v2. The v1
+# family→model maps, escalate_to chains, and the local-endpoint binding all
+# restated registry facts and are gone:
+#   - stratum classification → agent-registry.json: each families[].models[]
+#     entry carries `tier` (and `default: true` where a family has two models
+#     at one rung), e.g.
+#       { "slug": "fable",  "display_name": "Fable",  "tier": "apex"     }
+#       { "slug": "opus",   "display_name": "Opus",   "tier": "frontier" }
+#       { "slug": "sonnet", "display_name": "Sonnet", "tier": "standard" }
+#       { "slug": "haiku",  "display_name": "Haiku",  "tier": "economy"  }
+#   - escalation chains → derived: one rung up tier_order (see top of file)
+#   - local endpoint binding → the registry's `-local` harness variants
+#     (ADR 2026-08-07) already carry it; where a model runs is a harness fact,
+#     independent of its rung (a `micro` model may be hosted or self-hosted)
+# Adding a model is now ONE edit in ONE file (the registry); this file never
+# names a concrete model. Both files resolve under the merge-base rule when
+# edited by the change under review.

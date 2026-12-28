@@ -49,6 +49,12 @@
       "type": "string",
       "minLength": 1
     },
+    "fix_tests": {
+      "description": "The Taskfile targets that show the fix of this round works: the narrowest ones. Optional: a first implementation or a change to documentation names none. The run owner passes each name to review/assets/push-fix-round.sh as --fix-test, whose broker runs it. The pattern is the one of a gate name in the policy reader.",
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*(?::[a-z0-9]+(?:-[a-z0-9]+)*)*$" }
+    },
     "synthesis_of": {
       "description": "Ordered source-proposal identities. Present only on the fresh implementer artifact produced when council strategy enables synthesis; optional so ordinary and pre-v2 implementer results remain valid.",
       "type": "array",

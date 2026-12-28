@@ -7,15 +7,19 @@ usage() {
 Usage: push-fix-round.sh --run-id ID --active-state FILE --generation N
   --event ID --remote NAME --branch NAME --host HOST --repo OWNER/REPO
   --against REF --scratch-dir DIR [--stale-event ID] [--rigor LEVEL]
-  [--strategy NAME] [--spent-budget-permission TEXT] [-c NAME=VALUE]...
+  [--strategy NAME] [--fix-test NAME]... [--spent-budget-permission TEXT]
+  [-c NAME=VALUE]...
 
 Run from the clean, committed feature worktree. --against is the owner's
 trusted target branch ref. Scratch must resolve outside that worktree.
 The broker starts the full gate through the merge base's gate runner and
 counts it for the issue of the run, under the limits of the run's record,
-which this command passes by itself. --spent-budget-permission is the
-operator's instruction, only for a merge base whose broker still asks for it;
-a newer one refuses it. A broker from before the gate runner cannot count: this command
+which this command passes by itself. --fix-test names a Taskfile target that
+shows the fix works. The broker runs it after the gate: do not run it by hand
+right before the push. Code after a spent budget owes one.
+--spent-budget-permission is the operator's instruction, only for a merge base
+whose broker still asks for it; a newer one refuses it.
+A broker from before the gate runner cannot count: this command
 says so, and refuses a run that has a limit on full gates until its branch
 is up to date with the default branch.
 A stale event is cancelled only after observing its head absent remotely;
@@ -30,7 +34,7 @@ fail() {
     exit 2
 }
 run_id= active_state= generation= event= remote= branch= host= repo= against= scratch_dir= stale_event=
-policy_args=() transport=() gate_args=() permission=()
+policy_args=() transport=() gate_args=() permission=() fix_tests=()
 while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || usage
     case "$1" in
@@ -47,6 +51,7 @@ while [ "$#" -gt 0 ]; do
     --stale-event) stale_event=$2 ;;
     --rigor | --strategy) policy_args+=("$1" "$2") ;;
     --spent-budget-permission) permission=("$1" "$2") ;;
+    --fix-test) fix_tests+=("$1" "$2") ;;
     -c) transport+=("$1" "$2") ;;
     *) usage ;;
     esac
@@ -113,6 +118,9 @@ if grep -q -- '--run-record' "$broker"; then
     [ -f "$(dirname "$runner")/lib/gate-ledger.mjs" ] && [ ! -L "$(dirname "$runner")/lib/gate-ledger.mjs" ] ||
         fail 'merge base lacks the gate runner lib/gate-ledger.mjs; no branch-code fallback'
 fi
+# The fixer leaves the named tests to the broker: without one that runs them, nobody would.
+[ "${#fix_tests[@]}" -eq 0 ] || grep -q -- '--fix-test' "$broker" ||
+    fail 'the broker of the merge base does not know --fix-test: bring the branch up to date with the default branch, or run the named tests yourself and start again without --fix-test'
 # Gate targets are authorization inputs, so they come from the merge base,
 # never the feature tree; the gate itself still runs the feature payload.
 # Name the Taskfile explicitly: go-task searches enclosing directories when
@@ -253,6 +261,7 @@ push_rc=0
     --devflow-policy-script "$reader" --registry "$closure/agent-registry.json" \
     --gitleaks-script "$closure/scripts/gitleaks-scan.sh" --gitleaks-config "$closure/.gitleaks.toml" \
     --task-targets "$work/task-targets.json" ${policy_args[@]+"${policy_args[@]}"} ${gate_args[@]+"${gate_args[@]}"} \
+    ${fix_tests[@]+"${fix_tests[@]}"} \
     ${transport[@]+"${transport[@]}"} || push_rc=$?
 # The only continuation after a failed broker is read/reconciliation, never
 # another push. Keep the broker's failure even if its push actually landed.

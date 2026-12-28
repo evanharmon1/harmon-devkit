@@ -530,7 +530,10 @@ export function renderBoardFromProjection(projection) {
     ? formatDuration(evaluatedMs - startedMs)
     : 'unknown'
   const slateBarLine = `${slateId} ${bar} ${doneText} · lanes ${counts.working}/${counts.parallelCap} recorded · in-flight ${counts.inFlight}/${counts.maxInFlight} recorded · ${elapsed} · Codex ${counts.codex} · watcher ${factCell(projection.checkpoint.watcher_health, fact => `${fact.state} (last heartbeat ${formatDuration(fact.age_seconds * 1000)} ago)`)}`
-  const slateBarBlock = ['```text', slateBarLine, '```'].join('\n')
+  const unwatchedPanes = [...lanes, ...blockerOnly].filter(lane => !lane.outcome && !lane.facts?.pane?.agent).map(lane => stripEmoji(lane.lane).replace(/`/g, ''))
+  const coverage = projection.checkpoint.watcher_health?.state === 'healthy' && unwatchedPanes.length
+    ? `, pane not watched: ${unwatchedPanes.join(', ')}` : ''
+  const slateBarBlock = ['```text', slateBarLine + coverage, '```'].join('\n')
 
   // Part 2: Lane table, one cell per LANE_TABLE_COLUMNS entry
   const tableLines = [
