@@ -561,12 +561,20 @@ inner = lines('task: Failed to run task "inner": exit status 1', '::group::outer
 chosen = case("inner Task", 1, inner, lines("FAIL before"))
 assert chosen["test"] == "outer" and [f["line"] for f in chosen["failures"]] == ["FAIL before", "FAIL after"]
 case("stacked marks", 1, lines("##[error]✗ ✖ check failed"), lines("::error title=test:suite::check failed"))
+stacked = lines("##[error]other", "::error title=suite::##[error]✗ real failure", "tail")
+assert [f["line"] for f in case("annotated cross", 1, stacked, lines("real failure"))["failures"]] == ["real failure"]
+case("workflow annotation", 1, lines("::error title=suite::real failure", "tail"), lines("real failure"))
+trailer = 'task: Failed to run task "suite": exit status 1'
+case("empty group", 1, lines("::group::suite", "::endgroup::", trailer, "connection reset"), lines("connection reset"))
+case("status group", 1, lines("connection reset", "::group::suite", "exit 1", "::endgroup::", trailer), lines("connection reset"))
+case("Task trailer", 1, lines("connection reset", trailer), lines("connection reset"))
+case("only Task status", 2, lines('task: "suite" failed: exit status 1'))
 cancelled = dict(prior, conclusion="cancelled", head_branch=None)
 result = case("cancelled last attempt", 1, a, b, runs_1=page("workflow_runs", [run, cancelled]),
               runs_10_jobs_1=page("jobs", [old]))
 assert result["failures"][0]["matches"][0]["branch"] == "unknown"
-case("missing earlier attempt", 2, a, b, runs_1=page("workflow_runs", [run, cancelled]),
-     runs_10_jobs_1=page("jobs", [green]))
+case("jobless first attempt", 0, a, runs_10_jobs_1=page("jobs", [green]))
+case("jobless last attempt", 0, a, runs_10_jobs_1=page("jobs", [old]))
 network = lines("##[error]download failed with HTTP 502", "##[error]Process completed with exit code 1.")
 result = case("network", 1, network, network, jobs_30=dict(job, steps=[dict(step, name="Download")]))
 assert result["test"] == "Download" and [r["line"] for r in result["failures"]] == ["download failed with HTTP 502"]
@@ -608,8 +616,6 @@ for label, changed in [
     ("job list unavailable", {"runs_10_jobs_1": None}),
     ("job page missing", {"runs_10_jobs_1": page("jobs", [old], 2)}),
     ("no second job page", {"runs_10_jobs_1": page("jobs", [green] + siblings, 101), "runs_10_jobs_2": None}),
-    ("no attempt 1", {"runs_10_jobs_1": page("jobs", [green])}),
-    ("no attempt 2", {"runs_10_jobs_1": page("jobs", [old])}),
     ("wrong run", {"runs_10_jobs_1": page("jobs", [green, job])}),
     ("missing date", {"runs_10_jobs_1": page("jobs", [green, dict(old, completed_at=None)])}),
 ]:
@@ -640,7 +646,7 @@ case("temporary file only", 1, lines("FAIL /tmp/random.123"), lines("FAIL /tmp/r
 other = dict(run, id=15)
 beside = dict(runs_1=page("workflow_runs", [run, prior, other]), runs_10_jobs_1=page("jobs", [green]),
               runs_15_jobs_1=page("jobs", [dict(old, id=16, run_id=15)]), jobs_16_logs=b)
-assert "attempt" in case("attempt gap beside match", 1, a, **beside)["reason"]
+assert not case("jobless attempt beside match", 1, a, **beside)["gaps"]
 case("page gap beside match", 1, a, **{**beside, "runs_10_jobs_1": None})
 case("missing middle page", 1, a, b, runs_1=page("workflow_runs", first, 201), runs_2=None,
      runs_3=page("workflow_runs", [prior], 201))
@@ -719,22 +725,25 @@ case("agent refusal", 2, a, program=copy, agent=True)
 assert not log.read_text()
 copy.unlink()
 
-for skill, pointer in (("integrate", "flaked job only"), ("orchestrate", "Re-run a CI job once")):
-    _, header, body = (assets.parents[1] / skill / "SKILL.md").read_text().split("---", 2)
-    if skill == "integrate":
-        assert "Bash(node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs:*)" in header
-        assert "node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs --repo" in body
-    prose = " ".join(body.split())
-    assert prose.count(helper.name) == 1
-    assert pointer in prose and "CI failure check below" in prose.split(pointer)[1][:110]
-    assert "\n\n**CI failure check.**" in body and "CI failure check above" in body
-    rule = prose.split("**CI failure check.**")[1][:780]
-    for phrase in (helper.name, "Only 0 for every such job", "On 1, never re-run. Fix or file the failure",
-                   "On 2, do not re-run. Ask the maintainer and say what was missing", "prior sighting vetoes",
-                   "report the blocker", "Without a run record, log checks and retries on the PR",
-                   'gh run view <run-id> --repo "$repo" --json jobs', "databaseId", "every failed or timed-out job",
-                   "only report others' results", "If there are none or the answer omits a failed test, treat it as 2"):
-        assert phrase in rule, (skill, phrase)
+_, header, body = (assets.parent / "SKILL.md").read_text().split("---", 2)
+assert "Bash(node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs:*)" in header
+assert body.count(helper.name) == 1 and "flaked job only under the CI failure check below" in body
+before, rule = body.split("- **CI failure check.**")
+rule, after = rule.split("\n- ", 1)
+assert "Diagnose every failed workflow" in before and "CI failure check above" in after
+for phrase in ("If the PR could have caused the failure, fix it without a lookup and never re-run it",
+               "Record any re-run in a PR comment", "where `orchestrate` specifies", "Check that record first",
+               "A recorded re-run or sighting rules out a re-run", "Before any other re-run",
+               "every failed or timed-out job", "only report others' results", "databaseId",
+               'gh run view <run-id> --repo "$repo" --json jobs',
+               'node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs --repo "$repo" --job <job-id>',
+               "Only 0 for every such job permits one re-run", "On 1, never re-run. File and fix the flake",
+               "On 2, no qualifying jobs, or an answer that omits a test you see failing, do not re-run",
+               "Report what could not be read alongside the failure"):
+    assert phrase in rule, phrase
+orchestrate = (assets.parents[1] / "orchestrate/SKILL.md").read_text()
+assert helper.name not in orchestrate and "Before any re-run, apply the CI failure check in `integrate`." in orchestrate
+assert "Re-run a CI job once | Only under the CI failure check and workflow safety check in `integrate`" in orchestrate
 print("CI failure sightings: PASS")
 SIGHTINGS
 

@@ -1880,6 +1880,7 @@ guarded_update_discover() {
     # dev-flow-support/assets/settle-wait.sh — settlement polling
     # dev-flow-support/assets/validate-result-schemas.mjs — result validation
     # implement/assets/record-implementer.sh — implementer record management
+    # integrate/assets/ci-failure-sightings.mjs — read-only CI failure history before a re-run
     # integrate/assets/drive-codex-cycle.sh — owner-only cycle orchestration writes
     # integrate/assets/drive-handoff.sh — owner-only handoff writes after an integrator result
     # integrate/assets/gh-ro.sh — GitHub read operations

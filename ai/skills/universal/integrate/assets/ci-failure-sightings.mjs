@@ -79,8 +79,9 @@ async function* batches(items, fetch) {
 }
 
 const stamp = /^\d{4}-\d\d-\d\dT[\d:.]+Z /
-const clean = raw => stripVTControlCharacters(raw).replace(stamp, '').replace(/[\p{Cc}\p{Cf}\p{Z}]+/gu, ' ')
-  .trim().replace(/^(?:(?:##\[error\]|::error(?: .*?)?::|[✗✘✖❌])\s*)+/, '')
+const prefix = /^(?:(?:##\[error\]|::error(?: .*?)?::|[✗✘✖❌])\s*)+/
+const plain = raw => stripVTControlCharacters(raw).replace(stamp, '').replace(/[\p{Cc}\p{Cf}\p{Z}]+/gu, ' ').trim()
+const clean = raw => plain(raw).replace(prefix, '')
 const duration = /\b(?:(?:\d+h)?(?:\d+m)?\d+(?:\.\d+)?\s*(?:[munµ]?s|sec(?:onds?)?|min(?:utes?)?|hours?|[hm])|\d+:\d\d:\d\d(?:\.\d+)?)\b/gi
 const normalize = line => clean(line)
   .replace(/(\/(?:tmp|_temp)\/)([^/\s]+\/)*([^/\s]+)/g, (_, root, dir, tail) => root + '<tmp>' + (dir ? '/' + tail : ''))
@@ -96,34 +97,36 @@ function subject(rows, job) {
   const lines = rows.filter(row => {
     const time = Date.parse(row.match(stamp)?.[0].trim())
     return time >= from && time < until
-  }).map(row => stripVTControlCharacters(row).replace(stamp, '').trim())
+  }).map(plain)
   const exit = lines.findLastIndex(line => /^##\[error\]Process completed with exit code \d+\.?$/i.test(line))
   if (exit >= 0) lines.length = exit
   const target = [...lines.join('\n').matchAll(/task: Failed to run task "([^"\n]+)"/g)].at(-1)?.[1]
-  const stack = [], whole = [], marked = new Set(), errors = new Set()
-  let scoped, last
+  const stack = [], whole = [], scoped = []
   for (const raw of lines) {
     const start = raw.match(/^(?:##\[group\]|::group::)(.+)/)?.[1]
-    if (start) {
-      stack.push(clean(start))
-      if (stack.at(-1) === target) scoped ??= []
-    } else if (/^(?:##\[endgroup\]|::endgroup::)/.test(raw)) stack.pop()
+    if (start) stack.push(clean(start))
+    else if (/^(?:##\[endgroup\]|::endgroup::)/.test(raw)) stack.pop()
     else {
       whole.push(raw)
       if (stack.includes(target)) scoped.push(raw)
     }
   }
-  for (const raw of scoped ?? whole) {
-    const line = normalize(raw)
-    const diagnostic = line.replace(/^(?:TEST |ASSERT |--- )?FAIL(?:ED)?:? /, '')
-    if (!diagnostic || /^(?:process completed with |command )?exit(?:ed)?(?: with)?(?: status| code)? \d+\.?$/i.test(diagnostic)) continue
-    last = line
-    if (raw.startsWith('##[error]')) errors.add(line)
-    if (diagnostic !== line || /^AssertionError\b/.test(line) || /^[✗✘✖❌]/.test(raw)) marked.add(line)
-  }
   report.test = display(clean(target ?? step.name ?? ''))
-  requireRead(report.test && last, 'cannot name failed test or failure line')
-  return marked.size ? [...marked] : errors.size ? [...errors] : [last]
+  for (const part of [scoped, whole]) {
+    const marked = new Set(), errors = new Set()
+    let last
+    for (const raw of part) {
+      const line = normalize(raw), mark = raw.match(prefix)?.[0]
+      const diagnostic = line.replace(/^(?:TEST |ASSERT |--- )?FAIL(?:ED)?:? /, '')
+      if (!diagnostic || /^task: (?:Failed to run task |.*\bexit status \d+\.?$)/.test(diagnostic) ||
+        /^(?:process completed with |command )?exit(?:ed)?(?: with)?(?: status| code)? \d+\.?$/i.test(diagnostic)) continue
+      last = line
+      if (diagnostic !== line || /^AssertionError\b/.test(line) || /[✗✘✖❌]/.test(mark)) marked.add(line)
+      else if (mark) errors.add(line)
+    }
+    if (report.test && last) return marked.size ? [...marked] : errors.size ? [...errors] : [last]
+  }
+  throw new Error('cannot name failed test or failure line')
 }
 
 async function search() {
@@ -160,10 +163,8 @@ async function search() {
     Date.parse(run.created_at) <= end, `invalid run ${run.id}`) &&
     (run.conclusion !== 'success' || run.run_attempt > 1 || run.id === owner.id))
   for await (const [run, jobs] of batches(pending, r => list(`runs/${r.id}/jobs?filter=all`, 'jobs'))) {
-    const attempts = new Set()
     for (const j of jobs.values()) {
       if (!check(j.run_id === run.id && validId(j.run_attempt) && j.run_attempt <= run.run_attempt, `invalid job ${j.id}`)) continue
-      attempts.add(j.run_attempt)
       if (j.conclusion !== 'failure' || (run.id === owner.id && j.run_attempt === current.run_attempt)) continue
       const date = Date.parse(j.completed_at)
       if (!check(Number.isFinite(date) && typeof j.name === 'string' && j.name && !candidates.has(j.id), `missing evidence for job ${j.id}`)) continue
@@ -171,8 +172,6 @@ async function search() {
       candidates.set(j.id, { run: run.id, job: j.id, name: display(clean(j.name)), attempt: j.run_attempt,
         branch: display(clean(typeof run.head_branch === 'string' && run.head_branch || 'unknown')), date: j.completed_at, sha: run.head_sha })
     }
-    if (run.conclusion === 'cancelled') attempts.add(run.run_attempt)
-    if (jobs.size && run.status === 'completed') check(attempts.size === run.run_attempt, `missing attempt of run ${run.id}`)
     if (run.id === owner.id) {
       const listed = jobs.get(current.id)
       check(listed?.conclusion === 'failure' && listed.run_attempt === current.run_attempt &&
