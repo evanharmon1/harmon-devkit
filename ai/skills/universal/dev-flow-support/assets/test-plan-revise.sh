@@ -1076,6 +1076,96 @@ ambiguousPolicy.profile = addition(4).profile
 resolved.refuse('add-issue', { input: ambiguousPolicy, flags: policyFlags }, /not both/)
 console.log('  PASS: additions and done-with-addition project complete resolver JSON identically to lane-init')
 
+// #2659: resolve the actual intake arguments for the slate and for a different lane rigor.
+for (const answers of [{ 'parallel-lanes': 2, 'in-flight': 6 }, { 'agent-runs': 1 }]) {
+  const f = fixture()
+  const file = join(f.repo, 'limits.json')
+  const authored = join(f.repo, '.devflow.toml')
+  writeFileSync(authored, readFileSync(join(assets, '../../../../../.devflow.toml')))
+  writeFileSync(file, JSON.stringify({ mode: 'customize', answers }))
+  const read = (script, ...args) => JSON.parse(execFileSync(process.execPath, [join(assets, script), ...args], { cwd: f.repo, encoding: 'utf8' }))
+  const ask = (cmd) => read('../../orchestrate/assets/intake.mjs', cmd, '--answers', file)
+  const flags = ask('args')
+  const resolve = (...args) => read('devflow-policy.mjs', 'resolve', '--policy', authored, '--json',
+    '--registry', join(assets, '../../../../../agent-registry.json'), '--task-targets', join(assets, '../../../../schemas/fixtures/devflow-conformance/task-targets.json'), ...args)
+  const session = planPolicy(resolve(...flags), { operatorPins: ask('pins') })
+  const expected = answers['agent-runs'] ? [3, 3, 1] : [2, 6, 6]
+  const counts = ({ breadth: b }) => [b.max_parallel_agents, b.max_in_flight, b.max_agent_runs]
+  assert.deepEqual(counts(session), expected)
+  const initial = { ...f.plan, policy: session, lane_profiles: [{ lane: 'l1', policy: session }],
+    dispatcher: { ...f.plan.dispatcher, parallel_cap: expected[0] } }
+  if (!answers['agent-runs']) {
+    const pins = session.operator_pins
+    const refuseSlate = (policy, message) => f.refuse('genesis', { input: { ...initial, policy } }, message)
+    refuseSlate(planPolicy(resolve(), { operatorPins: pins }), /\bplan\.policy: max_parallel_agents 3 has invalid intake pin 2/)
+    refuseSlate({ ...session, operator_pins: pins.map(pin => pin.startsWith('intake recorded = ') ? 'intake recorded = {' : pin) },
+      /\bplan\.policy: invalid intake marker/)
+    refuseSlate({ ...session, operator_pins: [...pins, 'intake parallel-lanes = {"answer":3,"default":3,"source":"operator"}'] },
+      /\bplan\.policy: incomplete or duplicate sourced limits/)
+  }
+  const deep = resolve('--rigor', 'deep')
+  const other = addition(2)
+  const retained = { ...initial, issues: [...initial.issues, { ...other.issue, verdict: 'handed-off', pr: 102 }],
+    merge_queue: [{ issue: 2, pr: 102 }], retained_lanes: [{ lane: other.lane, state: 'pending', policy: planPolicy(deep) }] }
+  f.refuse('genesis', { input: retained }, answers['agent-runs'] ? /l2.*max_agent_runs.*20.*1/ : /l2.*max_in_flight.*4.*6/)
+  f.ok('genesis', { input: initial })
+  const policyPath = join(f.repo, 'lane.json')
+  const opts = { input: resolvedAddition(2), flags: ['--policy', policyPath] }
+  writeFileSync(policyPath, JSON.stringify(deep))
+  f.refuse('add-issue', opts, /l2.*max_parallel_agents.*4.*(?:2|3)/)
+  f.refuse('replace-unprovisioned', { flags: ['--lane', 'l1', '--run-id', 'fresh', ...opts.flags] }, /l1.*max_in_flight.*4.*(?:6|3)/)
+  const replay = read('../../orchestrate/assets/intake.mjs', 'args', '--slate', 's')
+  if (!answers['agent-runs']) {
+    const original = readFileSync(authored, 'utf8')
+    for (const profile of [['--breadth', 'standard'], ['--run', 'standardize-repo']]) {
+      const g = fixture()
+      const askNamed = cmd => read('../../orchestrate/assets/intake.mjs', cmd, '--answers', file, ...profile)
+      const selected = askNamed('args')
+      const policy = planPolicy(resolve(...selected), { operatorPins: askNamed('pins') })
+      g.ok('genesis', { input: { ...g.plan, policy, lane_profiles: [{ lane: 'l1', policy }],
+        dispatcher: { ...g.plan.dispatcher, parallel_cap: 2 } } })
+      const path = join(g.repo, 'named.json')
+      const add = { input: resolvedAddition(2), flags: ['--policy', path] }
+      writeFileSync(path, JSON.stringify(resolve('--rigor', 'deep', ...selected.slice(2, 6))))
+      g.refuse('add-issue', add, /l2.*max_agent_runs.*20.*(?:6|30)/)
+      const breadth = profile[0] === '--breadth'
+      const expectedRuns = breadth ? 6 : 30
+      writeFileSync(authored, original.replace(breadth
+        ? /(\[breadth\.standard\][^[]*?max_agent_runs\s*=\s*)6/
+        : /(\[breadth\.fleet\][^[]*?max_agent_runs\s*=\s*)30/, '$1' + (expectedRuns + 2))
+        .replace(/(\[breadth\.standard\][^[]*?max_parallel_agents\s*=\s*)3/, '$12'))
+      const saved = read('../../orchestrate/assets/intake.mjs', 'args', '--slate', 's', '--repo-root', g.repo)
+      assert.deepEqual(saved, selected)
+      const lane = (...args) => resolve(...(breadth ? ['--rigor', 'deep'] : []), ...args)
+      assert.deepEqual(counts(lane(...profile, ...selected.slice(2, 6))), [2, 6, expectedRuns + 2])
+      writeFileSync(path, JSON.stringify(lane(...saved)))
+      const published = g.ok('add-issue', add)
+      assert.deepEqual(counts(published.lane_profiles[1].policy), [2, 6, expectedRuns])
+      assert.ok(lanePolicyProjection(published, published.lanes[1], path).disclosures.some(
+        ({ detail }) => detail === 'agent-runs ' + expectedRuns + ' (default ' + expectedRuns + ', source profile)'))
+      writeFileSync(authored, original)
+    }
+  }
+  assert.deepEqual(replay, flags)
+  writeFileSync(policyPath, JSON.stringify(resolve('--rigor', 'deep', ...replay)))
+  const next = f.ok('add-issue', opts)
+  const runPins = policy => policy.operator_pins.filter(pin => pin.startsWith('intake agent-runs = '))
+  assert.deepEqual(runPins(next.lane_profiles[1].policy), answers['agent-runs'] ? runPins(session) : [])
+  const runs = answers['agent-runs'] ?? 20
+  assert.deepEqual(next.lane_profiles.map(({ policy }) => counts(policy)), [expected, [expected[0], expected[1], runs]])
+  const projected = lanePolicyProjection(next, next.lanes[1], policyPath)
+  const detail = projected.disclosures.filter(({ kind }) => kind === 'session limit').map(({ detail }) => detail)
+  assert.deepEqual(detail, answers['agent-runs'] ? [
+    'parallel-lanes 3 (default 3, source profile)', 'in-flight 3 (default 3, source profile)', 'agent-runs 1 (default 6, source operator)',
+  ] : ['parallel-lanes 2 (default 3, source operator)', 'in-flight 6 (default 3, source operator)', 'agent-runs 20 (default 20, source profile)'])
+  if (!answers['agent-runs']) {
+    const extra = resolve('--rigor', 'deep', ...replay, '--max-agent-runs', '20')
+    writeFileSync(policyPath, JSON.stringify(extra))
+    assert.deepEqual(lanePolicyProjection(next, next.lanes[1], policyPath).disclosures, projected.disclosures)
+  }
+}
+console.log('  PASS: sourced slate limits bind every live and retained profile with runs per issue')
+
 // #2514: every lane carries the slate's pins, whichever command records its profile.
 const pinned = fixture()
 const intake = (...args) => execFileSync(process.execPath, [join(assets, '../../orchestrate/assets/intake.mjs'), ...args, '--repo-root', pinned.repo], { encoding: 'utf8' })
