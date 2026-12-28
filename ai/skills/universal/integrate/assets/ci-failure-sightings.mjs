@@ -22,7 +22,7 @@ async function read(path, log = false) {
   const [cmd, ...args] = agent ? ['/usr/local/bin/gh-api-read']
     : log ? ['gh', 'api', '--method', 'GET', '--allow-escape-sequences'] : [wrapper]
   const timeout = Math.min(limits.callMs, Math.floor(deadline - performance.now()))
-  requireRead(timeout > 0 && report.requests + 1 < limits.requests && (!log || report.logs + 1 < limits.logs), 'search limit')
+  requireRead(timeout > 0 && report.requests + 1 <= limits.requests && (!log || report.logs + 1 <= limits.logs), 'search limit')
   report.requests++
   if (log) report.logs++
   try {
@@ -33,7 +33,7 @@ async function read(path, log = false) {
       if (report.bytes >= limits.total) pending.child.kill('SIGKILL')
     })
     const { stdout } = await pending
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(stdout)
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(stdout).replaceAll('\uFEFF', '')
     if (!log) return JSON.parse(text)
     if (stdout.length < maxBuffer && report.bytes < limits.total && stamp.test(text) && text.endsWith('\n')) return text.split('\n')
   } catch { /* Never echo child diagnostics, raw logs or signed redirects. */ }
@@ -47,7 +47,7 @@ async function list(path, key) {
     const data = await read(`${path}&per_page=100&page=${page}`)
     total ??= data.total_count
     const batch = data[key]
-    requireRead(Number.isSafeInteger(total) && total > 0 && data.total_count === total &&
+    requireRead(Number.isSafeInteger(total) && total >= 0 && data.total_count === total &&
       (key !== 'workflow_runs' || total < 1000) && Array.isArray(batch) &&
       batch.length === Math.min(100, total - rows.size), `incomplete ${key} page ${page}`)
     for (const row of batch) {
@@ -73,11 +73,13 @@ async function* batches(items, fetch) {
 
 const stamp = /^\d{4}-\d\d-\d\dT[\d:.]+Z /
 const clean = raw => stripVTControlCharacters(raw).replace(stamp, '').replace(/[\p{Cc}\p{Cf}\p{Z}]+/gu, ' ')
-  .trim().replace(/^(?:##\[error\]|::error(?: [^:]*)?::|[✗✘❌]\s*)\s*/, '')
-const measurement = /\b\d+(?:\.\d+)?\s*([kmgt]?i?b|bytes?|lines?|[munµ]?s|sec(?:onds?)?|min(?:utes?)?|hours?|[hm]|%)(?!\w)/gi
+  .trim().replace(/^(?:##\[error\]|::error(?: [^:]*)?::|[✗✘✖❌])\s*/, '')
+const duration = /\b(?:(?:\d+h)?(?:\d+m)?\d+(?:\.\d+)?\s*(?:[munµ]?s|sec(?:onds?)?|min(?:utes?)?|hours?|[hm])|\d+:\d\d:\d\d(?:\.\d+)?)\b/gi
 const normalize = line => clean(line)
-  .replace(/\b(?:\d+h)?(?:\d+m)\d+(?:\.\d+)?s\b|\b\d+h\d+m\b|\b\d+:\d\d:\d\d(?:\.\d+)?\b/g, '<duration>')
-  .replace(measurement, '#$1')
+  .replace(/(\/[^\s/]*)\.[a-z0-9]{6,}(?=\/|\s|$|['":,)])/gi, '$1.<tmp>')
+  .replace(/\b[0-9a-f]{7,40}\b/gi, id => /[a-f]/i.test(id) && /\d/.test(id) ? '<commit>' : id)
+  .replace(duration, '<duration>').replace(/\b\d+(?:\.\d+)?\s*(?:[kmgt]?i?b|bytes?)\b/gi, '<size>')
+  .replace(/\b\d+(?:\.\d+)?\s*(?:lines?\b|%)/gi, unit => unit.endsWith('%') ? '#%' : '# lines')
 const numeric = line => line.replace(/\d+(?:\.\d+)?/g, '#')
 const display = line => line.slice(0, 300)
 
@@ -85,18 +87,17 @@ function subject(rows, job) {
   const steps = job.steps.filter(s => s.conclusion === 'failure')
   requireRead(steps.length === 1, 'expected one failed step')
   const [step] = steps
-  const from = Date.parse(step.started_at), until = Date.parse(step.completed_at) + 1000
+  const from = Date.parse(step.started_at) - 1000, until = Date.parse(step.completed_at) + 1000
   const lines = rows.filter(row => {
     const time = Date.parse(row.match(stamp)?.[0].trim())
     return time >= from && time < until
   }).map(raw => ({ raw, line: clean(raw) }))
   const targets = new Set(), groups = new Map()
-  let group, script
+  let group
   for (const { raw, line } of lines) {
     const start = line.match(/^(?:##\[group\]|::group::)(.+)/)?.[1]
     if (start) {
       group = start
-      script ??= start.match(/^Run ((?:\.\/)?[\w./-]+\.(?:sh|py|js|mjs)\b.*)/)?.[1]
       if (!groups.has(group)) groups.set(group, [])
     }
     if (/^(?:##\[endgroup\]|::endgroup::)/.test(line)) group = undefined
@@ -106,19 +107,22 @@ function subject(rows, job) {
   }
   requireRead(targets.size <= 1, 'ambiguous failed target')
   const [target] = targets
-  const section = groups.get(target) ?? lines.map(x => x.raw)
-  const failures = new Set()
-  for (const raw of section) {
+  const section = groups.has(target) && new Set(groups.get(target))
+  const failures = new Set(), errors = new Set()
+  for (const { raw } of lines) {
+    const marked = stripVTControlCharacters(raw).replace(stamp, '').trim()
+    const error = marked.startsWith('##[error]')
+    if (!error && section && !section.has(raw)) continue
     const line = normalize(raw)
-    const diagnostic = line.replace(/^(?:(?:TEST |ASSERT )?FAIL:? |AssertionError: )/, '')
-    if (diagnostic === line && !/^[✗✘❌]/.test(stripVTControlCharacters(raw).replace(stamp, '').trim())) continue
+    const diagnostic = line.replace(/^(?:(?:TEST |ASSERT |--- )?FAIL(?:ED)?:? |AssertionError: )/, '')
     if (!diagnostic || /^(?:process completed with |command )?exit(?:ed)?(?: with)?(?: status| code)? \d+\.?$/i.test(diagnostic)) continue
-    failures.add(line)
+    if (error) errors.add(line)
+    if ((!section || section.has(raw)) && (diagnostic !== line || /^[✗✘✖❌]/.test(marked))) failures.add(line)
   }
-  const name = target ?? script ?? [...failures][0]?.match(/^FAIL[: ]\s*([\w./:-]+)/)?.[1]
-  requireRead(name && failures.size, 'cannot name failed test or failure line')
+  const name = clean(target ?? step.name ?? '')
+  requireRead(name && (failures.size || errors.size), 'cannot name failed test or failure line')
   report.test = display(name)
-  return [...failures]
+  return [...(failures.size ? failures : errors)]
 }
 
 async function search() {
@@ -158,18 +162,16 @@ async function search() {
   for await (const [run, jobs] of batches(pending, r => list(`runs/${r.id}/jobs?filter=all`, 'jobs'))) {
     const attempts = new Set()
     for (const j of jobs.values()) {
-      requireRead(j.run_id === run.id && validId(j.run_attempt) && j.run_attempt <= run.run_attempt &&
-        (['success', 'failure', 'skipped', 'cancelled', 'timed_out', 'neutral', 'action_required', 'stale'].includes(j.conclusion) ||
-         (j.conclusion === null && ['queued', 'in_progress', 'waiting', 'pending'].includes(j.status))), 'invalid job')
+      requireRead(j.run_id === run.id && validId(j.run_attempt) && j.run_attempt <= run.run_attempt, 'invalid job')
       attempts.add(j.run_attempt)
-      if (j.conclusion !== 'failure') continue
+      if (j.conclusion !== 'failure' || (run.id === owner.id && j.run_attempt === current.run_attempt)) continue
       const date = Date.parse(j.completed_at)
       requireRead(Number.isFinite(date) && j.name && run.head_branch && !candidates.has(j.id), 'missing job evidence')
-      if (j.id === current.id || date >= end) continue
-      candidates.set(j.id, { run: run.id, job: j.id, name: j.name, attempt: j.run_attempt,
-        branch: run.head_branch, date: j.completed_at, sha: run.head_sha })
+      if (date >= end) continue
+      candidates.set(j.id, { run: run.id, job: j.id, name: display(clean(j.name)), attempt: j.run_attempt,
+        branch: display(clean(run.head_branch)), date: j.completed_at, sha: run.head_sha })
     }
-    requireRead(attempts.size === run.run_attempt, `missing attempt of run ${run.id}`)
+    if (jobs.size && run.status === 'completed') requireRead(attempts.size === run.run_attempt, `missing attempt of run ${run.id}`)
     if (run.id === owner.id) {
       const listed = jobs.get(current.id)
       requireRead(listed?.conclusion === 'failure' && listed.run_attempt === current.run_attempt &&

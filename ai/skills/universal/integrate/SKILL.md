@@ -10,7 +10,7 @@ description: >-
   .devflow.toml's review policy). Use when a draft PR exists and the dev loop
   calls for integrating it to ready-for-review. Invoke as /integrate [PR # or
   URL].
-allowed-tools: Read, Glob, Grep, Bash(git status:*), Bash(git branch --show-current), Bash(git remote), Bash(git remote get-url:*), Bash(gh pr view:*), Bash(gh pr checks:*), Bash(gh pr list:*), Bash(gh run view:*), Bash(gh run list:*), Bash(${CLAUDE_SKILL_DIR}/assets/gh-ro.sh:*), Bash(${CLAUDE_SKILL_DIR}/assets/readiness-gate.sh:*), Bash(${CLAUDE_SKILL_DIR}/../dev-flow-support/assets/settle-wait.sh checks:*), Bash(.claude/skills/dev-flow-support/assets/settle-wait.sh checks:*), Bash(ai/skills/universal/dev-flow-support/assets/settle-wait.sh checks:*)
+allowed-tools: Read, Glob, Grep, Bash(git status:*), Bash(git branch --show-current), Bash(git remote), Bash(git remote get-url:*), Bash(gh pr view:*), Bash(gh pr checks:*), Bash(gh pr list:*), Bash(gh run view:*), Bash(gh run list:*), Bash(${CLAUDE_SKILL_DIR}/assets/gh-ro.sh:*), Bash(node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs:*), Bash(${CLAUDE_SKILL_DIR}/assets/readiness-gate.sh:*), Bash(${CLAUDE_SKILL_DIR}/../dev-flow-support/assets/settle-wait.sh checks:*), Bash(.claude/skills/dev-flow-support/assets/settle-wait.sh checks:*), Bash(ai/skills/universal/dev-flow-support/assets/settle-wait.sh checks:*)
 ---
 
 # Integrate
@@ -968,7 +968,7 @@ adjudication cycle follows the same numbered entry rule.
 
 Only write-incapable reads are pre-approved (`git log`/`diff`/`show` accept
 `--output=<file>`, `git fetch` accepts `--upload-pack=<cmd>` — those prompt),
-plus exactly two of this skill's asset scripts by skill-directory path:
+plus the CI failure check below and these two scripts by skill-directory path:
 `assets/gh-ro.sh`, the GET-only front door for the raw `gh api` reads below,
 and `assets/readiness-gate.sh`, which reads GitHub and — beyond the transient
 advisory lock its own `--codex-recheck` path takes beside that flag's state
@@ -2195,13 +2195,12 @@ noise behind the reviewer:
   a missing wiring step, a broken workflow file — fix it in this round.
 - Distinguish unfixable failures: external-service quotas, runner or
   infra outages, and permissions/secrets only the maintainer controls are
-  **not** yours to fix. **CI failure check.** Before any re-run, including
-  transient infrastructure failures, check the run record and slate rulings.
-  A prior sighting vetoes a retry. For each failed job run
+  **not** yours to fix. **CI failure check.** Check the record and slate rulings first. A prior sighting vetoes a retry.
+  From `gh run view <run-id> --repo "$repo" --json jobs` take the `databaseId` of each failed job that ran its own work and run
   `node "${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs" --repo "$repo" --job <job-id>`.
-  Only exit 0 (first sighting) permits one recorded re-run for an unrelated
-  failure in an untouched file. On 1, fix or file and never re-run. On 2,
-  do not re-run. Report the evidence gap and ask the maintainer or check by hand.
+  Only exit 0 (first sighting) for every such job permits one automatic re-run for untouched files. Check any other failed test separately.
+  On 1, fix or file and never re-run. On 2, wait for the maintainer's decision or confirm a first sighting by hand and record what you read.
+  Log the check and re-run in the run record or, without one, on the PR.
   Confirm the same head and attempt and check the **whole workflow graph** is safe
   to repeat: a run whose earlier jobs mutated external state is unsafe,
   and so is one where a newly-passing job would unleash a downstream

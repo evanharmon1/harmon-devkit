@@ -156,6 +156,7 @@ if [ -n "${SIGHTINGS_DIR:-}" ]; then
     route=${1#repos/example/repo/actions/}
     route=${route//\//_}
     if [[ "$route" == workflows_* ]]; then
+        [[ "$1" == "repos/example/repo/actions/workflows/7/runs?created=$SIGHTINGS_PERIOD&per_page=100&page="* ]] || exit 93
         route="runs_${route##*page=}"
     elif [[ "$route" == runs_*_jobs\?filter=all* ]]; then
         route="${route%%\?*}_${route##*page=}"
@@ -411,11 +412,13 @@ export GH_LOG="$log"
 
 echo "==> CI failure sightings across branches, attempts and job moves"
 python3 - "$assets" "$source_root/scripts/fixtures/ci-failure-sightings" "$test_tmp" <<'SIGHTINGS'
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from urllib.parse import quote
 
 assets, samples, tmp = map(Path, sys.argv[1:])
 helper = assets / "ci-failure-sightings.mjs"
@@ -425,7 +428,7 @@ log = Path(os.environ["GH_LOG"])
 start = "2026-12-15T00:00:00Z"
 end = "2026-12-28T00:00:00Z"
 step = dict(conclusion="failure", started_at=start, completed_at=end, name="Test")
-run = dict(id=20, workflow_id=7, head_branch="feature", head_sha="a"*40, created_at=start,
+run = dict(id=20, workflow_id=7, head_branch="feature", head_sha="a"*40, created_at=start, status="completed",
            run_attempt=1, conclusion="failure")
 job = dict(id=30, run_id=20, run_attempt=1, name="new-job", completed_at=end,
            head_sha=run["head_sha"], steps=[step], conclusion="failure")
@@ -461,7 +464,9 @@ def case(label, code, subject, history=None, *, days=None, program=helper, agent
     args = ["node", program, "--repo", "example/repo", "--job", "30"]
     if days is not None:
         args.extend(["--days", str(days)])
+    since = datetime.strptime(end, "%Y-%m-%dT%H:%M:%SZ") - timedelta(days=14 if days is None else days)
     proc = subprocess.run(args, env=dict(os.environ, SIGHTINGS_DIR=str(routes),
+                          SIGHTINGS_PERIOD=quote(f"{since:%Y-%m-%dT%H:%M:%SZ}..{end}"),
                           FOREMAN_DEVCONTAINER="agent" if agent else "dev"),
                           capture_output=True, text=True, timeout=30)
     assert proc.returncode == code, (label, proc.returncode, proc.stdout, proc.stderr)
@@ -482,7 +487,7 @@ def case(label, code, subject, history=None, *, days=None, program=helper, agent
 # repeated signature to its predecessor, including the green second attempts.
 families = {
     "test:setup-remote": [156121979021, 156573789702, 157177246238, 157761830462, 159532851858, 159610672031],
-    "./scripts/devcontainer-smoke.sh .devcontainer/agent/devcontainer.json": [152276955873, 161141939068, 161224607966],
+    "Test": [152276955873, 161141939068, 161224607966],
     "test:gate-runner": [160717289163, 160910642936],
 }
 for target, ids in families.items():
@@ -514,7 +519,7 @@ case("same PR, cancelled parent", 1, a, b, runs_1=page("workflow_runs", [run, di
 case("newer failure excluded", 0, a, b, runs_10_jobs_1=page("jobs", [green, dict(old, completed_at="2026-12-29T00:00:00Z")]))
 consumer = lines("FAIL suite.case expected HTTP 403", "FAIL suite.case waited 2s")
 result = case("several lines without Task", 1, consumer, lines("FAIL suite.case waited 3s"))
-assert result["test"] == "suite.case" and [x["status"] for x in result["failures"]] == ["first-sighting", "seen-before"]
+assert result["test"] == step["name"] and [x["status"] for x in result["failures"]] == ["first-sighting", "seen-before"]
 case("all new", 0, consumer)
 result = case("semantic numbers", 2, consumer, lines("FAIL suite.case expected HTTP 500"))
 assert "403" in result["failures"][0]["line"] and "500" in result["failures"][0]["ambiguous"][0]["line"]
@@ -530,11 +535,36 @@ case("job page two", 1, a, b, runs_10_jobs_1=page("jobs", [green] + siblings, 10
      runs_10_jobs_2=page("jobs", [old], 101))
 case("outside failed step", 2, a, jobs_30=dict(job, steps=[dict(step, started_at="2026-12-27T00:00:00Z")]))
 case("exit only", 2, lines("FAIL: exit status 1"))
-case("no test", 2, lines("AssertionError: no identifier"))
+case("step without a target", 0, lines("AssertionError: no identifier"))
+case("exit annotation alone", 2, lines("##[error]Process completed with exit code 1."))
+case("missing step name", 2, consumer, jobs_30=dict(job, steps=[dict(step, name="")]))
+case("temp paths", 1, lines("FAIL read /tmp/work.aBd891/file"), lines("FAIL read /tmp/work.PQ3456/file"))
+case("commit IDs", 1, lines("FAIL sha a123456"), lines("FAIL sha " + "98bd"*10))
+case("ordinary hex words", 0, lines("FAIL abcdefa"), lines("FAIL abcdefb"))
+case("number only", 2, lines("FAIL 1234567"), lines("FAIL 1234568"))
+case("duration and size", 1, lines("FAIL took 980ms for 512 bytes"), lines("FAIL took 1m00.2s for 1 MiB"))
+case("duration crosses a second", 1, lines("FAIL after 980ms"), lines("FAIL after 1.02s"))
+network = lines("##[error]download failed with HTTP 502", "##[error]Process completed with exit code 1.")
+result = case("network", 1, network, network, jobs_30=dict(job, steps=[dict(step, name="Download")]))
+assert result["test"] == "Download" and [r["line"] for r in result["failures"]] == ["download failed with HTTP 502"]
+marks = lines("✖ other", "FAILED one", "--- FAIL: TestFoo (0.02s)", "##[error]secondary")
+assert len(case("marks before annotations", 0, marks)["failures"]) == 3
+case("BOM and start skew", 1, lines("setup", "\ufeffFAIL check").replace("\n2026", "\n\ufeff2026"),
+     lines("FAIL check"), jobs_30=dict(job, steps=[dict(step, started_at="2026-12-22T00:00:01Z")]))
+case("empty jobs", 0, a, runs_10_jobs_1=page("jobs", []))
+case("active run with new attempt", 0, a, runs_1=page("workflow_runs", [run, dict(prior, status="in_progress", conclusion=None)]),
+     runs_10_jobs_1=page("jobs", [dict(old, status="requested", conclusion=None)]))
+case("non-failure conclusion", 0, a, b, runs_10_jobs_1=page("jobs", [green, dict(old, conclusion="startup_failure")]))
+case("same outage", 0, a, runs_20_jobs_1=page("jobs", [job, dict(old, id=17, run_id=20)]), jobs_17_logs=b)
+assert not any("/jobs/17/logs" in call for call in log.read_text().splitlines())
 hostile = "FAIL suite.case \x1b[34m$(bad)\x1b[0m\t" + "x"*400
 result = case("untrusted text", 0, lines(hostile))
 shown = result["failures"][0]["line"]
 assert len(shown) == 300 and shown.startswith("FAIL suite.case $(bad) ") and "$(bad)" not in log.read_text()
+dirty = "\x1b[34m" + "z"*400 + "\x1b[0m"
+evidence = case("job metadata", 1, a, b, runs_1=page("workflow_runs", [run, dict(prior, head_branch=dirty)]),
+                runs_10_jobs_1=page("jobs", [green, dict(old, name=dirty)]))["failures"][0]["matches"][0]
+assert evidence["branch"] == evidence["name"] == "z"*300
 case("compare beyond display limit", 0, lines(hostile), lines(hostile + " different"))
 
 for label, changed in [
@@ -555,7 +585,6 @@ for label, changed in [
     ("job list unavailable", {"runs_10_jobs_1": None}),
     ("job page missing", {"runs_10_jobs_1": page("jobs", [old], 2)}),
     ("no second job page", {"runs_10_jobs_1": page("jobs", [green] + siblings, 101), "runs_10_jobs_2": None}),
-    ("unknown job outcome", {"runs_10_jobs_1": page("jobs", [green, dict(old, conclusion="unknown")])}),
     ("no attempt 1", {"runs_10_jobs_1": page("jobs", [green])}),
     ("no attempt 2", {"runs_10_jobs_1": page("jobs", [old])}),
     ("wrong run", {"runs_10_jobs_1": page("jobs", [green, job])}),
@@ -600,17 +629,20 @@ assert case("30-day search", 0, a, days=30)["from"] == "2026-11-28T00:00:00.000Z
 # deterministic on shared runners. The production helper has no test flags.
 copy = assets / "probe.mjs"
 source = helper.read_text()
-for limit, reduced in [("searchMs", 0), ("callMs", 0), ("requests", 5), ("logs", 2),
+for limit, reduced in [("searchMs", 0), ("callMs", 0), ("requests", 6), ("logs", 1),
                        ("perLog", len(a)), ("total", len(a) + len(b))]:
     marker = "const deadline ="
     copy.write_text(source.replace(marker, f"limits.{limit} = {reduced}\n{marker}"))
     case(limit, 2, a, b, program=copy)
+copy.write_text(source.replace(marker, f"limits.requests = 7\nlimits.logs = 2\n{marker}"))
+case("inclusive request and log limits", 1, a, b, program=copy)
 copy.unlink()
 
 # Replace only the installed absolute wrapper path, never call the live one.
 wrapper = tmp / "agent-get"
-wrapper.write_text('#!/bin/bash\nexec gh api --method GET "$@"\n')
+wrapper.write_text('#!/bin/bash\n[[ $# == 1 && $1 != -* ]] || exit 2\nexec gh api --method GET "$@"\n')
 wrapper.chmod(0o755)
+assert subprocess.run([wrapper, "--allow-escape-sequences", "repos/example/repo/actions/jobs/30/logs"]).returncode == 2
 copy.write_text(source.replace("/usr/local/bin/gh-api-read", str(wrapper)))
 case("agent GET only", 1, a, b, program=copy, agent=True)
 wrapper.write_text('#!/bin/bash\nexit 2\n')
@@ -619,12 +651,16 @@ assert not log.read_text()
 copy.unlink()
 
 for skill, pointer in (("integrate", "flaked job only"), ("orchestrate", "Re-run a CI job once")):
-    prose = " ".join((assets.parents[1] / skill / "SKILL.md").read_text().split())
+    _, header, body = (assets.parents[1] / skill / "SKILL.md").read_text().split("---", 2)
+    if skill == "integrate":
+        assert "Bash(node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs:*)" in header
+    prose = " ".join(body.split())
     assert prose.count(helper.name) == 1
     assert pointer in prose and "CI failure check below" in prose.split(pointer)[1][:110]
     rule = prose.split("**CI failure check.**")[1][:680]
-    for phrase in (helper.name, "Only exit 0", "On 1, fix or file and never re-run",
-                   "On 2, do not re-run", "prior sighting vetoes", "ask the maintainer or check by hand"):
+    for phrase in (helper.name, "Only exit 0 (first sighting) for every such job", "On 1, fix or file and never re-run",
+                   "On 2, wait for the maintainer", "prior sighting vetoes", "record what you read", "on the PR",
+                   "gh run view <run-id>", "--json jobs", "databaseId", "Check any other failed test separately"):
         assert phrase in rule, (skill, phrase)
 print("CI failure sightings: PASS")
 SIGHTINGS

@@ -156,8 +156,7 @@ In a repository whose `.devflow.toml` has no `[tier.matrix]`, a classified
 issue whose Tier the **derived rung would decide** resolves indeterminate
 (exit 3) and keeps its profile tier. That means no operator tier, no honored
 pin, no `tier:implementer:*` label and no chosen rigor. When one of those
-decides instead, it applies with exit 0; do not stop that run.
-Disclose it; never guess a Tier.
+decides instead, it applies with exit 0; do not stop that run. Disclose it; never guess a Tier.
 
 **Under a schema v3 policy, rigor follows the issue's Risk as of the
 orchestration's start** (harmon-devkit#2262). When the orchestration starts,
@@ -2271,12 +2270,10 @@ the issue or any delivery PR) and fires `unpromote` on gate failures;
 promoted PR; and `claim/assets/claim-transaction.sh --approve-review-pullback`
 fires `fix-round`.
 
-**CI failure check.** Before every re-run, including on resume, check the
-run record and slate rulings. A prior sighting vetoes a retry. For each failed job run
-`node <integrate-dir>/assets/ci-failure-sightings.mjs --repo "$repo" --job <job-id>`
-from the sibling skill. Only exit 0 (first sighting) allows the following exception.
-On 1, fix or file and never re-run. On 2, do not re-run. Report the evidence gap
-and ask the maintainer or check by hand.
+**CI failure check.** Check the record and slate rulings first. A prior sighting vetoes a retry. Without a record, log checks and retries on the PR.
+For each failed job that ran its own work, use its `databaseId` from `gh run view <run-id> --json jobs` in `node <integrate-dir>/assets/ci-failure-sightings.mjs --repo "$repo" --job <job-id>`.
+Only exit 0 (first sighting) for every such job permits an automatic re-run. Check any other failed test separately.
+On 1, fix or file and never re-run. On 2, wait for the maintainer's decision or confirm a first sighting by hand and record what you read.
 For a failure in a file the PR does not touch, permit one recorded re-run.
 On the second sighting, file and fix the flake; never re-run it again. Follow
 [AGENTS.md § Flake policy](https://github.com/evanharmon1/harmon-devkit/blob/main/AGENTS.md#flake-policy)
