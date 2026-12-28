@@ -2195,12 +2195,12 @@ noise behind the reviewer:
   a missing wiring step, a broken workflow file — fix it in this round.
 - Distinguish unfixable failures: external-service quotas, runner or
   infra outages, and permissions/secrets only the maintainer controls are
-  **not** yours to fix. **CI failure check.** Check the record and slate rulings first. A prior sighting vetoes a retry.
-  From `gh run view <run-id> --repo "$repo" --json jobs` take the `databaseId` of each failed job that ran its own work and run
-  `node "${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs" --repo "$repo" --job <job-id>`.
-  Only exit 0 (first sighting) for every such job permits one automatic re-run for untouched files. Check any other failed test separately.
-  On 1, fix or file and never re-run. On 2, wait for the maintainer's decision or confirm a first sighting by hand and record what you read.
-  Log the check and re-run in the run record or, without one, on the PR.
+  **not** yours to fix. **CI failure check.** Check the record and slate rulings first. A prior sighting vetoes a retry. Without a record, log checks and retries on the PR.
+  Use each `databaseId` from `gh run view <run-id> --repo "$repo" --json jobs` in
+  `node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs --repo "$repo" --job <job-id>`.
+  Check every failed or timed-out job except those that only report others' results. If there are none or the answer omits a failed test, treat it as 2.
+  Only 0 for every such job permits one recorded re-run for untouched files. On 1, never re-run. Fix or file the failure.
+  On 2, do not re-run. Ask the maintainer and say what was missing.
   Confirm the same head and attempt and check the **whole workflow graph** is safe
   to repeat: a run whose earlier jobs mutated external state is unsafe,
   and so is one where a newly-passing job would unleash a downstream

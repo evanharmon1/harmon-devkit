@@ -148,7 +148,9 @@ if [ -n "${SIGHTINGS_DIR:-}" ]; then
     # Only the two fixed GET shapes are accepted. Never route a fixture to GitHub.
     [[ "$1 $2 $3" == "api --method GET" ]] || exit 90
     shift 3
+    allow_color=false
     if [[ "${1:-}" == --allow-escape-sequences ]]; then
+        allow_color=true
         shift
         [[ "$1" == */logs ]] || exit 91
     fi
@@ -164,6 +166,7 @@ if [ -n "${SIGHTINGS_DIR:-}" ]; then
     if [[ -f "$SIGHTINGS_DIR/wait-$route" ]]; then
         until [[ -f "$SIGHTINGS_DIR/done-$(<"$SIGHTINGS_DIR/wait-$route")" ]]; do sleep 0.02; done
     fi
+    if [[ "$allow_color" == false ]] && grep -q $'\033' "$SIGHTINGS_DIR/$route"; then exit 94; fi
     cat "$SIGHTINGS_DIR/$route"
     touch "$SIGHTINGS_DIR/done-$route"
     exit 0
@@ -418,12 +421,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import mkdtemp
 from urllib.parse import quote
 
 assets, samples, tmp = map(Path, sys.argv[1:])
 helper = assets / "ci-failure-sightings.mjs"
-routes = tmp / "sightings"
-routes.mkdir()
 log = Path(os.environ["GH_LOG"])
 start = "2026-12-15T00:00:00Z"
 end = "2026-12-28T00:00:00Z"
@@ -450,15 +452,14 @@ def lines(*text):
 
 
 def case(label, code, subject, history=None, *, days=None, program=helper, agent=False, **override):
+    routes = Path(mkdtemp(dir=tmp, prefix="sightings-"))
     data = dict(jobs_30=job, runs_20=run, jobs_30_logs=subject, runs_20_jobs_1=page("jobs", [job]),
                 runs_1=page("workflow_runs", [run, prior]), runs_10_jobs_1=page("jobs", [green, old]),
                 jobs_11_logs=history if history is not None else lines("unidentified failure"))
     data.update(override)
     for name, value in data.items():
         path = routes / name
-        if value is None:
-            path.unlink(missing_ok=True)
-        else:
+        if value is not None:
             path.write_text(value if isinstance(value, str) else json.dumps(value))
     log.write_text("")
     args = ["node", program, "--repo", "example/repo", "--job", "30"]
@@ -501,7 +502,8 @@ both = sample(159906736971)
 assert case("C owns the failing task chain", 0, both, sample(159918949983))["test"] == "test:verify-ci-parity"
 assert case("D also appears in C's job", 1, sample(159918949983), both)["test"] == "test:consumer-pin-audit"
 assert case("named closure failure", 0, sample(160343693545))["test"] == "test:dev-flow-exit"
-case("format diff and exit only", 2, sample(160497939319))
+diff = case("format diff before exit", 0, sample(160497939319))
+assert diff["failures"][0]["line"].startswith("--- ai/skills/")
 
 a = sample(159532851858)
 b = sample(156121979021)
@@ -523,7 +525,8 @@ assert result["test"] == step["name"] and [x["status"] for x in result["failures
 case("all new", 0, consumer)
 result = case("semantic numbers", 2, consumer, lines("FAIL suite.case expected HTTP 500"))
 assert "403" in result["failures"][0]["line"] and "500" in result["failures"][0]["ambiguous"][0]["line"]
-case("units", 1, lines("FAIL case 12 lines in 8 MiB"), lines("FAIL case 42 lines in 1MiB"))
+case("units", 2, lines("FAIL case 12 lines in 8 MiB"), lines("FAIL case 42 lines in 1 MiB"))
+case("percentage", 2, lines("FAIL got 5%"), lines("FAIL got 6%"))
 case("compound duration", 1, lines("FAIL case waited 1m02s"), lines("FAIL case waited 3m45s"))
 case("decorated previous line", 1, a, lines("##[error]\x1b[31mAssertionError: hook waited 2s instead of returning at the short deadline\x1b[0m"))
 case("same run, earlier attempt", 1, a, b, runs_20=dict(run, run_attempt=2),
@@ -542,8 +545,27 @@ case("temp paths", 1, lines("FAIL read /tmp/work.aBd891/file"), lines("FAIL read
 case("commit IDs", 1, lines("FAIL sha a123456"), lines("FAIL sha " + "98bd"*10))
 case("ordinary hex words", 0, lines("FAIL abcdefa"), lines("FAIL abcdefb"))
 case("number only", 2, lines("FAIL 1234567"), lines("FAIL 1234568"))
-case("duration and size", 1, lines("FAIL took 980ms for 512 bytes"), lines("FAIL took 1m00.2s for 1 MiB"))
+case("duration", 1, lines("FAIL took 980ms"), lines("FAIL took 1m00.2s"))
 case("duration crosses a second", 1, lines("FAIL after 980ms"), lines("FAIL after 1.02s"))
+case("dot folders", 0, lines("FAIL /repo/.claude/file"), lines("FAIL /repo/.agents/file"))
+case("temporary component", 1, lines("FAIL /tmp/name-a1B2c3/out"), lines("FAIL /tmp/name-z9Y8x7/out"))
+case("runner temporary component", 1, lines("FAIL /work/_temp/one/out"), lines("FAIL /work/_temp/two/out"))
+case("only one component", 0, lines("FAIL /tmp/one/a/out"), lines("FAIL /tmp/two/b/out"))
+curl = lines("download", "curl: (56) connection reset", "##[error]Process completed with exit code 56.")
+case("plain curl", 1, curl, lines("curl: (56) connection reset"))
+case("cleanup in the same second", 1, curl + lines("Post job cleanup."), lines("curl: (56) connection reset"))
+inner = lines('task: Failed to run task "inner": exit status 1', '::group::outer', '##[group]nested',
+              'FAIL before', '##[endgroup]', 'FAIL after', '::endgroup::', 'FAIL unrelated',
+              'task: Failed to run task "suite": task: Failed to run task "outer": exit status 1')
+chosen = case("inner Task", 1, inner, lines("FAIL before"))
+assert chosen["test"] == "outer" and [f["line"] for f in chosen["failures"]] == ["FAIL before", "FAIL after"]
+case("stacked marks", 1, lines("##[error]✗ ✖ check failed"), lines("::error title=test:suite::check failed"))
+cancelled = dict(prior, conclusion="cancelled", head_branch=None)
+result = case("cancelled last attempt", 1, a, b, runs_1=page("workflow_runs", [run, cancelled]),
+              runs_10_jobs_1=page("jobs", [old]))
+assert result["failures"][0]["matches"][0]["branch"] == "unknown"
+case("missing earlier attempt", 2, a, b, runs_1=page("workflow_runs", [run, cancelled]),
+     runs_10_jobs_1=page("jobs", [green]))
 network = lines("##[error]download failed with HTTP 502", "##[error]Process completed with exit code 1.")
 result = case("network", 1, network, network, jobs_30=dict(job, steps=[dict(step, name="Download")]))
 assert result["test"] == "Download" and [r["line"] for r in result["failures"]] == ["download failed with HTTP 502"]
@@ -614,11 +636,8 @@ for r in extra:
     inputs[f"jobs_{i}_logs"] = b
 answers = []
 for slow, fast in [(10, 22), (22, 10)]:
-    (routes / f"done-runs_{fast}_jobs_1").unlink(missing_ok=True)
-    wait = routes / f"wait-runs_{slow}_jobs_1"
-    wait.write_text(f"runs_{fast}_jobs_1")
-    answers.append(case("concurrent job lists", 1, a, b, **inputs))
-    wait.unlink()
+    wait = {f"wait-runs_{slow}_jobs_1": f"runs_{fast}_jobs_1"}
+    answers.append(case("concurrent job lists", 1, a, b, **inputs, **wait))
 assert answers[0] == answers[1] and len(answers[0]["failures"][0]["matches"]) == 3
 for days in (0, 31):
     case("invalid days", 2, a, days=days)
@@ -645,6 +664,7 @@ wrapper.chmod(0o755)
 assert subprocess.run([wrapper, "--allow-escape-sequences", "repos/example/repo/actions/jobs/30/logs"]).returncode == 2
 copy.write_text(source.replace("/usr/local/bin/gh-api-read", str(wrapper)))
 case("agent GET only", 1, a, b, program=copy, agent=True)
+case("agent refuses color", 2, lines("\x1b[31mFAIL test\x1b[0m"), program=copy, agent=True)
 wrapper.write_text('#!/bin/bash\nexit 2\n')
 case("agent refusal", 2, a, program=copy, agent=True)
 assert not log.read_text()
@@ -654,13 +674,15 @@ for skill, pointer in (("integrate", "flaked job only"), ("orchestrate", "Re-run
     _, header, body = (assets.parents[1] / skill / "SKILL.md").read_text().split("---", 2)
     if skill == "integrate":
         assert "Bash(node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs:*)" in header
+        assert "node ${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs --repo" in body
     prose = " ".join(body.split())
     assert prose.count(helper.name) == 1
     assert pointer in prose and "CI failure check below" in prose.split(pointer)[1][:110]
-    rule = prose.split("**CI failure check.**")[1][:680]
-    for phrase in (helper.name, "Only exit 0 (first sighting) for every such job", "On 1, fix or file and never re-run",
-                   "On 2, wait for the maintainer", "prior sighting vetoes", "record what you read", "on the PR",
-                   "gh run view <run-id>", "--json jobs", "databaseId", "Check any other failed test separately"):
+    rule = prose.split("**CI failure check.**")[1][:720]
+    for phrase in (helper.name, "Only 0 for every such job", "On 1, never re-run. Fix or file the failure",
+                   "On 2, do not re-run. Ask the maintainer and say what was missing", "prior sighting vetoes", "on the PR",
+                   'gh run view <run-id> --repo "$repo" --json jobs', "databaseId", "every failed or timed-out job",
+                   "only report others' results", "If there are none or the answer omits a failed test, treat it as 2"):
         assert phrase in rule, (skill, phrase)
 print("CI failure sightings: PASS")
 SIGHTINGS

@@ -1,6 +1,7 @@
 // node ci-failure-sightings.mjs --repo OWNER/REPO --job ID [--days 14]
 // One workflow, all branches, by run creation. Single-attempt green runs
 // are skipped, so failures masked by a green workflow are outside this search.
+import { ok as requireRead } from 'node:assert'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { parseArgs, promisify, stripVTControlCharacters } from 'node:util'
@@ -13,9 +14,6 @@ const limits = { requests: 300, logs: 150, perLog: 4 * MiB, total: 32 * MiB, sea
 const deadline = performance.now() + limits.searchMs
 const report = { requests: 0, logs: 0, bytes: 0, failures: [] }
 const validId = n => Number.isSafeInteger(n) && n > 0
-function requireRead(ok, reason) {
-  if (!ok) throw new Error(reason)
-}
 
 async function read(path, log = false) {
   const endpoint = `repos/${report.repo}/actions/${path}`
@@ -73,56 +71,50 @@ async function* batches(items, fetch) {
 
 const stamp = /^\d{4}-\d\d-\d\dT[\d:.]+Z /
 const clean = raw => stripVTControlCharacters(raw).replace(stamp, '').replace(/[\p{Cc}\p{Cf}\p{Z}]+/gu, ' ')
-  .trim().replace(/^(?:##\[error\]|::error(?: [^:]*)?::|[✗✘✖❌])\s*/, '')
+  .trim().replace(/^(?:(?:##\[error\]|::error(?: .*?)?::|[✗✘✖❌])\s*)+/, '')
 const duration = /\b(?:(?:\d+h)?(?:\d+m)?\d+(?:\.\d+)?\s*(?:[munµ]?s|sec(?:onds?)?|min(?:utes?)?|hours?|[hm])|\d+:\d\d:\d\d(?:\.\d+)?)\b/gi
 const normalize = line => clean(line)
-  .replace(/(\/[^\s/]*)\.[a-z0-9]{6,}(?=\/|\s|$|['":,)])/gi, '$1.<tmp>')
+  .replace(/(\/(?:tmp|_temp)\/)[^/\s]+/g, '$1<tmp>')
   .replace(/\b[0-9a-f]{7,40}\b/gi, id => /[a-f]/i.test(id) && /\d/.test(id) ? '<commit>' : id)
-  .replace(duration, '<duration>').replace(/\b\d+(?:\.\d+)?\s*(?:[kmgt]?i?b|bytes?)\b/gi, '<size>')
-  .replace(/\b\d+(?:\.\d+)?\s*(?:lines?\b|%)/gi, unit => unit.endsWith('%') ? '#%' : '# lines')
+  .replace(duration, '<duration>')
 const numeric = line => line.replace(/\d+(?:\.\d+)?/g, '#')
 const display = line => line.slice(0, 300)
 
 function subject(rows, job) {
-  const steps = job.steps.filter(s => s.conclusion === 'failure')
-  requireRead(steps.length === 1, 'expected one failed step')
-  const [step] = steps
+  const [step, extra] = job.steps.filter(s => s.conclusion === 'failure')
+  requireRead(step && !extra, 'expected one failed step')
   const from = Date.parse(step.started_at) - 1000, until = Date.parse(step.completed_at) + 1000
   const lines = rows.filter(row => {
     const time = Date.parse(row.match(stamp)?.[0].trim())
     return time >= from && time < until
-  }).map(raw => ({ raw, line: clean(raw) }))
-  const targets = new Set(), groups = new Map()
-  let group
-  for (const { raw, line } of lines) {
-    const start = line.match(/^(?:##\[group\]|::group::)(.+)/)?.[1]
+  }).map(row => stripVTControlCharacters(row).replace(stamp, '').trim())
+  const exit = lines.findLastIndex(line => /^##\[error\]Process completed with exit code \d+\.?$/i.test(line))
+  if (exit >= 0) lines.length = exit
+  const target = [...lines.join('\n').matchAll(/task: Failed to run task "([^"\n]+)"/g)].at(-1)?.[1]
+  const stack = [], marked = new Set(), errors = new Set()
+  let scoped, last
+  for (const raw of lines) {
+    const start = raw.match(/^(?:##\[group\]|::group::)(.+)/)?.[1]
     if (start) {
-      group = start
-      if (!groups.has(group)) groups.set(group, [])
+      stack.push(clean(start))
+      if (stack.at(-1) === target) scoped ??= new Set()
+      continue
     }
-    if (/^(?:##\[endgroup\]|::endgroup::)/.test(line)) group = undefined
-    const leaf = [...line.matchAll(/task: Failed to run task "([^"]+)"/g)].at(-1)
-    if (leaf) targets.add(leaf[1])
-    if (group) groups.get(group).push(raw)
-  }
-  requireRead(targets.size <= 1, 'ambiguous failed target')
-  const [target] = targets
-  const section = groups.has(target) && new Set(groups.get(target))
-  const failures = new Set(), errors = new Set()
-  for (const { raw } of lines) {
-    const marked = stripVTControlCharacters(raw).replace(stamp, '').trim()
-    const error = marked.startsWith('##[error]')
-    if (!error && section && !section.has(raw)) continue
+    if (/^(?:##\[endgroup\]|::endgroup::)/.test(raw)) { stack.pop(); continue }
     const line = normalize(raw)
     const diagnostic = line.replace(/^(?:(?:TEST |ASSERT |--- )?FAIL(?:ED)?:? |AssertionError: )/, '')
     if (!diagnostic || /^(?:process completed with |command )?exit(?:ed)?(?: with)?(?: status| code)? \d+\.?$/i.test(diagnostic)) continue
-    if (error) errors.add(line)
-    if ((!section || section.has(raw)) && (diagnostic !== line || /^[✗✘✖❌]/.test(marked))) failures.add(line)
+    last = line
+    if (raw.startsWith('##[error]')) errors.add(line)
+    if (diagnostic !== line || /^[✗✘✖❌]/.test(raw)) {
+      marked.add(line)
+      if (stack.includes(target)) scoped.add(line)
+    }
   }
-  const name = clean(target ?? step.name ?? '')
-  requireRead(name && (failures.size || errors.size), 'cannot name failed test or failure line')
-  report.test = display(name)
-  return [...(failures.size ? failures : errors)]
+  const failures = scoped ?? marked
+  report.test = display(clean(target ?? step.name ?? ''))
+  requireRead(report.test && last, 'cannot name failed test or failure line')
+  return failures.size ? [...failures] : errors.size ? [...errors] : [last]
 }
 
 async function search() {
@@ -140,14 +132,13 @@ async function search() {
     current.head_sha && current.head_sha === owner.head_sha, 'stale or inconsistent subject attempt')
   const from = new Date(end - Number(days) * 86400000).toISOString()
   Object.assign(report, { job: current.id, workflow: owner.workflow_id, from, until: current.completed_at })
-  const keys = subject(await read(`jobs/${job}/logs`, true), current)
-  report.failures = keys.map(line => ({ line: display(line), matches: [], ambiguous: [] }))
-  const exact = new Map(keys.map((line, i) => [line, report.failures[i]]))
   const shapes = new Map()
-  for (const [line, result] of exact) {
+  for (const line of subject(await read(`jobs/${job}/logs`, true), current)) {
+    const result = { line: display(line), matches: [], ambiguous: [] }
+    report.failures.push(result)
     const shape = numeric(line)
-    if (!shapes.has(shape)) shapes.set(shape, [])
-    shapes.get(shape).push(result)
+    if (!shapes.has(shape)) shapes.set(shape, new Map())
+    shapes.get(shape).set(line, result)
   }
 
   const period = encodeURIComponent(`${from.slice(0, 19)}Z..${current.completed_at}`)
@@ -166,11 +157,12 @@ async function search() {
       attempts.add(j.run_attempt)
       if (j.conclusion !== 'failure' || (run.id === owner.id && j.run_attempt === current.run_attempt)) continue
       const date = Date.parse(j.completed_at)
-      requireRead(Number.isFinite(date) && j.name && run.head_branch && !candidates.has(j.id), 'missing job evidence')
+      requireRead(Number.isFinite(date) && j.name && !candidates.has(j.id), 'missing job evidence')
       if (date >= end) continue
       candidates.set(j.id, { run: run.id, job: j.id, name: display(clean(j.name)), attempt: j.run_attempt,
-        branch: display(clean(run.head_branch)), date: j.completed_at, sha: run.head_sha })
+        branch: display(clean(run.head_branch || 'unknown')), date: j.completed_at, sha: run.head_sha })
     }
+    if (run.conclusion === 'cancelled') attempts.add(run.run_attempt)
     if (jobs.size && run.status === 'completed') requireRead(attempts.size === run.run_attempt, `missing attempt of run ${run.id}`)
     if (run.id === owner.id) {
       const listed = jobs.get(current.id)
@@ -184,8 +176,8 @@ async function search() {
     const found = new Set()
     for (const raw of rows) {
       const line = normalize(raw)
-      for (const result of shapes.get(numeric(line)) ?? []) {
-        if (result === exact.get(line)) found.add(result)
+      for (const [key, result] of shapes.get(numeric(line)) ?? []) {
+        if (key === line) found.add(result)
         else if (!result.ambiguous.length) result.ambiguous.push({ ...evidence, line: display(line) })
       }
     }
@@ -194,11 +186,7 @@ async function search() {
   requireRead(performance.now() < deadline, 'search timed out')
 }
 
-try {
-  await search()
-} catch (error) {
-  report.reason = display(clean(error.message)) || 'incomplete search'
-}
+await search().catch(error => { report.reason = display(clean(error.message)) || 'incomplete search' })
 for (const result of report.failures) {
   result.status = result.matches.length ? 'seen-before'
     : report.reason || result.ambiguous.length ? 'could-not-tell' : 'first-sighting'

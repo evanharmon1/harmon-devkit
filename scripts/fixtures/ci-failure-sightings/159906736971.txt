@@ -2,9 +2,11 @@
 2026-12-25T04:48:21.8284109Z ======================================================================
 2026-12-25T04:48:21.8531027Z FAIL: test_success_and_step_summary (__main__.ConcurrentFixture.test_success_and_step_summary)
 2026-12-25T04:48:21.8775672Z ----------------------------------------------------------------------
+2026-12-25T04:48:22.1540136Z ##[endgroup]
 2026-12-25T04:50:09.3899874Z ##[group]test:consumer-pin-audit
 2026-12-25T04:50:12.0756716Z   ✓ the scan catches a planted violation: reads-policy demo/assets/decoder.py
 2026-12-25T04:50:12.0907033Z   ✗ skill assets decode the policy outside the reader: reads-policy dev-flow-support/assets/gate-runner.mjs
 2026-12-25T04:50:12.0976489Z   ✓ dev-flow-support/assets/dev-flow-exit.mjs reaches the policy through the stage entry
+2026-12-25T04:50:12.1813951Z ##[endgroup]
 2026-12-25T05:03:58.2637356Z task: Failed to run task "ci:repo-guards": task: Failed to run task "test:suite": task: Failed to run task "test:verify-ci-parity": exit status 1
 2026-12-25T05:03:58.2676582Z ##[error]Process completed with exit code 201.
