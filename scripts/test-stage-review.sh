@@ -23,6 +23,7 @@ command -v jq >/dev/null 2>&1 || fail "jq is required"
 command -v node >/dev/null 2>&1 || fail "node is required"
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-stage-review.XXXXXX")"
+tmp="$(cd "$tmp" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
 assets=ai/skills/universal/dev-flow-support/assets
 
