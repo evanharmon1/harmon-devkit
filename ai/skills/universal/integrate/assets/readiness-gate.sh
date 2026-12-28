@@ -896,6 +896,7 @@ filter_notices() {
     kept_reviews="$(jq -c '[.[0] | map(.keep // empty)]' <<<"$filtered")"
     kept_top="$(jq -c '[.[1] | map(.keep // empty)]' <<<"$filtered")"
 }
+
 compute_fingerprint() {
     c1="$(jq -cS '{title,body}' <<<"$fp_pr")" ||
         indeterminate malformed-data "PR object is not hashable"

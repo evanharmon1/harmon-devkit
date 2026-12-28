@@ -924,7 +924,7 @@ const refused = spawnSync('bash', [join(integrate, 'promote.sh'), '--repo', 'exa
   '--integrator-result', cycled, '--codex-recheck', codexState, '--codex-repo-dir', y.repo, '--branch', y.branch, '--issue', String(y.issueNum)],
 { cwd: y.repo, env: y.env, encoding: 'utf8' })
 assert.equal(refused.status, 16, refused.stdout + refused.stderr)
-assert.match(refused.stderr, /required finder codex-cloud.*listed notice actor.*completion\.actor_id in \[\[stage\.integration\.finder\]\]/)
+assert.match(refused.stderr, /required finder codex-cloud.*listed notice actor.*completion\.actor_id in the finder list under \[stage\.integration\]/)
 assert.equal(y.writeCount('ready'), 0)
 console.log('PASS: a result with a real recorded Codex cycle is receipted through --codex-state and reaches progress')
 }

@@ -8,7 +8,8 @@
 # 14 remote state unknown after one undo; 15 ready command failed, undone.
 # 16 promotion precheck refused before mutation; 17 unrecorded non-draft promotion
 # (no mutation; caller uses unexplained-promotion reconciliation).
-# Core transaction excluding gate, labels and optional activity poll (up to 300s):
+# After mutation: at most ten network reads/writes (five for the fingerprint),
+# excluding gates, labels and the optional activity poll (up to 300s).
 # 10 × 60s + 10 × 1s kill grace + two writer mutex waits × 15s = 640s.
 # The pre-mutation gate uses its own per-read limits. Callers must allow at least
 # 640s after it completes, plus gate/runtime overhead in the tool timeout.
@@ -299,7 +300,7 @@ block_activity() {
 activity= full_fingerprint=
 if jq -e '.expected_activity' "$gate_document" >/dev/null; then
     conflict=$(jq -r '.activity_conflict // empty' "$gate_document")
-    [ -z "$conflict" ] || block_activity "required finder $conflict matches a listed notice actor or lacks completion.actor_id in [[stage.integration.finder]]"
+    [ -z "$conflict" ] || block_activity "required finder $conflict matches a listed notice actor or lacks completion.actor_id in the finder list under [stage.integration]"
     activity_base=$(jq -er '.activity_base | select(test("^[0-9a-fA-F]{40}$"))' "$gate_document") || block_activity 'cannot read activity base'
     paths=$(jq -r '.expected_activity.workflows[]' "$gate_document") || block_activity 'cannot read workflow paths'
     while IFS= read -r path; do
