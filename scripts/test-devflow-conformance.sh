@@ -1706,7 +1706,9 @@ for (const selection of [{}, { breadth: "standard" }, { run: "example" }]) {
   assert.deepEqual(limits({ maxAgentRuns: 1 }), [lanes, lanes, 1]);
   assert.deepEqual(limits({ lanes: 2, maxInFlight: 6, maxAgentRuns: 101 }), [2, 6, 101]);
 }
-assert.throws(() => resolvePolicy(v2, { lanes: "auto" }), /lanes/);
+for (const policy of [v2, null]) {
+  assert.throws(() => resolvePolicy(policy, { lanes: "auto" }), /--lanes auto requires schema_version = 3/);
+}
 assert.throws(() => resolvePolicy(v2, { lanes: 4 }), /in-flight 3.*parallel-lanes 4.*in-flight.*4.*parallel-lanes.*3/);
 assert.throws(() => resolve(undefined, { lanes: 6, maxInFlight: 2 }), /in-flight 2.*parallel-lanes 6.*in-flight.*6.*parallel-lanes.*2/);
 for (const key of ["lanes", "maxInFlight", "maxAgentRuns"]) for (const value of [0, -1, 1.5, 2 ** 53, "3", null]) {

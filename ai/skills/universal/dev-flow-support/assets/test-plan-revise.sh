@@ -1094,6 +1094,15 @@ for (const answers of [{ 'parallel-lanes': 2, 'in-flight': 6 }, { 'agent-runs': 
   assert.deepEqual(counts(session), expected)
   const initial = { ...f.plan, policy: session, lane_profiles: [{ lane: 'l1', policy: session }],
     dispatcher: { ...f.plan.dispatcher, parallel_cap: expected[0] } }
+  if (!answers['agent-runs']) {
+    const pins = session.operator_pins
+    const refuseSlate = (policy, message) => f.refuse('genesis', { input: { ...initial, policy } }, message)
+    refuseSlate(planPolicy(resolve(), { operatorPins: pins }), /\bplan\.policy: max_parallel_agents 3 has invalid intake pin 2/)
+    refuseSlate({ ...session, operator_pins: pins.map(pin => pin.startsWith('intake recorded = ') ? 'intake recorded = {' : pin) },
+      /\bplan\.policy: invalid intake marker/)
+    refuseSlate({ ...session, operator_pins: [...pins, 'intake parallel-lanes = {"answer":3,"default":3,"source":"operator"}'] },
+      /\bplan\.policy: incomplete or duplicate sourced limits/)
+  }
   const deep = resolve('--rigor', 'deep')
   const other = addition(2)
   const retained = { ...initial, issues: [...initial.issues, { ...other.issue, verdict: 'handed-off', pr: 102 }],

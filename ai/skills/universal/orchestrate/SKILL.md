@@ -1300,7 +1300,7 @@ table before their intended sections.
 | `{{full-gate-budget}}` | Resolved `[rounds.*].full_gate_runs` per-issue full-gate ceiling (or `unbounded`) |
 | `{{full-gate-command}}` | The command the lane starts its own full gate with, built by `lane-brief-values.mjs`: the gate runner of the checkout that provisions the lane and the record directory of the run, complete as printed; a profile that names no full gate gets a sentence that says so |
 | `{{post-budget-fix-gate}}` | Lighter gate of a fix round after a green full gate, once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
-| `{{max-agent-runs}}` | Selected breadth envelope |
+| `{{max-agent-runs}}` | The lane's profile (`breadth.max_agent_runs`) |
 | `{{max-parallel-agents}}` | Selected breadth envelope |
 | `{{max-in-flight}}` | Selected breadth max_in_flight, defaulting to max_parallel_agents for older profiles |
 | `{{strategy}}` | Trusted policy resolution |

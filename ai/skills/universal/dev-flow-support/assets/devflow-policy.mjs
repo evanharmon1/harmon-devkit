@@ -2415,6 +2415,7 @@ export function isV3Policy(doc) {
 }
 
 function refuseV3Options(opts) {
+  if (opts.lanes === "auto") throw new PolicyError("--lanes auto requires schema_version = 3");
   const given = V3_ONLY_OPTIONS.filter(([key]) => opts[key] !== undefined).map(([, flag]) => flag);
   if (given.length > 0) {
     throw new PolicyError(`${given.join(", ")} select schema v3 orchestration settings, but the governing policy is not schema_version 3`);
@@ -5662,7 +5663,7 @@ function tryDelegateToClosure(argv) {
       return 1;
     }
   }
-  // Check the closure reader supports profile and numeric limit options before delegating.
+  // Check the closure reader's v3 options and its separate support for --max-agent-runs.
   const wantsV3Options = passthrough.some((a) => V3_OPTIONS.some((flag) => a === `--${flag}` || a.startsWith(`--${flag}=`)));
   if (wantsV3Options) {
     let trustedSource = "";
@@ -5799,7 +5800,7 @@ function main() {
     "       [--tier-overrides role=tier,...] [--tier-labels role=tier,...]\n" +
     "       [--risk <risk>] [--complexity <complexity>] [--stored-tier <tier>]\n" +
     "       [--pinned-tier <tier> [--pin-marker-trusted] [--pin-value-trusted]]\n" +
-    "       [--lanes <n>] [--max-in-flight <n>] [--max-agent-runs <n>]  (v2 and v3)\n" +
+    "       [--lanes <n>] [--max-in-flight <n>] [--max-agent-runs <n>]  (v2, v3 and the built-in fallback)\n" +
     "       [--profile <name>] [--lanes auto] [--orchestration-rigor <level>]\n" +
     "       [--risk-at-start <risk|none> [--risk-at-start-actor <login>] [--risk-at-start-trusted] [--risk-accepted <risk>]]\n" +
     "       [--risk-decrease-confirmed <risk|none>] [--finder-evidence <file.json>]  (schema v3 only) [--json]";
