@@ -337,8 +337,7 @@ only once its provenance is verified and it is listed in the helper's
 a classified issue resolves indeterminate (exit 3) and keeps its profile tier
 only when the **derived rung would decide**. When an operator tier, an
 honored pin, a `tier:implementer:*` label or a chosen rigor decides instead,
-it applies with exit 0; do not stop that run. This includes harmon-devkit
-until its template update to the harmon-init release carrying #1475.
+it applies with exit 0; do not stop that run.
 Disclose it; never guess a Tier.
 
 ## 4. Inner loop
@@ -580,28 +579,38 @@ on with the inline procedure.
    each with `--exit` naming how the stage being left ended (the claim, the
    commit, `VERIFY-EXIT=0`). Their `entered_at` is the time of this write,
    not of the work; the exits carry the facts.
-3. **One pass per configured finder slot, per round.** Capture the head first.
-   Where the finder's runner publishes in envelope mode, run **that finder's
-   own task target** so — for a `scripts/finder-review.sh` finder, for
-   example `task challenge:copilot -- --model <model> --envelope --run-id …
-   --head … --stage challenge --round <n> --slot <finder> --tier <challenger
-   tier> --record-dir <record> --base <default branch>`. For a finder of kind
-   `agent`, unless the rule on changed paths in `review/SKILL.md` makes it
-   unavailable, run the stage's own task, `task challenge -- --finder <finder>
-   --policy <record>/policy.json` or `task review -- --finder <finder>
-   --policy <record>/policy.json`, with the same envelope flags for that stage,
-   and as `--tier` the tier that file's `finder_models` resolves for it. It
+3. **One pass per configured finder slot, per round.** Use step 3's `default`
+   and the reservation's `run_id` and `record_directory`. For dispatch,
+   follow the **Runner exception** in `review/SKILL.md` to set `support_dir`
+   and choose where to run Git. Capture once per round.
+
+   ```sh
+   head="$(git rev-parse --verify HEAD)" && base="$(git --no-replace-objects merge-base "$default" "$head")" || exit 2
+   ```
+
+   For an agent, apply the changed-path rule in `review/SKILL.md` to `base` and
+   `head` before dispatch. Carry `support_dir`, `head` and `default` into the
+   dispatch shell. Where the finder's runner publishes in envelope mode, run
+   `dev-flow-support/assets/stage-review.sh`. It starts `dev-flow-support/assets/finder-review.sh`
+   for local non-Codex finders. Set `stage` and `round` to the current pass,
+   `finder` and `slot` to the selected and requested slugs, and `tier` as below.
+
+   ```sh
+   "$support_dir/stage-review.sh" "$stage" --finder "$finder" --policy "$record_directory/policy.json" \
+     --envelope --run-id "$run_id" --head "$head" --stage "$stage" --round "$round" \
+     --slot "$slot" --tier "$tier" --record-dir "$record_directory" --base "$default"
+   ```
+
+   For a CLI finder use its role tier and pass `--model <model>` before
+   `--envelope` when `policy.json` names no model for it or to override one.
+   For an agent use the tier that `policy.json` resolves in `finder_models`. It
    runs only with the envelope flags. Its harness and prompt file come from the
-   registry at the merge base, its model from that policy file. It prints a file
-   under `<record>/candidates/`, which the receipt publishes, so a refused one
-   does not occupy the slot; the other runners still write into `passes/`
-   directly. The task command prints Task's own lines and the runner's messages
-   around that path: take the one line that names a file under
-   `<record>/candidates/`, or call `scripts/stage-review.sh` directly, which
-   prints only the path. A line that starts with `unavailable:` means that no
-   review ran.
-   Codex's envelope mode fails closed today (harmon-devkit#1365), so for every
-   Codex finder run the stage's task without the envelope flags, but name the
+   registry at the merge base, its model from that policy file. The agent runner
+   prints the path under `<record>/candidates/` for the receipt. A line starting
+   with `unavailable:` means no review ran.
+   For CLI finders that do not publish envelopes, including CodeRabbit and Codex
+   (harmon-devkit#1365), omit the envelope flags. Run the direct command or use
+   the stage's task where it dispatches finders. In either case name the
    finder and the run's policy: `task challenge -- --finder <finder> --policy
    <record>/policy.json` or `task review -- --finder <finder> --policy
    <record>/policy.json`. The bare task runs every finder of the stage, at the

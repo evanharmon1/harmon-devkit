@@ -959,7 +959,7 @@ The v2 shape is:
   `finder-effort-ignored` disclosure, never an error. `task challenge` /
   `task review` run the stage's resolved finder list, read at the review's
   base revision, and take `--finder` and `--focus` on the command line
-  (`scripts/stage-review.sh`); each runner prints the model and effort it
+  (`dev-flow-support/assets/stage-review.sh`); each runner prints the model and effort it
   runs at and where each came from, and the PR body's policy block renders
   the resolved triple per finder.
 - There are **no `[tier.*]` tables**. Model-stratum classification belongs to

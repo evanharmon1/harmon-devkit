@@ -84,7 +84,7 @@ under bubblewrap, so a sign-in may have to be renewed outside.
 
 1. *Provision the tool.* For a local-CLI finder, install and authenticate its
    binary — `coderabbit` for CodeRabbit, `copilot` for the GitHub Copilot CLI.
-   `scripts/finder-review.sh` refuses non-zero when the binary is absent
+   `ai/skills/universal/dev-flow-support/assets/finder-review.sh` exits nonzero when the binary is absent
    rather than exiting 0, because a skipped finder that exits 0 reads as the
    clean pass a capped stage exits on. For a PR-side finder, install the app
    on the repository (the CodeRabbit GitHub app; Copilot code review through
@@ -151,7 +151,7 @@ round is cheaper than the defect it might catch:
   product mostly repeat each other.
 
 **How each finder's severity reaches the P0-P3 scale.** The scale is this
-repo's (`scripts/lib/review-instructions/severity.txt`), never the vendor's.
+repo’s (`scripts/lib/review-instructions/severity.txt` and its byte-identical copy in `dev-flow-support/assets/lib/review-instructions/`), never the vendor’s.
 A local-CLI finder driven with our own prompt answers in it directly. A
 PR-side finder answers in its own vendor vocabulary, and its registry
 `severity_map` maps that onto ours — for CodeRabbit: `⚠️ Potential issue` → P1,
@@ -298,13 +298,13 @@ runs Codex locally. The rule and its reasons are in AGENTS.md
 
 ### Which finders run, and at which model and effort
 
-`task challenge` and `task review` run `scripts/stage-review.sh`, which runs
+`task challenge` and `task review` run `ai/skills/universal/dev-flow-support/assets/stage-review.sh`, which runs
 **the stage's resolved finder list** — `[stage.challenge].finders` /
 `[stage.review].finders` in `.devflow.toml` (`codex-adversarial` /
 `codex-verification` by default) — one after the other, each through the
 runner its `agent-registry.json` invocation names (`<stage>:codex` is
 `scripts/codex-review.sh`; any other `<stage>:<tool>` is
-`scripts/finder-review.sh`). Each finder runs at **the model and reasoning
+`finder-review.sh` beside the stage runner). Each finder runs at **the model and reasoning
 effort the policy resolves for it** (harmon-devkit#942), first match wins:
 
 1. an explicit `--model` / `--reasoning` on the command line;
@@ -377,7 +377,7 @@ the run (`Codex reasoning effort: requested=… effective=…`, below), because
 the request alone does not prove what ran. In envelope mode the pass records
 the model as `producer.model`, and the `finder-effort/` sidecar adds `model`,
 `model_source` and `requested_source` beside the requested and effective
-effort. `scripts/finder-review.sh` passes no effort to its CLI, so a requested
+effort. The vendored `finder-review.sh` passes no effort to its CLI, so a requested
 one is shown as `NOT APPLIED` rather than claimed.
 
 What the reader resolved is also in the projection the runners read —
@@ -397,7 +397,7 @@ authenticated (nothing here installs one; a missing binary refuses non-zero):
 |---|---|
 | `task challenge:copilot` / `task review:copilot` | `copilot-adversarial` / `copilot-verification` |
 
-It resolves **the same scope** as Codex (`scripts/lib/review-scope.sh`) and
+It resolves **the same scope** as Codex (the twin copies of `lib/review-scope.sh`) and
 accepts the same target flags, so the second finder always reviews exactly what
 Codex would have. Copilot is a general agent, so it is driven with this repo's
 own mode and severity prompt and handed the resolved diff, which is why an
@@ -410,7 +410,7 @@ in one argv element.
 
 **The finder runner adds protections around the CLI, not inside it.** These
 finder-specific protections are optional to the review workflow and do not
-determine role eligibility. `scripts/lib/readonly-sandbox.sh` builds them:
+determine role eligibility. `dev-flow-support/assets/lib/readonly-sandbox.sh` builds them.
 
 - **bubblewrap where available**, resolved from `PATH` and then from Codex's
   bundled `codex-resources/bwrap`. Where it is not, the pass **degrades rather
