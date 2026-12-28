@@ -1739,6 +1739,13 @@ assert.equal(parallelFour(4, 4).breadth.max_in_flight, 4);
 assert.throws(() => parallelFour(3, 4), /max_parallel_agents >= 4/);
 assert.throws(() => parallelFour(4, 3), /raise in-flight to 4/);
 assert.throws(() => parallelFour(5, 2), /raise in-flight to 5/);
+for (const [policy, required] of [[opts => resolvePolicy(v2, opts), 2], [opts => resolve(team, opts), 3]]) {
+  const limits = (maxInFlight, maxAgentRuns) => policy({ strategy: "orchestrate", lanes: 4, maxInFlight, maxAgentRuns });
+  assert.throws(() => limits(3, 1), new RegExp(`raise in-flight to 4.*max_agent_runs >= ${required}`));
+  assert.doesNotThrow(() => limits(4, required));
+  assert.throws(() => limits(4, required - 1), /max_agent_runs >=/);
+  assert.throws(() => limits(3, required), /raise in-flight to 4/);
+}
 const oversubscribed = d => Object.assign(d.orchestration, { lanes: 8, max_lanes: 8, max_in_flight: 5 });
 assert.equal(resolve(oversubscribed).orchestration.lanes.value, 8);
 assert.throws(() => resolve(oversubscribed, { maxAgentRuns: 7 }), /in-flight 5.*parallel-lanes 8/);

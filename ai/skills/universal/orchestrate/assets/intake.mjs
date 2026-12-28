@@ -154,7 +154,7 @@ function planOf(root, slate) {
   const { repo, policy } = last?.plan ?? {}
   if (!Array.isArray(policy?.operator_pins) || typeof first?.at !== 'string' || !Number.isFinite(Date.parse(first.at)) ||
       !['string', 'undefined'].includes(typeof repo)) throw new Refusal(`${file} holds no usable plan revision`)
-  return { at: first.at, repo, pins: policy.operator_pins, plan: last.plan }
+  return { at: first.at, repo, pins: policy.operator_pins, breadth: policy.breadth }
 }
 
 // The newest plan of this repository, by its first revision, without solo runs and this slate.
@@ -283,19 +283,14 @@ function resume(repoRoot, slate, replay = false) {
   const plan = planOf(stateRoot(repoRoot).root, requireId('slate', slate))
   if (!plan) throw new Refusal(`slate ${slate} has no plan`)
   const { marker, answers } = readPins(plan.pins)
-  if (replay && !marker?.limit_args && !marker?.run && ['parallel-lanes', 'in-flight'].some(id => answers.get(id)?.answer > answers.get(id)?.default)) {
-    const { lanes = [], retained_lanes = [], policy } = plan.plan
-    const names = new Set()
-    for (const { run_id } of [...lanes, ...retained_lanes.map(entry => entry.lane)]) {
-      const file = join(stateRoot(repoRoot).root, 'runs', requireId('run-id', run_id), 'policy.json')
-      if (!existsSync(file)) continue
-      const { breadth, run } = readJson(file, file)
-      names.add(!run && breadth?.chosen_by === 'operator' && SESSION_LIMITS.every(([, field]) => breadth[field] === policy.breadth[field]) ? breadth.policy : null)
+  if (replay) {
+    if (marker?.limit_args !== undefined) return savedArgs(marker)
+    if (marker?.run) return savedArgs({ ...marker, limit_args: ['--run', marker.run] })
+    if (['parallel-lanes', 'in-flight'].some(id => answers.get(id)?.answer > answers.get(id)?.default)) {
+      return savedArgs({ limit_args: SESSION_LIMITS.flatMap(([, field, , flag]) => [flag, String(plan.breadth?.[field])]) })
     }
-    const [name] = names
-    if (names.size === 1 && name) return savedArgs({ breadth: name, limit_args: ['--breadth', name] })
+    return []
   }
-  if (replay) return savedArgs(marker)
   if (!marker) return `Slate ${slate} was never asked: its plan records no intake. Follow the plan's own policy and pins.`
   const rows = [...answers].map(([id, pin]) => ({ value: pin.answer, fallback: pin.default, source: pin.source, changed: !same(pin.answer, pin.default),
     note: !pin.source && ['parallel-lanes', 'in-flight'].includes(id) && pin.answer < pin.default ? KEPT : undefined,

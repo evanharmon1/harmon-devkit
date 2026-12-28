@@ -1944,10 +1944,10 @@ export const SESSION_LIMITS = [
   ["agent-runs", "max_agent_runs", "maxAgentRuns", "--max-agent-runs"],
 ];
 
-function checkFlight(lanes, flight, strategy) {
+function checkFlight(errors, lanes, flight, strategy) {
   if (lanes === "auto" || flight >= lanes) return;
   const floor = strategy?.coordination === "parallel-when-independent" ? strategy.min_agents : 1;
-  throw new PolicyError(`in-flight ${flight} is below parallel-lanes ${lanes}; raise in-flight to ${Math.max(lanes, floor)}` +
+  errors.unshift(`in-flight ${flight} is below parallel-lanes ${lanes}; raise in-flight to ${Math.max(lanes, floor)}` +
     (lanes < floor ? ` and parallel-lanes to ${floor}` : flight >= floor ? ` or lower parallel-lanes to ${flight}` : " (no lower lane count fits the strategy and in-flight limit)"));
 }
 
@@ -2304,8 +2304,8 @@ function applySessionLimits(resolved, opts) {
     breadth[field] = opts[key] ?? baseline;
     return { kind: "session limit", detail: `${id} ${breadth[field]} (default ${baseline}, source ${supplied ? "operator" : "profile"})` };
   });
-  checkFlight(breadth.max_parallel_agents, breadth.max_in_flight, strategy);
   const errors = strategyBudgetErrors(strategy, breadth, breadth.policy, { countLead: true, numeric: true });
+  checkFlight(errors, breadth.max_parallel_agents, breadth.max_in_flight, strategy);
   if (errors.length) throw new PolicyError(errors.join("; "));
   return resolved;
 }
@@ -3065,7 +3065,6 @@ export function resolveV3(doc, opts = {}) {
     checkOrchestrationValue(key, value, "operator", tierOrder);
     orchestration[key] = v3Entry(value, "operator", orchestration[key]);
   }
-  if (SESSION_LIMITS.some(([, , key]) => Number.isSafeInteger(opts[key]))) checkFlight(orchestration.lanes.value, orchestration.max_in_flight.value);
   // An operator lane count is this orchestration's ceiling too: eight lanes
   // under max_lanes = 5 means eight (the spec's "an operator sets the lane
   // count" scenario), so the ceiling rises with it, reported as an override.
@@ -3218,8 +3217,10 @@ export function resolveV3(doc, opts = {}) {
     checkOrchestrationValue("max_agent_runs", opts.maxAgentRuns, "operator");
     breadth.max_agent_runs = v3Entry(opts.maxAgentRuns, "operator", breadth.max_agent_runs);
   }
+  const numeric = SESSION_LIMITS.some(([, , key]) => Number.isSafeInteger(opts[key]));
   const budgetErrors = strategyBudgetErrors(strategyTable, { ...breadthTable, max_agent_runs: breadth.max_agent_runs.value },
-    breadthPick.value, { countLead: false, numeric: opts.maxAgentRuns !== undefined });
+    breadthPick.value, { countLead: false, numeric });
+  if (numeric) checkFlight(budgetErrors, orchestration.lanes.value, orchestration.max_in_flight.value);
   if (opts[V3_REPORT] === "candidate") validation.errors.push(...budgetErrors);
   else if (budgetErrors.length) throw new PolicyError(budgetErrors.join("; "));
   // --risk is applied above, to the rigor; the inputs that choose the
