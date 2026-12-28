@@ -362,6 +362,7 @@ if [ "$ready_rc" -ne 0 ]; then
     undo_code=15
     undo
 fi
+[ -z "$activity" ] || promoted_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || undo
 if ! node "$support_dir/run-record.mjs" "$writer_command" ${writer_args[@]+"${writer_args[@]}"} \
     --slate "$slate" --session "$session" --owner-token "$owner_token" --run-id "$run_id" \
     --head "$head" --fingerprint "$gate_fingerprint" --gate "$gate_document" --at "$promoted_at"; then
@@ -396,7 +397,7 @@ check_promoted_gate() {
 }
 verify_promoted_gate() {
     check_promoted_gate "$1" && return 0
-    # Only a change explained by listed notices earns one more live check.
+    # Moved content earns one more check if the filtered digest still matches the draft.
     [ -n "$activity" ] && [ "$promoted_fail_cond" = content-moved ] &&
         read_fingerprint && check_promoted_gate "$1"
 }

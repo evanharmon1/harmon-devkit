@@ -3375,9 +3375,9 @@ that loops indefinitely:
    Save the resolved table and ID arrays, then compare after the poll below.
    `jq -n --argjson expected_activity "$table" --argjson review "$reviews" --argjson comment "$comments" '{expected_activity:$expected_activity,old:{review:$review,comment:$comment}}' >activity.json`
    `readiness-gate.sh fingerprint --repo "$repo" --pr "$pr" --promotion-activity activity.json`
-   Only new Bot entries matching numeric `actor_id`, surface and whole raw text
-   qualify. Require COMMENTED reviews or comments with equal creation and update
-   times. Never list findings or verdicts. Inline comments and threads always count.
+   Match new Bot entries by numeric `actor_id`, surface and exact raw text.
+   Require COMMENTED reviews (REST misses edits between reads) or unedited comments
+   with equal timestamps. Never list findings or verdicts. Inline and thread activity counts.
    Poll every 10s for a complete sample at or after 30s and before 300s including
    reads. Skip unreadable samples. Reject retries, vanished runs and unlisted paths.
    Require success or skipped for every new run. Record excused IDs and paths.

@@ -426,6 +426,9 @@ if (/^pulls\/[0-9]+$/.test(path)) out({ number: d.pr.number, title: d.pr.title, 
 if (/^rules\/branches\//.test(path)) page([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'build', integration_id: null }] } }])
 if (/^branches\/.*\/protection\/required_status_checks$/.test(path)) out({ contexts: [], checks: [] })
 if ((m = /^commits\/([0-9a-f]+)\/check-runs$/.exec(path))) {
+  if (d.activity?.redAfterReady && !d.pr.isDraft) {
+    page({ total_count: 1, check_runs: [{ name: 'build', status: 'completed', conclusion: 'failure' }] })
+  }
   const runs = (d.check_runs_by_head && d.check_runs_by_head[m[1]]) || [{ name: 'build', status: 'completed', conclusion: 'success' }]
   page({ total_count: runs.length, check_runs: runs })
 }
@@ -930,6 +933,10 @@ function promotionClock(fx) {
   const bin = join(tmp, 'clock')
   mkdirSync(bin)
   writeFileSync(join(bin, 'date'), `#!/bin/sh
+if [ -n "$STUB_AFTER_POLL" ] && [ "$2" = +%Y-%m-%dT%H:%M:%SZ ] && [ "$(cat "$HANDOFF_GH_DB.clock")" -ge 30 ]; then
+    echo "$STUB_AFTER_POLL"
+    exit 0
+fi
 if [ "$1" = +%s ]; then cat "$HANDOFF_GH_DB.clock"; else exec date-real "$@"; fi
 `.replace('date-real', fx.sh('sh', ['-c', 'command -v date'])), { mode: 0o755 })
   writeFileSync(join(bin, 'sleep'), `#!/bin/sh
@@ -986,7 +993,7 @@ if (part === 'notices' || part === 'runs') {
     assert.equal(fx.writeCount('ready') - ready, expected === 16 ? 0 : 1, name)
     assert.equal(fx.writeCount('ready-undo') - undo, [13, 15].includes(expected) ? 1 : 0, name)
     assert.equal(fx.github().pr.isDraft, [13, 15, 16].includes(expected), name)
-    if (expected === 11) assert.match(r.stderr, /content-moved.*readiness withdrawn/)
+    if (expected === 11) assert.match(r.stderr, activity.redAfterReady ? /checks-failing.*readiness withdrawn/ : /content-moved.*readiness withdrawn/)
     const calls = fx.calls().slice(start)
     assert.equal(calls.filter(c => c.startsWith('pr ready --undo')).length, [13, 14, 15].includes(expected) ? 1 : 0, name)
     assert.equal(r.stderr.includes('Expected activity:'), expected === 0 && !!expected_activity, name)
@@ -1042,7 +1049,12 @@ if (part === 'notices' || part === 'runs') {
     assert.equal(plain.seconds, 0)
     assert.deepEqual(['actions/runs?', '/reviews', '/issues/' + fx.PR + '/comments'].map(key =>
       plain.calls.filter(call => call.includes(key)).length), [6, 7, 7], plain.calls.join('\n'))
-    const accepted = promote('new notices', { reviews: [review], comments: [comment] }, 0, { notices, workflows: [] })
+    const red = promote('required build fails after promotion', { redAfterReady: true }, 11)
+    const afterReady = red.calls.slice(red.calls.findIndex(c => c.startsWith('pr ready ')))
+    assert.equal(afterReady.filter(c => c.includes('/check-runs?')).length, 1, 'do not retry a red check')
+    const afterPoll = new Date(Date.now() + 30_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    const accepted = promote('new notices', { reviews: [review], comments: [comment] }, 0, { notices, workflows: [] }, { STUB_AFTER_POLL: afterPoll })
+    assert.equal(fx.record().promotion.promoted_at, afterPoll)
     assert.equal(accepted.seconds, 30)
     assert.match(accepted.stderr, /Expected activity: notices \[review 55, comment 65\], runs \[\]/)
     console.log('PASS: promotion accepts only new exact bot notices and watches the full digest')
