@@ -63,16 +63,28 @@ def files(root):
     return libraries | {str(p.relative_to(root)) for p in folder.rglob("*") if p.is_symlink() or not p.is_dir()}
 
 
+def shell_library(name):
+    return name.endswith(".sh") and not name.startswith("review-instructions/")
+
+
+def contents(path, name):
+    data = path.read_bytes()
+    # The two shfmt versions disagree on indentation after a continued command.
+    return data.replace(b"\\\n", b"").split() if shell_library(name) else data
+
+
 def differences(left, right):
     for name in sorted(files(left) | files(right)):
         a, b = left / name, right / name
         if not (a.is_file() and b.is_file() and not a.is_symlink() and not b.is_symlink()
-                and a.read_bytes() == b.read_bytes() and (a.stat().st_mode ^ b.stat().st_mode) & 0o111 == 0):
+                and contents(a, name) == contents(b, name) and (a.stat().st_mode ^ b.stat().st_mode) & 0o111 == 0):
             if not a.exists() and name not in libraries:
                 repair = f"git rm -- {quote(str(b))}"
             else:
                 src, dst = (a, b) if a.exists() else (b, a)
                 repair = f"cp -p {quote(str(src))} {quote(str(dst))}"
+                if shell_library(name):
+                    repair += "\nAfter copying, keep commands before || { on one line for test:skills-consumers."
             yield f"Review library mismatch: {name}. Refresh with {repair}"
 
 
@@ -82,14 +94,23 @@ if errors:
 
 fixture = tmp / "twins"
 shutil.copytree(package, fixture)
-(fixture / "review-scope.sh").write_bytes(b"changed")
+scope = fixture / "review-scope.sh"
+original = scope.read_bytes()
+wrapped = original.replace(b"exit 1", b"exit \\\n    1", 1)
+scope.write_bytes(wrapped)
+if wrapped == original or list(differences(source, fixture)):
+    sys.exit("A continued command must match the same command on one line")
+scope.write_bytes(original.replace(b"exit 1", b"return 1", 1))
+with (fixture / "review-instructions/severity.txt").open("ab") as instruction:
+    instruction.write(b" ")
 (fixture / "review-instructions/review.txt").unlink()
 (fixture / "review-instructions/extra.txt").touch()
 sandbox = fixture / "readonly-sandbox.sh"
 sandbox.chmod(sandbox.stat().st_mode ^ 0o100)
 for left, right in [(source, fixture), (fixture, source)]:
     found = list(differences(left, right))
-    for name in ["review-scope.sh", "review-instructions/review.txt", "review-instructions/extra.txt", "readonly-sandbox.sh"]:
+    for name in ["review-scope.sh", "review-instructions/severity.txt", "review-instructions/review.txt",
+                 "review-instructions/extra.txt", "readonly-sandbox.sh"]:
         if not any(f"mismatch: {name}. Refresh with " in error for error in found):
             sys.exit(f"Missed review library drift in {name}")
 PY

@@ -250,11 +250,10 @@ sandbox_snapshot() {
         echo "readonly-sandbox: could not list the scratch tree" >&2
         return 1
     }
-    find "$readonly_sandbox_dir" -mindepth 1 -not -path "$readonly_sandbox_dir/.git" \
-        -type f -print0 >"$files" || {
-            echo "readonly-sandbox: could not enumerate the scratch tree's files" >&2
-            return 1
-        }
+    find "$readonly_sandbox_dir" -mindepth 1 -not -path "$readonly_sandbox_dir/.git" -type f -print0 >"$files" || {
+        echo "readonly-sandbox: could not enumerate the scratch tree's files" >&2
+        return 1
+    }
     if [ -s "$files" ]; then
         # No `sort -z` here: BSD sort has no -z, and it bought nothing — the
         # hash lines are sorted below, which is where the determinism the

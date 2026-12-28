@@ -1043,24 +1043,20 @@ review_envelope_prepare() {
         echo "--head $envelope_head does not match HEAD $actual_head" >&2
         exit 1
     }
-    envelope_initiated_by="$(jq -er --arg run "$envelope_run_id" \
-        'select(.run_id == $run) | .initiated_by | select(. == "human" or . == "foreman")' \
-        "$envelope_record_dir/run.json" 2>/dev/null)" || {
-            echo "run.json does not bind run id '$envelope_run_id' to a valid initiated_by" >&2
-            exit 1
-        }
+    envelope_initiated_by="$(jq -er --arg run "$envelope_run_id" 'select(.run_id == $run) | .initiated_by | select(. == "human" or . == "foreman")' "$envelope_record_dir/run.json" 2>/dev/null)" || {
+        echo "run.json does not bind run id '$envelope_run_id' to a valid initiated_by" >&2
+        exit 1
+    }
     # A pass fills its own slot, or substitutes for another configured primary
     # of this stage. Whether THIS finder is in that primary's fallback chain is
     # policy, and the exit computation enforces it against .devflow.toml; the
     # runner only refuses a slot that cannot exist for this stage at all.
     envelope_substitutes_for=
     if [ "$envelope_slot" != "$finder_slug" ]; then
-        slot_entry="$(jq -c --arg slot "$envelope_slot" --arg stage "$mode" \
-            '.finders[] | select(.slug == $slot and (.surface == "local-cli" or .kind == "agent") and ((.stages // []) | index($stage) != null))' \
-            "$envelope_registry")" || {
-                echo "could not read $envelope_registry" >&2
-                exit 2
-            }
+        slot_entry="$(jq -c --arg slot "$envelope_slot" --arg stage "$mode" '.finders[] | select(.slug == $slot and (.surface == "local-cli" or .kind == "agent") and ((.stages // []) | index($stage) != null))' "$envelope_registry")" || {
+            echo "could not read $envelope_registry" >&2
+            exit 2
+        }
         [ -n "$slot_entry" ] || {
             echo "--slot $envelope_slot is not a registered local-cli or agent finder for stage $mode" >&2
             exit 1
@@ -1245,16 +1241,12 @@ review_envelope_publish() {
         echo "could not normalize the finder payload; no pass published" >&2
         exit 1
     }
-    jq -e --arg stage "$envelope_stage" --argjson round "$envelope_round" \
-        --arg head "$envelope_head" --arg finder "$envelope_finder" --arg slot "$envelope_slot" \
-        --arg sub "$envelope_substitutes_for" \
-        '.stage == $stage and .round == $round and .reviewed_head == $head and
+    jq -e --arg stage "$envelope_stage" --argjson round "$envelope_round" --arg head "$envelope_head" --arg finder "$envelope_finder" --arg slot "$envelope_slot" --arg sub "$envelope_substitutes_for" '.stage == $stage and .round == $round and .reviewed_head == $head and
          .finder == $finder and .slot == $slot and
-         (if $sub == "" then has("substitutes_for") | not else .substitutes_for == $sub end)' \
-        "$tmp_payload" >/dev/null || {
-            echo "finder payload does not bind the captured stage, round, head, finder and slot; no pass published" >&2
-            exit 1
-        }
+         (if $sub == "" then has("substitutes_for") | not else .substitutes_for == $sub end)' "$tmp_payload" >/dev/null || {
+        echo "finder payload does not bind the captured stage, round, head, finder and slot; no pass published" >&2
+        exit 1
+    }
 
     jq -n \
         --arg role "$envelope_role" \
@@ -1279,12 +1271,10 @@ review_envelope_publish() {
         exit 1
     }
 
-    node "$envelope_support_dir/validate-result-schemas.mjs" envelope "$tmp_envelope" \
-        --run-id "$envelope_run_id" --initiated-by "$envelope_initiated_by" \
-        --known-ids "$tmp_ids" --receipt >&2 || {
-            echo "envelope failed receipt validation; no pass published" >&2
-            exit 1
-        }
+    node "$envelope_support_dir/validate-result-schemas.mjs" envelope "$tmp_envelope" --run-id "$envelope_run_id" --initiated-by "$envelope_initiated_by" --known-ids "$tmp_ids" --receipt >&2 || {
+        echo "envelope failed receipt validation; no pass published" >&2
+        exit 1
+    }
 
     if ! ln -- "$tmp_envelope" "$envelope_pass_path" 2>/dev/null; then
         if [ -e "$envelope_pass_path" ]; then
