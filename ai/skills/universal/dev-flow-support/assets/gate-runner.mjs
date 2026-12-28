@@ -28,6 +28,8 @@
 //                            named, usable directory gives reserved mode.
 //   DEVFLOW_GATE_KEEP_FREE   Share of memory kept free, 0 up to but not 1. Default 0.25.
 //   DEVFLOW_GATE_COST_RUNS   Green runs before memory may fall below the estimate (1–32, default 5).
+//   TASK_CONCURRENCY         The caller can lower the worker count with a positive whole number.
+//   DEVFLOW_GATE_WORKERS     The runner overwrites this with the admitted worker count.
 //   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot it runs in,
 //                            or `none`. A runner started inside does not wait.
 //   DEVFLOW_GATE_PROBE_ROOT  Tests only: the root that /proc and /sys are under.
@@ -263,10 +265,11 @@ function gateCosts(gate, estimate, threshold) {
       if (samples >= 2) return { peak_kb, cpu_ms, samples };
     };
   }
-  function save(reading, exit, signal, end) {
+  function save(reading, exit, signal, end, callerLimited) {
     try {
       if (!reading || (signal && signal !== "SIGKILL") || stopSent || end?.outcome === "unknown") return;
       say(`${gate} peak ${reading.peak_kb} KiB, CPU ${reading.cpu_ms} ms over ${reading.samples} samples`);
+      if (callerLimited) return; // A smaller pool cannot predict the usual peak.
       const time = Math.max(Date.now(), Number(basename(files()[0] ?? "0").slice(0, 13)) + 1);
       const file = join(dir, `${time}-${randomUUID()}.json`), temp = file + ".tmp";
       const fd = openSync(temp, "wx", 0o600);
@@ -579,12 +582,12 @@ function onStop(signal) {
 // `finish` writes a counted attempt's end down and reads the attempt back,
 // before the slot is given back. A counted run ends 0 only when that reads as
 // green, and its last line says how the attempt ended.
-function runGate(gate, args, slot, env, finish = null, costs = null) {
+function runGate(gate, args, slot, env, finish = null, costs = null, callerLimited = false) {
   const measured = args.length ? null : costs?.observe();
   child = spawn("task", args.length > 0 ? [gate, "--", ...args] : [gate], { stdio: "inherit", detached: true, env });
   const release = (exit, signal, reading) => {
     const end = finish === null ? null : finish(exit, signal, stopSent);
-    costs?.save(reading, exit, signal, end);
+    costs?.save(reading, exit, signal, end, callerLimited);
     if (slot !== null) {
       remove(slot.file);
       closeSync(slot.fd);
@@ -653,6 +656,9 @@ async function run(opts) {
   kept();
   say(statement(dir, first));
   const costs = gateCosts(gate, estimate.memory_mb, threshold);
+  const limit = process.env.TASK_CONCURRENCY;
+  const caller = /^0*[1-9]\d*$/.test(limit) ? Number(limit) : Infinity;
+  let workers, allotment;
   let announced;
   // The deadline is fixed here, on the monotonic clock, and nothing moves it.
   // The first attempt always decides; a later one starts only before it.
@@ -696,13 +702,15 @@ async function run(opts) {
       const ledger = dir.path === null ? { held: [], blocked: [] } : scan(dir.path);
       const reading = costs?.reservation();
       const need = { ...estimate, memory_mb: reading?.memory_mb ?? estimate.memory_mb };
-      const line = `${gate} is ${cost.class} (${cost.source}): ${need.cores} core(s), ${need.memory_mb} MB (${reading?.source ?? "class estimate"})`;
+      allotment = Math.min(need.cores, machine.capacity.cores ?? need.cores);
+      workers = Math.min(allotment, caller);
+      let line = `${gate} is ${cost.class} (${cost.source}): ${need.cores} core(s), ${need.memory_mb} MB (${reading?.source ?? "class estimate"}), ${workers} worker(s)`;
+      if (dir.path !== null && machine.unread.length === 0 &&
+          (need.cores >= machine.capacity.cores || need.memory_mb >= machine.capacity.memory_mb))
+        line += `\n${gate} takes this whole machine (${machine.capacity.cores} core(s), ${machine.capacity.memory_mb} MB usable): it runs alone`;
       if (line !== announced) {
-        say(line);
+        line.split("\n").forEach(say);
         announced = line;
-        if (dir.path !== null && (need.cores >= first.capacity.cores || need.memory_mb >= first.capacity.memory_mb)) {
-          say(`${gate} takes this whole machine (${first.capacity.cores} core(s), ${first.capacity.memory_mb} MB usable): it runs alone`);
-        }
       }
       const no = countedRefusal(count, ledger.held) ?? refusal(need, machine, ledger, first);
       if (no === null && dir.path !== null) slot = takeSlot(dir.path, gate, cost, need, tags);
@@ -728,7 +736,8 @@ async function run(opts) {
     await sleep(busy > 0 ? 200 : Math.max(0, Math.min(opts.poll * 1000, deadline - now)));
   }
   say(`admitted ${gate} after ${Math.round((performance.now() - started) / 1000)} s`);
-  return runGate(gate, opts.args, slot, { ...process.env, DEVFLOW_GATE_SLOT: slot === null ? "none" : slot.file }, finish, costs);
+  return runGate(gate, opts.args, slot, { ...process.env, DEVFLOW_GATE_SLOT: slot === null ? "none" : slot.file,
+    TASK_CONCURRENCY: String(workers), DEVFLOW_GATE_WORKERS: String(workers) }, finish, costs, workers < allotment);
 }
 
 // The attempts of the issue of a run: how many, how the last one ended, an

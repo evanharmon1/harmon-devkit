@@ -197,8 +197,30 @@ directory the runner is started in, never from an option:
   policy file or where the file has another schema version than 2 or 3. The
   runner marks that class as assumed.
 
-The runner prints the class, its source and the reservation, rereading history while waiting.
+The runner prints the class, its source, the reservation and the worker count,
+rereading history while waiting.
 `status` shows initial classes and the unchanged reservations of held slots.
+
+### Worker counts
+
+At admission the runner sets `TASK_CONCURRENCY` and `DEVFLOW_GATE_WORKERS`
+for the gate and its children. Both get the smallest of the class's cores,
+the machine's known cores and the caller's positive whole `TASK_CONCURRENCY`.
+An empty, zero or malformed value adds no limit. A caller can request serial
+execution with `TASK_CONCURRENCY=1`. The runner does not read `.taskrc.yml`,
+so set `TASK_CONCURRENCY` to preserve a lower limit from that file inside a gate.
+The slot still reserves the class's full cores. Nested gates inherit the outer
+counts.
+
+Task limits how many tasks it runs at once. The handoff test limits its
+own pool to the smaller of `DEVFLOW_GATE_WORKERS` and `HANDOFF_TEST_JOBS`
+(by default up to four available processors). It honors a positive whole
+`DEVFLOW_GATE_WORKERS` even when started directly. With neither variable set
+it keeps its usual default. These limits apply separately. A task's pool
+can run alongside other tasks, and tools can start their own threads.
+There is no CPU quota for the whole gate.
+
+### Measured memory
 
 Start with the larger of the estimate and 1.2 times the highest recorded peak.
 The margin is only 20% because the kept share already covers what sampling misses.
@@ -215,13 +237,19 @@ can escape the count. File cache is excluded. The runner prints and records CPU 
 from waited child ticks. Cores follow the class because averages hide bursts.
 
 Only outer gates without extra arguments that finish on their own with two or more
-samples contribute. Stopped or unknown runs do not. Each run gets a private JSON file.
+samples contribute. Stopped or unknown runs do not. If the caller reduced the
+worker count below what the class and machine allow, the runner prints the
+measurement but leaves it out of history. Earlier peaks, including those from
+uncapped runs, stay in the same window. Each saved run gets a private JSON file.
 Only the newest 32 remain, so even a red run can displace a peak. Damaged files are
 ignored. Without readable process data or usable history the class estimates apply.
 
 Linked worktrees and clones reusing the same physical Git common directory path share history.
 Set the target below to print its folder. When no affected gate is running, remove that folder
 or all of `costs` to restore class estimates without touching slots, attempts or repository files.
+After moving a gate to a class with more cores or giving the machine or container
+more cores, remove that gate's folder because the old peaks were measured with
+fewer workers.
 
 ```sh
 target=check
@@ -624,6 +652,8 @@ the outer one, and it leaves no slot record of its own.
 | `DEVFLOW_GATE_KEEP_FREE` | Share of memory kept free. Default `0.25`. |
 | `DEVFLOW_GATE_COST_RUNS` | Green runs needed to reduce the memory estimate. Integer from 1 to 32, default 5. |
 | `DEVFLOW_GATE_SLOT` | Set by the runner for its gate. Do not set it by hand. |
+| `TASK_CONCURRENCY` | The caller can lower the worker count with a positive whole number. The runner sets it to the admitted count. |
+| `DEVFLOW_GATE_WORKERS` | The runner sets this to the admitted worker count for test pools, overwriting any value from the caller. |
 | `--wait-max SECONDS` | The wait deadline. Default 14400. For a counted gate, the first request's value is the deadline of the hold. |
 | `--record DIR` | A counted gate: see "Counted gates". |
 | `--spent-budget-permission TEXT` | With `--record`: the operator's word for one more attempt over a spent budget. See "The way out of a spent budget". |

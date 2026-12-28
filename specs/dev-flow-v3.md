@@ -916,8 +916,8 @@ Every heavy gate goes through one gate runner.
 
   A host that runs orchestrations in more than one container should mount the
   shared directory. The orchestrator's opening announcement names the mode.
-- **Worker counts.** The runner sets `TASK_CONCURRENCY` and a worker-count
-  variable from its allotment. Repositories pass that to their test runners.
+- **Worker counts.** The runner sets `TASK_CONCURRENCY` and `DEVFLOW_GATE_WORKERS`
+  from its allotment. Repositories pass `DEVFLOW_GATE_WORKERS` to their test runners.
 - **Leases.** The runner hands a lane its port range and sandbox identity and
   takes them back at teardown.
 - **Cost classes.** `[gates.cost]` marks each gate light, medium or heavy.
