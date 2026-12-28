@@ -690,6 +690,37 @@ finder surfaces and stage eligibility, harness capabilities, and each model's
 tier. A configured slug that is present but ineligible for the requested
 stage is an error just like an unknown slug.
 
+### Expected activity on promotion
+
+Before enabling the v2 table below, land the skills pin for evanharmon1/harmon-devkit#1532
+on the default branch. The merge base's reader judges the branch and older readers
+reject the file (`unsupported_key`). V3 uses `[stage.lane_pr.expected_activity]`
+for both lane and batch PR promotions. The root reader still rejects v3.
+
+```toml
+[stage.integration.expected_activity]
+notices = [{ actor_id = 424242, surface = "review", body = "[Demo] *paused*\nTry later." }]
+workflows = [".github/workflows/ready.yml"]
+```
+
+Supply one or both lists, each with up to 16 unique entries. V2 JSON returns both in
+`stages.integration.expected_activity`, filling a missing list with `[]`. By default
+the table and output member are absent and no activity is excused.
+
+- Use the bot user ID from `gh api "users/<name>[bot]" --jq .id` for `actor_id`
+  (1 to 9007199254740991), never the GitHub App ID. Choose `review` or top-level `comment`.
+  The body needs visible text within 2048 Unicode code points. Only LF (`\n`) and tab
+  (`\t`) are allowed as controls. Direction marks are forbidden. Only an exact match counts.
+  Brackets and stars are literal. No trimming, pattern keys or extra fields are allowed.
+- Give an exact path of up to 255 characters directly under `.github/workflows/`.
+  Start the filename with an ASCII letter or digit, continue with those or `.`, `_`, `-`
+  and end in `.yml` or `.yaml`. New runs must succeed or be skipped within the allowed time.
+
+The reader rejects a finder's completion actor unless the finder sets `gates = false`.
+The handoff check in harmon-devkit#1532 verifies actual gating reviewers, bot type
+and live trigger. Only new notices qualify. Reviews must be `COMMENTED` without inline
+comments. Never excuse a finding, a verdict, human activity or a change of the head.
+
 ## Strategy
 
 Each `[strategy.*]` table defines topology, planning, delegation, optional

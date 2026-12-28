@@ -560,6 +560,14 @@ finder = [
 # stage implements it; until then every request waits for CI, as after-ci.
 review_trigger = "after-ci"
 
+# Land a skills pin with harmon-devkit#1532 on the default branch first.
+# The merge base's reader judges the branch. Older pins reject the file
+# (unsupported_key). For actor_id use the bot user ID from
+# gh api "users/<name>[bot]" --jq .id, never the GitHub App ID.
+# [stage.integration.expected_activity]
+# notices = [{ actor_id = 424242, surface = "review", body = "[Demo] *paused*" }]
+# workflows = [".github/workflows/ready.yml"]
+
 # ── Strategies — how the work is organized ──────────────────────────────────
 # topology/planning/delegation/coordination semantics and the
 # strategy-x-rigor compatibility rules are unchanged from schema v1

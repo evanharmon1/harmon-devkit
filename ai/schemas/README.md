@@ -2074,7 +2074,7 @@ harmon-init's own corpus, vendored byte-identical with its runner:
 `scripts/test-devflow-conformance.py`, and the corpus base policy and registry
 (`corpus-policy.toml`, `corpus-registry.json`) under
 `ai/schemas/fixtures/devflow-conformance/`, all blob-pinned to harmon-init
-`c01f8707` and run by `scripts/test-devflow-conformance.sh`
+`a29c55c7` and run by `scripts/test-devflow-conformance.sh`
 (`task test:devflow-conformance`, wired into `task verify`). Label parsing
 and label conflicts stay out of the reader: the stage skills translate an
 issue's labels with `dev-flow-support/assets/tier-inputs.mjs`.

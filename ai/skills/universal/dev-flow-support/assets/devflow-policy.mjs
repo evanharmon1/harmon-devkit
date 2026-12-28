@@ -1586,7 +1586,45 @@ function validateFinderDisclosure(policy) {
   }
 }
 
-function resolveStages(doc) {
+function resolveExpectedActivity(table, finders = [], stage = "integration") {
+  const path = `[stage.${stage}].expected_activity`;
+  requireClosedStageTable(table, ["notices", "workflows"], path);
+  if (!Object.keys(table).length) throw new PolicyError(`${path} requires notices or workflows`);
+
+  function list(key, validate) {
+    const label = `${path}.${key}`;
+    const values = resolveStageArray(table[key], label, []);
+    if (values.length > 16) throw new PolicyError(`${label} allows at most 16 entries`);
+    const result = values.map((value, i) => validate(value, `${label}[${i}]`));
+    if (new Set(result.map(value => JSON.stringify(value))).size !== result.length) throw new PolicyError(`${label} contains duplicate entries`);
+    return result;
+  }
+
+  const notices = list("notices", (notice, label) => {
+    requireClosedStageTable(notice, ["actor_id", "surface", "body"], label, true);
+    const { actor_id, surface, body } = notice;
+    if (!Number.isSafeInteger(actor_id) || actor_id < 1) throw new PolicyError(`${label}.actor_id must be a positive safe integer`);
+    if (finders.some(f => f.gates !== false && f.completion?.actor_id === actor_id)) {
+      throw new PolicyError(`${label}.actor_id belongs to a finder that gates; only gates = false opts out`);
+    }
+    if (!["review", "comment"].includes(surface)) throw new PolicyError(`${label}.surface must be review or comment`);
+    const literal = /^(?![\s\S]*[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Bidi_Control}])[\s\S]*(?![\p{Default_Ignorable_Code_Point}\u2800])[\p{L}\p{N}\p{P}\p{S}]/u;
+    if (typeof body !== "string" || [...body].length > 2048 || !literal.test(body)) {
+      throw new PolicyError(`${label}.body must include visible text (max 2048 characters), with no bidi controls or controls except LF and tab`);
+    }
+    return { actor_id, surface, body };
+  });
+  const workflows = list("workflows", (file, label) => {
+    if (typeof file !== "string" || file.length > 255 || !/^\.github\/workflows\/[A-Za-z0-9][A-Za-z0-9._-]*\.ya?ml$/u.test(file)) {
+      throw new PolicyError(`${label} must match .github/workflows/[A-Za-z0-9][A-Za-z0-9._-]*.yml or .yaml (no spaces, max 255 characters)`);
+    }
+    return file;
+  });
+  return { notices, workflows };
+}
+
+function resolveStages(doc, repositoryFinders) {
+  if (doc.expected_activity !== undefined) throw new PolicyError("expected_activity belongs under [stage.integration]");
   if (doc.stage !== undefined) {
     try {
       requireClosedStageTable(doc.stage, STAGES, "[stage]");
@@ -1604,7 +1642,7 @@ function resolveStages(doc) {
     // so a misspelled or misplaced key is refused rather than silently
     // ignored (harmon-init#1571 ported the same rule, in the same shape).
     if (table !== undefined) {
-      const keys = stage === "integration" ? [...STAGE_KEYS, "review_trigger", "finder"] : STAGE_KEYS;
+      const keys = stage === "integration" ? [...STAGE_KEYS, "review_trigger", "finder", "expected_activity"] : STAGE_KEYS;
       requireClosedStageTable(table, keys, `[stage.${stage}]`);
     }
     const finders = [...resolveStageArray(table?.finders, `[stage.${stage}].finders`, [])];
@@ -1648,6 +1686,10 @@ function resolveStages(doc) {
     if (stage === "integration") {
       result[stage].review_trigger = resolveReviewTrigger(table?.review_trigger);
       if (entries !== undefined) result[stage].finder = entries;
+      if (table?.expected_activity !== undefined) {
+        // Replay checks the authored settings. The gate checks effective finders after overrides.
+        result[stage].expected_activity = resolveExpectedActivity(table.expected_activity, repositoryFinders ?? entries);
+      }
     }
   }
   return result;
@@ -1689,13 +1731,15 @@ function resolveFinderPolicy(doc, profile, levelName) {
 
 // The diagnostic shape is harmon-init's requireClosedTable, which the shared
 // conformance runner classifies as `unsupported_key`.
-function requireClosedStageTable(table, allowedKeys, errorPath) {
+function requireClosedStageTable(table, allowedKeys, errorPath, required = false) {
   if (table === null || typeof table !== "object" || Array.isArray(table)) {
     throw new PolicyError(`${errorPath} must be a table`);
   }
   const extra = Object.keys(table).filter((key) => !allowedKeys.includes(key));
-  if (extra.length > 0) {
-    throw new PolicyError(`${errorPath} has invalid keys; unsupported: ${extra.join(", ")}`);
+  const missing = required ? allowedKeys.filter((key) => !Object.hasOwn(table, key)) : [];
+  if (missing.length || extra.length) {
+    throw new PolicyError(`${errorPath} has invalid keys` +
+      (missing.length ? `; missing: ${missing.join(", ")}` : "") + (extra.length ? `; unsupported: ${extra.join(", ")}` : ""));
   }
 }
 
@@ -3013,6 +3057,13 @@ function v3RigorExceptions(doc, rigor, derived, risk) {
 export function resolveV3(doc, opts = {}) {
   if (!isV3Policy(doc)) throw new PolicyError(`the policy is not schema_version ${V3_POLICY_SCHEMA_VERSION}`);
   checkV3Keys(doc, V3_TOP_LEVEL_KEYS, "top", "schema v3 policy");
+  for (const [stage, table] of Object.entries(doc.stage ?? {})) {
+    if (stage === "expected_activity" || (stage !== "lane_pr" && table?.expected_activity !== undefined))
+      throw new PolicyError(`[stage.${stage}]: expected_activity belongs under [stage.lane_pr]`);
+  }
+  const lane = doc.stage?.lane_pr;
+  const activity = lane?.expected_activity === undefined ? undefined :
+    resolveExpectedActivity(lane.expected_activity, resolveFinderEntries(lane.finder, "[stage.lane_pr].finder"), "lane_pr");
   if (opts.run !== undefined) {
     throw new PolicyError("--run selects a v2 [run.*] profile; a schema v3 policy names its profiles [profile.*] — select one with --profile");
   }
@@ -3244,6 +3295,7 @@ export function resolveV3(doc, opts = {}) {
     ...(governingInputs.size ? { governing_inputs: [...governingInputs] } : {}),
     orchestration: { ...orchestration, max_concurrent_full_gates: v3MaxConcurrentEntry },
     ...batchBlocks,
+    ...(activity && { stages: { integration: { expected_activity: activity } } }),
     session_defaults: v3TableEntries(sessionDefaults, "default"),
     run: {
       rigor,
@@ -3336,9 +3388,9 @@ function resolveV2Core(doc, opts = {}) {
   // permitted variation is the bottom rung's spelling (BUILTIN_TIER_ORDER's
   // comment): the previous ladder, `local` at the bottom, is still accepted.
   requireAcceptedTierOrder(tierOrder);
-  const replay = opts[REPLAY] === true;
+  const replay = opts[REPLAY] !== undefined;
   const roles = resolveRoles(doc, profile, level, tierOrder, { replay, warnings: runWarnings });
-  const stages = resolveStages(doc);
+  const stages = resolveStages(doc, opts[REPLAY]?.finder_repository);
   const strategy = resolveStrategy(doc, requestedStrategy);
 
   // A present-but-wrong-typed tier_escalation (e.g. the string "true", a
@@ -4188,7 +4240,7 @@ export function validateResolvedPolicy(policy) {
       }
     }
   }
-  const checked = resolveV2WithSources(doc, { ...checkedOptions, [REPLAY]: true });
+  const checked = resolveV2WithSources(doc, { ...checkedOptions, [REPLAY]: policy });
   // Defaults in authored TOML must not silently repair an incomplete resolved
   // document: the retained execution fields must already be the full output.
   const fields = {

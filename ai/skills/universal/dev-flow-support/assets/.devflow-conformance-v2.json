@@ -2636,6 +2636,69 @@
       }
     },
     {
+      "name": "expected-activity-resolves",
+      "basis": "branch",
+      "config_replacements": [
+        ["\nreview_trigger = \"after-ci\"\n", "\nreview_trigger = \"after-ci\"\n[stage.integration.expected_activity]\nnotices = [{ actor_id = 424242, surface = \"review\", body = \"[Build]\\n*queued*\" }]\nworkflows = [\".github/workflows/ready.yml\"]\n"]
+      ],
+      "expect": {
+        "exit": 0,
+        "result": {
+          "stages": {
+            "integration": {
+              "expected_activity": {
+                "notices": [{ "actor_id": 424242, "surface": "review", "body": "[Build]\n*queued*" }],
+                "workflows": [".github/workflows/ready.yml"]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "expected-activity-wrong-notice-key-is-refused",
+      "basis": "branch",
+      "config_replacements": [
+        ["\nreview_trigger = \"after-ci\"\n", "\nreview_trigger = \"after-ci\"\n[stage.integration.expected_activity]\nnotices = [{ actor_id = 424242, surface = \"review\", pattern = \"[Build] *queued*\" }]\n"]
+      ],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [{ "code": "unsupported_key", "subject": "[stage.integration].expected_activity.notices[0].pattern" }]
+      }
+    },
+    {
+      "name": "self-edit-cannot-widen-expected-activity",
+      "basis": "merge-base",
+      "config_replacements": [
+        ["\nreview_trigger = \"after-ci\"\n", "\nreview_trigger = \"after-ci\"\n[stage.integration.expected_activity]\nworkflows = [\".github/workflows/branch.yml\"]\n"]
+      ],
+      "merge_base_replacements": [
+        ["\nreview_trigger = \"after-ci\"\n", "\nreview_trigger = \"after-ci\"\n[stage.integration.expected_activity]\nworkflows = [\".github/workflows/base.yml\"]\n"]
+      ],
+      "expect": {
+        "exit": 0,
+        "result": {
+          "config_source": "merge-base",
+          "stages": {
+            "integration": {
+              "expected_activity": { "notices": [], "workflows": [".github/workflows/base.yml"] }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "expected-activity-outside-integration-is-refused",
+      "basis": "branch",
+      "config_replacements": [
+        ["\n[stage.review]\n", "\n[stage.review]\nexpected_activity = { workflows = [] }\n"]
+      ],
+      "expect": {
+        "exit": 1,
+        "error_diagnostics": [{ "code": "unsupported_key", "subject": "[stage.review].expected_activity" }]
+      }
+    },
+    {
       "name": "review-trigger-absent-resolves-after-ci",
       "basis": "branch",
       "config_replacements": [["\nreview_trigger = \"after-ci\"\n", "\n"]],

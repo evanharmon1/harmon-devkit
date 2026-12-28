@@ -2140,13 +2140,15 @@ const addBehindCatchup = (fx, { touch = 'other.txt', content = 'base update\n', 
 }
 
 if (part === 'watch') {
-  const fx = fixture({ policy: shipToml })
+  // Exercise resolve → solo-init → policy.json → the real checker-only gate.
+  const fx = fixture({ policy: shipToml + `
+[stage.integration.expected_activity]
+notices = [{ actor_id = 165735046, surface = "review", body = "Trial ended." }]
+` })
   const { stateFile } = setupCodexClean(fx)
-  const policyFile = join(fx.dir, 'policy.json')
-  const policy = read(policyFile)
+  const policy = read(join(fx.dir, 'policy.json'))
   const notice = { actor_id: 165735046, surface: 'review', body: 'Trial ended.' }
-  policy.stages.integration.expected_activity = { workflows: [], notices: [notice] }
-  put(policyFile, policy)
+  assert.deepEqual(policy.stages.integration.expected_activity, { workflows: [], notices: [notice] })
   fx.edit(d => { d.activity = { reviews: [{ id: 55, state: 'COMMENTED', body: notice.body, submitted_at: d.now,
     user: { id: notice.actor_id, login: 'greptile[bot]', type: 'Bot' } }] } })
   // An earlier attempt returned to draft after its own exact notice arrived.

@@ -301,7 +301,10 @@ def v2_normalize(resolved: dict, sources: dict, basis: str) -> dict:
                 "finder_fallbacks": entry.get("finder_fallbacks"),
                 "pool": entry.get("pool"),
                 **(
-                    {"review_trigger": entry.get("review_trigger")}
+                    {
+                        "review_trigger": entry.get("review_trigger"),
+                        "expected_activity": entry.get("expected_activity", _MISSING),
+                    }
                     if stage == "integration"
                     else {}
                 ),
@@ -534,7 +537,8 @@ def run_v2(repo: Path, fixture: dict, config: Path, reader: Path | None = None) 
             )
         elif result.returncode == 1 and (
             unsupported := re.search(
-                r"devflow-policy: (\[[^\]\s]+\]) has invalid keys(?:; missing: [a-z_, ]+)?; unsupported: ([a-z_]+)(?: \(known: [a-z_, ]+\))?$",
+                r"devflow-policy: (\[[^\]\s]+\](?:\.expected_activity(?:\.notices\[\d+\])?)?) "
+                r"has invalid keys(?:; missing: [a-z_, ]+)?; unsupported: ([a-z_]+)(?: \(known: [a-z_, ]+\))?$",
                 result.stderr,
                 re.M,
             )
