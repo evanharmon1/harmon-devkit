@@ -118,7 +118,7 @@ function subject(rows, job) {
     for (const raw of part) {
       const line = normalize(raw), mark = raw.match(prefix)?.[0]
       const diagnostic = line.replace(/^(?:TEST |ASSERT |--- )?FAIL(?:ED)?:? /, '')
-      if (!diagnostic || /^task: (?:Failed to run task |.*\bexit status \d+\.?$)/.test(diagnostic) ||
+      if (!diagnostic || /^task: .*\bexit status \d+/.test(diagnostic) ||
         /^(?:process completed with |command )?exit(?:ed)?(?: with)?(?: status| code)? \d+\.?$/i.test(diagnostic)) continue
       last = line
       if (diagnostic !== line || /^AssertionError\b/.test(line) || /[✗✘✖❌]/.test(mark)) marked.add(line)
