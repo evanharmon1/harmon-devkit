@@ -247,8 +247,9 @@ ignored. Without readable process data or usable history the class estimates app
 Linked worktrees and clones reusing the same physical Git common directory path share history.
 Set the target below to print its folder. When no affected gate is running, remove that folder
 or all of `costs` to restore class estimates without touching slots, attempts or repository files.
-After moving a gate to a class with more cores, remove that gate's folder because
-the old peaks were measured with fewer workers.
+After moving a gate to a class with more cores or giving the machine or container
+more cores, remove that gate's folder because the old peaks were measured with
+fewer workers.
 
 ```sh
 target=check

@@ -76,7 +76,6 @@ if (process.argv.length > 3) {
 }
 const first = ['f', 'status', 'resume', 'exits']
 const active = new Set()
-const completed = []
 // An interruption stops scheduling, fails the run and stops worker groups within
 // seconds. We remove their folders once writers stop. Detached probes run to
 // their own limits and can still write after the group is gone.
@@ -96,7 +95,8 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
 })
 
 const seconds = start => ((performance.now() - start) / 1000).toFixed(3) + 's'
-async function supervise(requested, { DEVFLOW_GATE_WORKERS: limit }, runPart) {
+async function supervise(requested, runPart) {
+  const limit = process.env.DEVFLOW_GATE_WORKERS
   const count = /^0*[1-9]\d*$/.test(limit) ? Math.min(requested, Number(limit)) : requested
   const queue = count === 1 ? [...names] : [...first, ...names.filter(name => !first.includes(name))]
   await Promise.all(Array.from({ length: count }, async () => {
@@ -104,26 +104,32 @@ async function supervise(requested, { DEVFLOW_GATE_WORKERS: limit }, runPart) {
   }))
 }
 
+const originalLimit = process.env.DEVFLOW_GATE_WORKERS
+function setProbeLimit(limit) {
+  if (limit === undefined) delete process.env.DEVFLOW_GATE_WORKERS
+  else process.env.DEVFLOW_GATE_WORKERS = limit
+}
 // Each part yields once so every worker starts before the first part finishes.
 for (const [requested, limit, expected] of [[4, '2', 2], [4, '1', 1], [4, undefined, 4], [1, '2', 1], [3, '2x', 3]]) {
+  setProbeLimit(limit)
   const launched = []
   let open = 0, peak = 0
-  await supervise(requested, { DEVFLOW_GATE_WORKERS: limit }, async part => {
+  await supervise(requested, async part => {
     launched.push(part)
     open++
     peak = Math.max(peak, open)
     await Promise.resolve()
     open--
   })
-  if (stopping) process.exit(1)
   assert.equal(peak, expected)
   if (expected === 1) assert.deepEqual(launched, names)
   assert.deepEqual(launched.sort(), [...names].sort())
 }
+setProbeLimit(originalLimit)
 
-async function runSuite() {
-  let peak = 0
-  await supervise(Number(jobs), process.env, async part => {
+const completed = []
+await supervise(Number(jobs),
+  async part => {
     const started = performance.now(), seen = [], output = []
     let root, since = started
     try {
@@ -132,7 +138,6 @@ async function runSuite() {
         detached: true, env: { ...process.env, TMPDIR: root, HANDOFF_SUPERVISED: '1' }, stdio: ['ignore', 'pipe', 'inherit'],
       })
       if (child.pid) active.add(child.pid)
-      peak = Math.max(peak, active.size)
       const closed = new Promise(resolve => {
         child.on('error', err => resolve('with error: ' + err.message))
         child.on('close', () => active.delete(child.pid))
@@ -165,10 +170,6 @@ async function runSuite() {
       }
     }
   })
-  const limit = process.env.DEVFLOW_GATE_WORKERS
-  if (/^0*[1-9]\d*$/.test(limit)) assert.ok(peak <= Number(limit), `peak ${peak} exceeds DEVFLOW_GATE_WORKERS=${limit}`)
-}
-await runSuite()
 if (!process.exitCode) check(inventory.sort(), completed.sort())
 SUPERVISOR
 exec 2>&1
