@@ -3361,8 +3361,30 @@ that loops indefinitely:
    that cannot be established, stop blocked and leave the PR draft; reconfigure
    the automation rather than promoting speculatively.
 
-   Run the sibling command in the background, or under a supervisor, with a
-   timeout at or above the documented bound (including gate/runtime overhead).
+   **Expected activity in the post-promotion compare.** Without
+   `[stage.integration.expected_activity]` nothing changes. With it, use the
+   run's resolved `policy.json`. For a hand-run AGENTS.md gate use the same
+   base policy and `gh-ro.sh` with `--paginate --slurp` for lists. Immediately
+   before promotion snapshot all head run IDs and attempts for `pull_request`
+   and `pull_request_target`. With `notices`, also snapshot review and top-level
+   comment IDs separately. Refuse an unresolved required reviewer identity or
+   a listed required reviewer before promotion.
+   Only a new entry by a Bot matching a notice's numeric `actor_id`, surface and
+   entire raw body qualifies. Require a COMMENTED review without inline comments
+   or a comment with equal creation and update times. Never list findings or
+   verdicts. Keep all other activity, threads, title, body and head checks.
+   Poll every 10s through a sample at or after 30s, within 300s including reads.
+   Reject retries, missing runs and unlisted new paths. Require every new run
+   to complete with success or skipped. Check each listed path seen against
+   the base file for `ready_for_review` in an uncommented `types: [...]` line.
+   This catches wrong entries. GitHub reports the event only, so it cannot
+   prove the action or rule out runs first visible after the last sample.
+   Compare with only qualifying notices removed, then recheck the head.
+   On failure undo once and confirm draft. Record what was excused by hand.
+   Both immediate promoted checks must match the full post-promotion digest
+   including notices. A mismatch after recording withdraws readiness.
+
+   Run the sibling command in the background or under a supervisor.
    Use the same resolved gate inputs and the run's existing owner identity:
 
    ```sh
@@ -3393,16 +3415,16 @@ that loops indefinitely:
    the issue and PR, passing `--skip-cross-repository` on its precheck,
    `unpromote`, and `promote` calls (so cross-repository fork PRs emit a `NOTE:`
    without failing, while any post-record label or promoted-check failure
-   withdraws `merge-ready` via `unpromote` and exits 11). Every GitHub call is bounded by
+   withdraws `merge-ready` via `unpromote` and exits 11). GitHub calls use at most
    `timeout -k 1 60` (or `gtimeout`); the fingerprint uses the gate's five
-   individually bounded network reads. There are no read retries: after mutation
-   there are at most ten network calls (ready, scalar read, five fingerprint
+   individually bounded network reads. The core transaction has at most
+   ten network calls (ready, scalar read, five fingerprint
    reads, head re-read, one undo, one confirm read). Including the record
    writer's two mutex waits of up to 15s each, the bound is
    10 × 60s + 10 × 1s kill grace + 2 × 15s = 640s.
-   The pre-mutation gate is bounded by its own per-read limits. Callers must
-   allow at least 640s after that gate completes and add gate/runtime overhead
-   to their tool timeout. A run killed
+   Add up to 300s for polling plus baseline reads, gates, labels and runtime.
+   The driver's 1,080s default supervisor limit can expire before completion.
+   A run killed
    before it exits is treated as exit 14 (remote state unknown). Re-run the
    command on resumption: if promotion landed, exit 17 routes an unrecorded
    promotion to reconciliation, or exit 12 routes a recorded promotion to `promoted`.

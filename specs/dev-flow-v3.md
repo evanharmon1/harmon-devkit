@@ -349,6 +349,7 @@ finders = ["codex-verification", "gemini-reviewer", "claude-reviewer"]
 [stage.lane_pr]
 review_trigger = "with-push"
 preview        = "on-request"
+# [stage.lane_pr.expected_activity] applies to both lane and batch PR promotions.
 
 [stage.batch_pr]
 min_other_families = 1          # from a family other than the lane PR gate's

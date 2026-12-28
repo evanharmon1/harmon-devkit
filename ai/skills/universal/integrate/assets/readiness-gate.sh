@@ -40,6 +40,8 @@
 # gate attached — it is the post-promotion read the caller compares against
 # `check`'s value. `--status-rules JSON`, the `status_rules` of that verdict,
 # makes it use the same list and read none (harmon-devkit#1787).
+# promote.sh supplies --promotion-activity FILE with pre-ready IDs for
+# fingerprint and accepted IDs only for the immediate promoted checks.
 #
 # Exit codes:
 #   0  pass — every condition held; fingerprint and cycle_evidence are on stdout
@@ -340,11 +342,11 @@ codex_recheck_state=
 # becoming unprovable.
 codex_repo_dir=.
 allowed_edited_roots='[]'
-status_rules_arg=
+status_rules_arg= promotion_activity= activity_fields='{}'
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    --repo | --pr | --head | --record | --integrator-result | --integration-cap | --integration-exempt-cap | --remediation-cap | --codex-recheck | --codex-repo-dir | --allow-edited-root | --status-rules)
+    --repo | --pr | --head | --record | --integrator-result | --integration-cap | --integration-exempt-cap | --remediation-cap | --codex-recheck | --codex-repo-dir | --allow-edited-root | --status-rules | --promotion-activity)
         [ "$#" -ge 2 ] || usage
         case "$1" in
         --repo) repo=$2 ;;
@@ -357,6 +359,10 @@ while [ "$#" -gt 0 ]; do
         --remediation-cap) remediation_cap=$2 ;;
         --codex-recheck) codex_recheck_state=$2 ;;
         --codex-repo-dir) codex_repo_dir=$2 ;;
+        --promotion-activity)
+            [[ $command_name == fingerprint || $command_name == promoted ]] || usage
+            promotion_activity=$2
+            ;;
         --status-rules)
             # A caller may name the list only where nothing is judged by it.
             [ "$command_name" = fingerprint ] && [ -n "$2" ] || usage
@@ -881,6 +887,32 @@ load_status_rules() {
     esac
 }
 
+# Only raw new notices from ready_for_review, before status-span projection.
+# A deciding gate rechecks accepted IDs against its own resolved policy.
+filter_notices() {
+    filtered="$(printf '%s\n' "$fp_reviews" "$fp_top" "$fp_inline" | jq -cs \
+        --slurpfile input "$promotion_activity" --argjson policy "$activity_fields" --arg mode "$command_name" '
+      $input[0] as $doc | .[2] as $inline |
+      (if $mode == "fingerprint" then $doc else $policy end) as $rules |
+      def partition($surface):
+        (add // []) | map(. as $item | .id as $id |
+          if ($id | type == "number") and .user.type == "Bot" and
+            (if $mode == "fingerprint" then ($doc.old[$surface] | index($id) == null)
+             else ($doc.accepted[$surface] | index($id) != null) end) and
+            any($rules.expected_activity.notices[]; .surface == $surface and
+              .actor_id == $item.user.id and .body == $item.body) and
+            (if $surface == "review" then .state == "COMMENTED" and
+              all($inline[][]; .pull_request_review_id != $id)
+             else (.created_at | type == "string" and length > 0) and .created_at == .updated_at end)
+          then {accepted:$id} else {keep:.} end) |
+        {pages:[map(.keep // empty)], ids:map(.accepted // empty)};
+      (.[0] | partition("review")) as $r | (.[1] | partition("comment")) as $c |
+      {reviews:$r.pages, top:$c.pages, accepted:{review:$r.ids,comment:$c.ids}}')" ||
+        indeterminate malformed-data "cannot classify promotion notices"
+    kept_reviews="$(jq -c .reviews <<<"$filtered")"
+    kept_top="$(jq -c .top <<<"$filtered")"
+}
+
 compute_fingerprint() {
     c1="$(jq -cS '{title,body}' <<<"$fp_pr")" ||
         indeterminate malformed-data "PR object is not hashable"
@@ -1038,8 +1070,14 @@ if [ "$command_name" = fingerprint ]; then
     fi
     fetch_fingerprint_surfaces
     compute_fingerprint
-    jq -cn --arg fingerprint "$fingerprint" \
-        '{status:"fingerprint",fingerprint:$fingerprint}'
+    if [ -n "$promotion_activity" ]; then
+        filter_notices
+        activity_fields="$(jq -c --arg full "$fingerprint" '{accepted,full_fingerprint:$full}' <<<"$filtered")"
+        fp_reviews=$kept_reviews fp_top=$kept_top
+        compute_fingerprint
+    fi
+    jq -cn --arg fingerprint "$fingerprint" --argjson extra "$activity_fields" \
+        '{status:"fingerprint",fingerprint:$fingerprint} + $extra'
     exit 0
 fi
 
@@ -1822,6 +1860,16 @@ required_finders="$(jq -c --argjson prior "$prior_finder_spend" '
     (any($prior[]; .finder == $limits.id and .cycle >= $limits.budget) | not)))
 ' <<<"$required_finders")" || indeterminate finder-indeterminate "cannot apply prior finder budgets"
 codex_required="$(jq 'any(.[]; .id == "codex-cloud")' <<<"$required_finders")"
+activity_fields="$(jq -c --argjson required "$required_finders" --argjson bot "$codex_actor_id" \
+    --arg base "$(jq -r '.base.sha // empty' <<<"$fp_pr")" '
+  .stages.integration as $stage | $stage.expected_activity as $a |
+  if $a == null then {} else
+    [$required[].id as $slug | select(($a.notices | length) > 0) |
+      ([ $stage.finder[]? | select(.id == $slug) | .completion.actor_id ][0] //
+        (if $slug == "codex-cloud" then $bot else null end)) as $id |
+      select(($id | type != "number") or any($a.notices[]; .actor_id == $id)) | $slug] as $bad |
+    {expected_activity:$a, activity_base:$base, activity_conflict:$bad[0]}
+  end' "$record_dir/policy.json")" || indeterminate finder-indeterminate "cannot resolve promotion activity"
 if [ -z "$integrator_result" ]; then
     jq -e '.stage_transitions[-1].stage == "integration" and
       ([.finder_selection[]? | select(.stage == "integration")] | length == 0)' \
@@ -1853,7 +1901,11 @@ if [ -z "$integrator_result" ]; then
         indeterminate checker-fast-path-unavailable "resolved integration finders are not proven to be codex-cloud alone; dispatch an integrator and supply --integrator-result"
     # Closed allowlist: do not parse finding prose or exempt the caller.
     # Empty review bodies carry no prose; every top-level comment counts.
-    non_codex_findings="$(jq -cn --argjson top "$fp_top" --argjson reviews "$fp_reviews" \
+    kept_top=$fp_top kept_reviews=$fp_reviews
+    if [ -n "$promotion_activity" ] && jq -e '.expected_activity and (.activity_conflict == null)' <<<"$activity_fields" >/dev/null; then
+        filter_notices
+    fi
+    non_codex_findings="$(jq -cn --argjson top "$kept_top" --argjson reviews "$kept_reviews" \
         --argjson bot "$codex_actor_id" '
       [((($top | add // [])[]),
         (($reviews | add // [])[] | select((.body // "") != ""))) |
@@ -2823,7 +2875,7 @@ fi
 jq -cn \
     --arg head "$head" \
     --arg fingerprint "$fingerprint" \
-    --arg condition "$verdict_condition" \
+    --argjson extra "$activity_fields" --arg condition "$verdict_condition" \
     --arg detail "$verdict_detail" \
     --arg checker_state "$codex_recheck_state" \
     --arg integrator_result "$integrator_result" \
@@ -2833,7 +2885,7 @@ jq -cn \
     '{reportable_checks:{failing:($checks_sf[0].optional_failing | .[0:20]),
                          total:($checks_sf[0].optional_failing | length)},
       status:"pass",condition:$condition,head:$head,fingerprint:$fingerprint,
-      status_rules:$status_rules,detail:$detail}
+      status_rules:$status_rules,detail:$detail} + $extra
      + {cycle_evidence:(if $integrator_result != "" then
           {kind:"integrator-result",path:$integrator_result}
         else {kind:"checker-state",path:$checker_state,cycle:$cycle.cycle} end)}'

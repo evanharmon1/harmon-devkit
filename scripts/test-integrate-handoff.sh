@@ -33,6 +33,8 @@ if (!/^[1-4]$/.test(jobs)) {
 const parts = {
   cycle: ['a result with a real recorded'],
   status: ['a declared status rewrite holds through'],
+  notices: ['promotion accepts only new exact bot'],
+  runs: ['promotion waits for every declared workflow'],
   f: ['command timeouts retry without recording progress;', 'timeout kills a sleep grandchild and',
     'interrupts sent to the driver PID', 'the watchdog kills gated writers after', 'the driver stops the reported group',
     'a successful command retires a gated', 'an interrupted bound command exits by', 'an escaped stdout holder cannot extend',
@@ -62,7 +64,7 @@ const parts = {
     'R3 Finding 6 preserves unresolved catch-up', '#1405 noncanonical owned current and retained'],
 }
 const inventory = Object.values(parts).flat()
-assert.equal(inventory.length, 55)
+assert.equal(inventory.length, 57)
 assert.equal(new Set(inventory).size, inventory.length)
 const check = (expected, actual) => assert.deepEqual(actual, expected)
 const [a, b] = inventory
@@ -278,6 +280,12 @@ if (a[0] === 'pr' && a[1] === 'ready') {
   const op = isUndo ? 'ready-undo' : 'ready'
   out(write(op, () => {
     d.pr.isDraft = isUndo
+    if (!isUndo && d.activity) {
+      const { comments, reviews, inline } = d.activity
+      d.comments[d.pr.number] = comments || []
+      d.reviews = reviews || []
+      d.inline = inline || []
+    }
     if (!isUndo && process.env.STUB_GH_READY_MISMATCH) d.pr.headRefOid = process.env.STUB_GH_READY_MISMATCH
     if (!isUndo && process.env.STUB_GH_READY_COMMENT) {
       // A bot that rewrites its rolling comment on the ready event.
@@ -291,6 +299,11 @@ if (a[0] === 'pr' && a[1] === 'view') {
   if (a.includes('baseRefOid') && a.includes('--jq')) out(d.asset_base)
   const pr = JSON.stringify({ ...d.pr, labels: (d.pr.labels || []).map((l) => typeof l === 'string' ? { name: l } : l) })
   const fields = a[a.indexOf('--json') + 1]
+  if (!d.pr.isDraft && d.activity?.late && fields === 'state,isDraft,headRefOid') {
+    if (d.afterReadyRead) d.comments[d.pr.number].push(d.activity.late)
+    d.afterReadyRead = true
+    save()
+  }
   const landing = process.env.STUB_GH_INTERLEAVE
   if ((process.env.STUB_GH_FAIL || '').startsWith('after-publish:') && fields.includes('body')) { d.published = true; save() }
   if (landing === 'view' && fields === 'number,url,headRefOid,isDraft,body,state') {
@@ -337,6 +350,16 @@ if (a[1] === 'graphql') out([{ data: { repository: { pullRequest: { reviewThread
 const endpoint = a.find((arg) => arg.startsWith('repos/')) || ''
 const path = endpoint.split('?')[0].replace(/^repos\/example\/repo\/?/, '')
 let m
+if (/^pulls\/[0-9]+\/reviews$/.test(path)) {
+  // The third run list starts the pre-ready snapshot after both reads by check.
+  if (d.activity?.between && d.pr.isDraft && d.baseline === 3) page([d.activity.between])
+  page(d.reviews || [])
+}
+if (/^pulls\/[0-9]+\/comments$/.test(path)) page(d.inline || [])
+if (['contents/.github/workflows/ready.yml', 'contents/.github/workflows/other.yml'].includes(path)) {
+  if (!endpoint.endsWith('?ref=' + d.pr.baseRefOid)) die(1, 'workflow read off base')
+  out({ content: Buffer.from(d.activity.workflow ?? '  pull_request:\n    types: [opened, ready_for_review]').toString('base64') })
+}
 if ((m = /^issues\/comments\/([0-9]+)\/reactions$/.exec(path))) page((d.reactions || {})[m[1]] || [])
 if ((m = /^issues\/comments\/([0-9]+)$/.exec(path))) out(Object.values(d.comments).flat().find((comment) => String(comment.id) === m[1]) || die(1, 'HTTP 404'))
 if ((m = /^commits\/([0-9a-f]{40})$/.exec(path))) {
@@ -402,6 +425,21 @@ if ((m = /^actions\/runs\/([0-9]+)$/.exec(path))) {
 }
 if (/^actions\/runs$/.test(path)) {
   const headSha = new URLSearchParams(endpoint.split('?')[1] || '').get('head_sha') || d.pr.headRefOid
+  if (d.activity) {
+    if (!slurp || !a.includes('--paginate') || headSha !== d.pr.headRefOid) die(1, 'incomplete run request')
+    const { samples = [[]], before = [] } = d.activity
+    const ticks = Number(fs.readFileSync(file + '.clock', 'utf8'))
+    const runs = ticks === 0 ? before : samples[Math.min(ticks / 10 - 1, samples.length - 1)]
+    if (d.activity.failBaseline && d.pr.isDraft && d.baseline === 2) die(1, 'lost baseline')
+    if (d.activity.overdue && ticks === 30) fs.writeFileSync(file + '.clock', '301')
+    if (!runs) die(1, 'cannot list workflow runs')
+    if (d.pr.isDraft) {
+      d.baseline = (d.baseline || 0) + 1
+      save()
+    }
+    const row = workflow_runs => ({ total_count: runs.length, workflow_runs })
+    out(runs.length > 100 ? [row(runs.slice(0, 100)), row(runs.slice(100))] : [row(runs)])
+  }
   const runs = (d.workflow_runs_by_head && d.workflow_runs_by_head[headSha]) || []
   page({ total_count: runs.length, workflow_runs: runs })
 }
@@ -858,7 +896,113 @@ assert.deepEqual(y.effects(), NONE)
 const receiptedCycle = expect(y.drive(cycled, ['--codex-state', codexState, '--codex-repo-dir', y.repo]), 0, 'progress', 'a result with a real recorded Codex cycle')
 assert.deepEqual([refs(receiptedCycle, 'record'), refs(receiptedCycle, 'review'), refs(receiptedCycle, 'receipt')], [['integrator-pass 1'], ['codex-cloud cycle 1'], ['integration-r1-integrator']])
 assert.deepEqual(y.effects(), { ...NONE, receipts: 1, edits: 1 })
+// A required completion actor cannot be exempted by the resolved table.
+const resolvedFile = join(y.dir, 'policy.json')
+const resolved = read(resolvedFile)
+resolved.stages.integration.expected_activity = { workflows: [], notices: [{ actor_id: codex.id, surface: 'review', body: 'Trial ended.' }] }
+put(resolvedFile, resolved)
+const refused = spawnSync('bash', [join(integrate, 'promote.sh'), '--repo', 'example/repo', '--pr', String(y.PR),
+  '--head', y.head, '--record', y.dir, '--slate', y.slate, '--session', 'fixture', '--owner-token', y.token,
+  '--run-id', y.runId, '--integration-cap', String(resolved.rounds.integration), '--remediation-cap', String(resolved.rounds.remediation),
+  '--integrator-result', cycled, '--codex-recheck', codexState, '--codex-repo-dir', y.repo, '--branch', y.branch, '--issue', String(y.issueNum)],
+{ cwd: y.repo, env: y.env, encoding: 'utf8' })
+assert.equal(refused.status, 16, refused.stdout + refused.stderr)
+assert.match(refused.stderr, /required finder codex-cloud/)
+assert.equal(y.writeCount('ready'), 0)
 console.log('PASS: a result with a real recorded Codex cycle is receipted through --codex-state and reaches progress')
+}
+
+if (part === 'notices' || part === 'runs') {
+  const fx = fixture()
+  const result = fx.result('collection-clean-stable-head')
+  expect(fx.drive(result), 0, 'progress', 'prepare the real gate and recorded pass')
+  const policyFile = join(fx.dir, 'policy.json')
+  const policy = read(policyFile)
+  const workflow = '.github/workflows/ready.yml'
+  const body = 'Trial ended.'
+  const bot = { id: 165735046, login: 'greptile[bot]', type: 'Bot' }
+  const review = { id: 55, body, user: bot, state: 'COMMENTED', submitted_at: fx.github().now }
+  const comment = { id: 65, body, user: bot, created_at: fx.github().now, updated_at: fx.github().now }
+  const notices = ['review', 'comment'].map(surface => ({ actor_id: bot.id, surface, body }))
+  const table = { workflows: [workflow], notices }
+  const clock = fx.env.HANDOFF_GH_DB + '.clock'
+  const bin = join(tmp, 'clock')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'date'), `#!/bin/sh
+if [ "$1" = +%s ]; then cat "$HANDOFF_GH_DB.clock"; else exec date-real "$@"; fi
+`.replace('date-real', fx.sh('sh', ['-c', 'command -v date'])), { mode: 0o755 })
+  writeFileSync(join(bin, 'sleep'), `#!/bin/sh
+[ "$1" = 10 ] || exit 1
+echo "$(( $(cat "$HANDOFF_GH_DB.clock") + $1 ))" >"$HANDOFF_GH_DB.clock"
+`, { mode: 0o755 })
+  const original = fx.github()
+  const state = join(fx.repo, '.git/dev-flow-v2')
+  const saved = join(tmp, 'before-promotion')
+  cpSync(state, saved, { recursive: true })
+  function promote(name, activity, expected, expected_activity = table, env = {}) {
+    rmSync(state, { recursive: true })
+    cpSync(saved, state, { recursive: true })
+    put(policyFile, expected_activity ? { ...policy, stages: { ...policy.stages, integration: { ...policy.stages.integration, expected_activity } } } : policy)
+    put(fx.env.HANDOFF_GH_DB, { ...original, activity })
+    writeFileSync(clock, '0')
+    const ready = fx.writeCount('ready'), undo = fx.writeCount('ready-undo'), start = fx.calls().length
+    const r = spawnSync('bash', [join(integrate, 'promote.sh'), '--repo', 'example/repo', '--pr', String(fx.PR),
+      '--head', fx.head, '--record', fx.dir, '--slate', fx.slate, '--session', 'fixture', '--owner-token', fx.token,
+      '--run-id', fx.runId, '--integration-cap', '0', '--remediation-cap', String(policy.rounds.remediation),
+      '--integrator-result', result, '--branch', fx.branch, '--issue', String(fx.issueNum)],
+    { cwd: fx.repo, env: { ...fx.env, PATH: bin + ':' + fx.env.PATH, ...env }, encoding: 'utf8' })
+    assert.equal(r.status, expected, name + '\n' + r.stdout + r.stderr)
+    assert.equal(fx.writeCount('ready') - ready, expected === 16 ? 0 : 1, name)
+    assert.equal(fx.writeCount('ready-undo') - undo, expected === 13 ? 1 : 0, name)
+    assert.equal(fx.github().pr.isDraft, [13, 16].includes(expected), name)
+    if (expected === 11) assert.match(r.stderr, /content-moved.*readiness withdrawn/)
+    return { calls: fx.calls().slice(start), seconds: Number(readFileSync(clock, 'utf8')) }
+  }
+  if (part === 'notices') {
+    const human = { ...comment, user: { ...bot, type: 'User' } }
+    promote('added text', { reviews: [{ ...review, body: body + ' Stop!' }] }, 13)
+    promote('old review edited into the notice', { between: { ...review, body: 'Earlier' }, reviews: [review] }, 13)
+    promote('person after comparison', { comments: [comment], late: { ...human, id: 66, body: 'Stop!' } }, 11)
+    promote('person at comparison', { reviews: [review], comments: [human] }, 13)
+    promote('other bot', { comments: [{ ...comment, user: { ...bot, id: 99 } }] }, 13)
+    for (const state of ['APPROVED', 'CHANGES_REQUESTED']) promote(state, { reviews: [{ ...review, state }] }, 13)
+    promote('inline comment', { reviews: [review], inline: [{ ...comment, pull_request_review_id: 55 }] }, 13)
+    promote('edited comment', { comments: [{ ...comment, updated_at: '2026-01-02T00:00:00Z' }] }, 13)
+    promote('wrong surface', { comments: [comment] }, 13, { workflows: [], notices: [notices[0]] })
+    promote('head moved', {}, 13, table, { STUB_GH_READY_MISMATCH: fx.base })
+    const plain = promote('no table', {}, 0, null)
+    assert.equal(plain.seconds, 0)
+    assert.deepEqual(['actions/runs?', '/reviews', '/issues/' + fx.PR + '/comments'].map(key =>
+      plain.calls.filter(call => call.includes(key)).length), [6, 7, 7], plain.calls.join('\n'))
+    const accepted = promote('new notices', { reviews: [review], comments: [comment] }, 0, { notices, workflows: [] })
+    assert.equal(accepted.seconds, 30)
+    console.log('PASS: promotion accepts only new exact bot notices and watches the full digest')
+  } else {
+    const run = { id: 1, run_attempt: 1, head_sha: fx.head, path: workflow, event: 'pull_request', status: 'completed', conclusion: 'success' }
+    const pending = { ...run, status: 'in_progress', conclusion: null }
+    const unexpected = { ...run, id: 101, path: '.github/workflows/other.yml' }
+    const first = Array.from({ length: 100 }, (_, i) => ({ ...run, id: i + 1, event: 'push' }))
+    promote('unlisted on page two', { samples: [[...first, unexpected]] }, 13)
+    promote('unlisted on notice-only policy', { samples: [[run]] }, 13, { workflows: [], notices })
+    promote('rerun', { before: [run], samples: [[{ ...run, run_attempt: 2 }]] }, 13)
+    promote('vanished pending run', { samples: [[pending], []] }, 13)
+    promote('list failed', { samples: [null] }, 13)
+    promote('baseline read failed', { failBaseline: true }, 16)
+    promote('overdue read', { samples: [[run]], overdue: true }, 13)
+    promote('wrong entry', { workflow: '# types: [ready_for_review]\nname: ready_for_review', samples: [[run]] }, 13)
+    for (const conclusion of ['failure', 'cancelled', 'neutral']) {
+      promote(conclusion, { samples: [[{ ...run, conclusion }, { ...run, id: 2 }]] }, 13)
+    }
+    const timeout = promote('timeout', { samples: [[pending]] }, 13)
+    assert.equal(timeout.seconds, 290)
+    const skipped = { ...run, event: 'pull_request_target', conclusion: 'skipped' }
+    promote('skipped on page two', { samples: [[...first, { ...skipped, id: 101 }]] }, 0)
+    const accepted = promote('pending then green', { samples: [[pending], [pending], [pending], [run]] }, 0, { notices: [], workflows: [workflow] })
+    assert.equal(accepted.seconds, 40)
+    assert.equal(accepted.calls.filter(c => c.includes('contents/' + workflow)).length, 1)
+    assert.equal(accepted.calls.filter(c => c.endsWith('/reviews')).length, 7, 'no notice baseline without notices')
+    console.log('PASS: promotion waits for every declared workflow and checks every page')
+  }
 }
 
 if (part === 'status') {
@@ -2116,7 +2260,8 @@ if (part === 'rb') {
 {
   const driverMod = await import(pathToFileURL(join(integrate, 'drive-handoff.mjs')).href)
   assert.equal(typeof driverMod.commandRunOptions, 'function', 'drive-handoff exports commandRunOptions')
-  assert.equal(driverMod.commandRunOptions('/tmp', 180_000, { timeout: 720_000 }).timeout, 720_000, 'per-command timeout overrides default timeout')
+  assert.equal(driverMod.commandRunOptions('/tmp', 180_000, { timeout: 1_080_000 }).timeout, 1_080_000, 'per-command timeout overrides default timeout')
+  assert.match(readFileSync(join(integrate, 'drive-handoff.mjs'), 'utf8'), /promoteTimeout = o\['command-timeout-ms'\] \? timeout : Math.max\(timeout, 1_080_000\)/)
   assert.equal(driverMod.commandRunOptions('/tmp', 180_000, { timeout: 3_660_000 }).timeout, 3_660_000, 'waitTimeout overrides default timeout')
   assert.equal(driverMod.commandRunOptions('/tmp', 180_000, {}).timeout, 180_000, 'default timeout kept when omitted')
 }

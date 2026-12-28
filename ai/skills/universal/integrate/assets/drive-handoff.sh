@@ -23,7 +23,8 @@
 # catch-up request when the PR head has not moved after inspecting GitHub. The
 # owner token may come from
 # RUN_RECORD_OWNER_TOKEN. Each command defaults to a
-# 180000 ms timeout. --command-timeout-ms sets a positive integer in milliseconds.
+# 180000 ms timeout (1080000 ms supervisor limit for promotion).
+# --command-timeout-ms sets a positive integer in milliseconds.
 # A timeout stops the command's process group. The driver forwards SIGINT,
 # SIGTERM and SIGHUP to that group, then exits by the received signal with
 # no outcome on stdout. An interrupt during publish can leave .publish-lock.
