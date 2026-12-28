@@ -1855,7 +1855,7 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
 
      ```sh
      case "$(codex exec --help)" in
-       *--effort*) set -- --effort "<effort>" ;;
+       *--effort*) set -- --effort '<effort>' ;;
        *) set -- -c 'model_reasoning_effort="<effort>"' ;;
      esac
      codex -a never exec -s read-only -C "<checkout>" \
@@ -1864,10 +1864,12 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
      ```
 
      The owner keeps `<stderr-file>` beside the result outside the sandbox and
-     compares the level on the first startup banner line beginning with
-     `reasoning effort:` to the requested level. If the level differs or the line is missing, discard
-     the result, record no receipt, and report the blocker to the operator
-     with the requested level and the reported level (or `missing`).
+     reads the level that Codex reports in its startup banner: the lines above
+     the first `user` line that begin with `reasoning effort:`. If the banner
+     does not report exactly one level, or that level differs from the requested
+     level, discard the result, record no receipt, and report the blocker to
+     the operator with the requested level and the reported level or levels
+     (or `missing`).
 
      Stamp `producer` as `{harness: "codex-cli", model: "<operator-chosen-model>", tier: "<resolved tier>"}`.
      The collector follows `ai/agents/integrator.md` ("Read-only snapshot

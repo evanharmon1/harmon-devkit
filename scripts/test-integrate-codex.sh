@@ -10243,6 +10243,10 @@ from pathlib import Path
 skill, tmp = map(Path, sys.argv[1:])
 block, = (b for b in re.findall(r"^ *```sh\n(.*?)^ *```$", skill.read_text(), re.M | re.S)
           if "codex -a never exec -s read-only" in b)
+raw = block
+after = " ".join(skill.read_text().split(raw, 1)[1].split("Stamp `producer`", 1)[0].split())
+for phrase in ("exactly one level", "discard the result", "record no receipt", "report the blocker"):
+    assert phrase in after, phrase
 work = tmp / "snapshot"
 work.mkdir()
 (work / "brief").touch()
