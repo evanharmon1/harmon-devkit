@@ -1,0 +1,4 @@
+2026-12-25T23:36:58.3883650Z ::group::test:dev-flow-exit
+2026-12-25T23:36:58.4228660Z FAIL: closure-probe/dev-flow-exit: checks the flags a reader supports in the file that Node starts — expected the flag refusal, got exit 0, stdout "", stderr ""
+2026-12-25T23:42:48.2939547Z task: Failed to run task "test:project:skills": task: Failed to run task "test:dev-flow-exit": exit status 1
+2026-12-25T23:42:48.2951825Z ##[error]Process completed with exit code 201.

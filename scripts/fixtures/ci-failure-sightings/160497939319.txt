@@ -1,0 +1,6 @@
+2026-12-26T06:55:33.9240204Z task: Failed to run task "test:skills-consumers": exit status 1
+2026-12-26T06:55:33.9240930Z ##[group]test:skills-consumers
+2026-12-26T06:55:33.9241615Z shfmt: OK
+2026-12-26T06:55:33.9243050Z diff ai/skills/universal/dev-flow-support/assets/test-gate-runner.sh.orig ai/skills/universal/dev-flow-support/assets/test-gate-runner.sh
+2026-12-26T06:55:33.9244174Z --- ai/skills/universal/dev-flow-support/assets/test-gate-runner.sh.orig
+2026-12-26T06:55:33.9270310Z ##[error]Process completed with exit code 201.

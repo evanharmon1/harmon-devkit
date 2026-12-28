@@ -144,6 +144,26 @@ cat >"${bin_dir}/gh" <<'STUB'
 set -euo pipefail
 printf '%s\n' "$*" >>"$GH_LOG"
 
+if [ -n "${SIGHTINGS_DIR:-}" ]; then
+    # Only the two fixed GET shapes are accepted. Never route a fixture to GitHub.
+    [[ "$1 $2 $3" == "api --method GET" ]] || exit 90
+    shift 3
+    if [[ "${1:-}" == --allow-escape-sequences ]]; then
+        shift
+        [[ "$1" == */logs ]] || exit 91
+    fi
+    [[ "$#" == 1 && "$1" == repos/example/repo/actions/* ]] || exit 92
+    route=${1#repos/example/repo/actions/}
+    route=${route//\//_}
+    if [[ "$route" == workflows_* ]]; then
+        route="runs_${route##*page=}"
+    elif [[ "$route" == runs_*_jobs\?filter=all* ]]; then
+        route="${route%%\?*}_${route##*page=}"
+    fi
+    cat "$SIGHTINGS_DIR/$route"
+    exit 0
+fi
+
 if [ "${1:-}" = pr ] && [ "${2:-}" = view ] &&
     [[ "$*" = *"--json baseRefOid --jq .baseRefOid"* ]]; then
     if [ -f "$GH_FIXTURES/asset-base" ]; then
@@ -384,6 +404,202 @@ chmod +x "${bin_dir}/sleep"
 export PATH="${bin_dir}:$PATH"
 export GH_FIXTURES="$fixtures"
 export GH_LOG="$log"
+
+echo "==> CI failure sightings across branches, attempts and job moves"
+python3 - "$assets" "$source_root/scripts/fixtures/ci-failure-sightings" "$test_tmp" <<'SIGHTINGS'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+assets, samples, tmp = map(Path, sys.argv[1:])
+helper = assets / "ci-failure-sightings.mjs"
+routes = tmp / "sightings"
+routes.mkdir()
+log = Path(os.environ["GH_LOG"])
+start = "2026-12-15T00:00:00Z"
+end = "2026-12-28T00:00:00Z"
+step = dict(conclusion="failure", started_at=start, completed_at=end, name="Test")
+run = dict(id=20, workflow_id=7, head_branch="feature", head_sha="a"*40, created_at=start,
+           run_attempt=1, conclusion="failure")
+job = dict(id=30, run_id=20, run_attempt=1, name="new-job", completed_at=end,
+           head_sha=run["head_sha"], steps=[step], conclusion="failure")
+prior = dict(run, id=10, head_branch="main", run_attempt=2, conclusion="success")
+old = dict(job, id=11, run_id=10, name="old-job", completed_at="2026-12-22T01:00:00Z")
+green = dict(old, id=12, run_attempt=2, conclusion="success")
+
+
+def page(key, items, count=None):
+    return {key: items, "total_count": len(items) if count is None else count}
+
+
+def sample(number):
+    return (samples / f"{number}.txt").read_text()
+
+
+def lines(*text):
+    return "".join(f"2026-12-22T00:00:00.000Z {line}\n" for line in text)
+
+
+def case(label, code, subject, history=None, *, days=None, program=helper, agent=False, **override):
+    data = dict(jobs_30=job, runs_20=run, jobs_30_logs=subject, runs_20_jobs_1=page("jobs", [job]),
+                runs_1=page("workflow_runs", [run, prior]), runs_10_jobs_1=page("jobs", [green, old]),
+                jobs_11_logs=history if history is not None else lines("unidentified failure"))
+    data.update(override)
+    for name, value in data.items():
+        path = routes / name
+        if value is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(value if isinstance(value, str) else json.dumps(value))
+    log.write_text("")
+    args = ["node", program, "--repo", "example/repo", "--job", "30"]
+    if days is not None:
+        args.extend(["--days", str(days)])
+    proc = subprocess.run(args, env=dict(os.environ, SIGHTINGS_DIR=str(routes),
+                          FOREMAN_DEVCONTAINER="agent" if agent else "dev"),
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == code, (label, proc.returncode, proc.stdout, proc.stderr)
+    result = json.loads(proc.stdout)
+    assert result["status"] == ["first-sighting", "seen-before", "could-not-tell"][code], (label, result)
+    calls = log.read_text().splitlines()
+    for call in calls:
+        prefix = "api --method GET " + ("--allow-escape-sequences " if call.endswith("/logs") and not agent else "")
+        assert call.startswith(prefix + "repos/example/repo/actions/"), (label, call)
+    if code != 2:
+        assert len(calls) == result["requests"] and result["logs"] >= 1, label
+        assert any("workflows/7/runs?created=" in c and "&per_page=100&page=1" in c for c in calls)
+        assert any("runs/10/jobs?filter=all&per_page=100&page=1" in c for c in calls)
+    return result
+
+
+# The fifteen sanitized excerpts retain job IDs and timestamps. Match each
+# repeated signature to its predecessor, including the green second attempts.
+families = {
+    "test:setup-remote": [156121979021, 156573789702, 157177246238, 157761830462, 159532851858, 159610672031],
+    "./scripts/devcontainer-smoke.sh .devcontainer/agent/devcontainer.json": [152276955873, 161141939068, 161224607966],
+    "test:gate-runner": [160717289163, 160910642936],
+}
+for target, ids in families.items():
+    previous = None
+    for number in ids:
+        current = sample(number)
+        result = case(number, int(previous is not None), current, previous)
+        assert result["test"] == target and len(result["failures"]) == 1, result
+        previous = current
+both = sample(159906736971)
+assert case("C owns the failing task chain", 0, both, sample(159918949983))["test"] == "test:verify-ci-parity"
+assert case("D also appears in C's job", 1, sample(159918949983), both)["test"] == "test:consumer-pin-audit"
+assert case("named closure failure", 0, sample(160343693545))["test"] == "test:dev-flow-exit"
+case("format diff and exit only", 2, sample(160497939319))
+
+a = sample(159532851858)
+b = sample(156121979021)
+first = [run] + [dict(run, id=100+i, conclusion="success") for i in range(99)]
+pages = dict(runs_1=page("workflow_runs", first, 101), runs_2=page("workflow_runs", [prior], 101))
+result = case("1.60 vs 1.58 on page two", 1, a, b, **pages)
+assert result["from"] == "2026-12-14T00:00:00.000Z"
+assert result["failures"][0]["matches"] == [
+    dict(run=10, job=11, name="old-job", branch="main", date=old["completed_at"], attempt=1, sha=run["head_sha"])]
+case("no dependence on previous target or group", 1, a, lines("  AssertionError: hook   waited 7 s instead of returning at the short deadline"))
+case("unnamed previous failure", 0, a, sample(160497939319))
+case("different assertion", 0, a, b.replace("short deadline", "long deadline"))
+case("same PR, cancelled parent", 1, a, b, runs_1=page("workflow_runs", [run, dict(prior, head_branch="feature", conclusion="cancelled")]))
+case("newer failure excluded", 0, a, b, runs_10_jobs_1=page("jobs", [green, dict(old, completed_at="2026-12-29T00:00:00Z")]))
+consumer = lines("FAIL suite.case expected HTTP 403", "FAIL suite.case waited 2s")
+result = case("several lines without Task", 1, consumer, lines("FAIL suite.case waited 3s"))
+assert result["test"] == "suite.case" and [x["status"] for x in result["failures"]] == ["first-sighting", "seen-before"]
+case("all new", 0, consumer)
+result = case("semantic numbers", 2, consumer, lines("FAIL suite.case expected HTTP 500"))
+assert "403" in result["failures"][0]["line"] and "500" in result["failures"][0]["ambiguous"][0]["line"]
+case("units", 1, lines("FAIL case 12 lines in 8 MiB"), lines("FAIL case 42 lines in 1MiB"))
+case("compound duration", 1, lines("FAIL case waited 1m02s"), lines("FAIL case waited 3m45s"))
+case("decorated previous line", 1, a, lines("##[error]\x1b[31mAssertionError: hook waited 2s instead of returning at the short deadline\x1b[0m"))
+case("same run, earlier attempt", 1, a, b, runs_20=dict(run, run_attempt=2),
+     jobs_30=dict(job, run_attempt=2), runs_1=page("workflow_runs", [dict(run, run_attempt=2), prior]),
+     runs_20_jobs_1=page("jobs", [dict(job, run_attempt=2), dict(old, id=17, run_id=20)]),
+     jobs_17_logs=b, jobs_11_logs=lines("other failure"))
+siblings = [dict(old, id=i, conclusion="skipped") for i in range(1000, 1099)]
+case("job page two", 1, a, b, runs_10_jobs_1=page("jobs", [green] + siblings, 101),
+     runs_10_jobs_2=page("jobs", [old], 101))
+case("outside failed step", 2, a, jobs_30=dict(job, steps=[dict(step, started_at="2026-12-27T00:00:00Z")]))
+case("exit only", 2, lines("FAIL: exit status 1"))
+case("no test", 2, lines("AssertionError: no identifier"))
+hostile = "FAIL suite.case \x1b[34m$(bad)\x1b[0m\t" + "x"*400
+result = case("untrusted text", 0, lines(hostile))
+shown = result["failures"][0]["line"]
+assert len(shown) == 300 and shown.startswith("FAIL suite.case $(bad) ") and "$(bad)" not in log.read_text()
+case("compare beyond display limit", 0, lines(hostile), lines(hostile + " different"))
+
+for label, changed in [
+    ("missing job", {"jobs_30": None}), ("missing run", {"runs_20": None}),
+    ("cancelled", {"jobs_30": dict(job, conclusion="cancelled")}),
+    ("timeout", {"jobs_30": dict(job, conclusion="timed_out")}),
+    ("obsolete attempt", {"runs_20": dict(run, run_attempt=2)}),
+    ("expired current", {"jobs_30_logs": None}), ("expired prior", {"jobs_11_logs": None}),
+    ("truncated", {"jobs_11_logs": b[:-1]}), ("truncation warning", {"jobs_11_logs": lines("Log truncated")}),
+    ("empty log", {"jobs_11_logs": ""}), ("not a log", {"jobs_11_logs": "access denied\n"}),
+    ("bad JSON", {"runs_1": "?"}), ("wrong workflow", {"runs_1": page("workflow_runs", [run, dict(prior, workflow_id=8)])}),
+    ("page unavailable", {**pages, "runs_2": None}),
+    ("count changed", {**pages, "runs_2": page("workflow_runs", [prior], 102)}),
+    ("duplicate", {**pages, "runs_2": page("workflow_runs", [run], 101)}),
+    ("short page", {"runs_1": page("workflow_runs", [run], 2)}),
+    ("search ceiling", {"runs_1": page("workflow_runs", first, 1000)}),
+    ("no current run", {"runs_1": page("workflow_runs", [prior])}),
+    ("job list unavailable", {"runs_10_jobs_1": None}),
+    ("job page missing", {"runs_10_jobs_1": page("jobs", [old], 2)}),
+    ("no second job page", {"runs_10_jobs_1": page("jobs", [green] + siblings, 101), "runs_10_jobs_2": None}),
+    ("unknown job outcome", {"runs_10_jobs_1": page("jobs", [green, dict(old, conclusion="unknown")])}),
+    ("no attempt 1", {"runs_10_jobs_1": page("jobs", [green])}),
+    ("no attempt 2", {"runs_10_jobs_1": page("jobs", [old])}),
+    ("wrong run", {"runs_10_jobs_1": page("jobs", [green, job])}),
+    ("missing date", {"runs_10_jobs_1": page("jobs", [green, dict(old, completed_at=None)])}),
+]:
+    assert case(label, 2, a, b, **changed)["reason"], label
+
+# The first batch contains a match. The second batch is unreadable.
+many = [old, green] + [dict(old, id=i) for i in range(40, 44)]
+late = case("late error", 2, a, b, runs_10_jobs_1=page("jobs", many),
+            jobs_40_logs=b, jobs_41_logs=b, jobs_42_logs=b, jobs_43_logs=None)
+assert late["failures"][0]["matches"] and "43/logs" in late["reason"]
+for days in (0, 31):
+    case("invalid days", 2, a, days=days)
+    assert not log.read_text()
+assert case("30-day search", 0, a, days=30)["from"] == "2026-11-28T00:00:00.000Z"
+
+# Shrink each ceiling in an isolated copy so time and memory bounds are
+# deterministic on shared runners. The production helper has no test flags.
+copy = assets / "probe.mjs"
+source = helper.read_text()
+for limit, reduced in [("searchMs", 0), ("callMs", 0), ("requests", 5), ("logs", 2),
+                       ("perLog", len(a)), ("total", len(a) + len(b))]:
+    marker = "const deadline ="
+    copy.write_text(source.replace(marker, f"limits.{limit} = {reduced}\n{marker}"))
+    case(limit, 2, a, b, program=copy)
+copy.unlink()
+
+# Replace only the installed absolute wrapper path, never call the live one.
+wrapper = tmp / "agent-get"
+wrapper.write_text('#!/bin/bash\nexec gh api --method GET "$@"\n')
+wrapper.chmod(0o755)
+copy.write_text(source.replace("/usr/local/bin/gh-api-read", str(wrapper)))
+case("agent GET only", 1, a, b, program=copy, agent=True)
+wrapper.write_text('#!/bin/bash\nexit 2\n')
+case("agent refusal", 2, a, program=copy, agent=True)
+assert not log.read_text()
+copy.unlink()
+
+for skill, pointer in (("integrate", "flaked job only"), ("orchestrate", "Re-run a CI job once")):
+    prose = " ".join((assets.parents[1] / skill / "SKILL.md").read_text().split())
+    assert prose.count(helper.name) == 1
+    assert pointer in prose and "CI failure check below" in prose.split(pointer)[1][:110]
+    rule = prose.split("**CI failure check.**")[1][:680]
+    for phrase in (helper.name, "Only exit 0", "On 1, fix or file and never re-run",
+                   "On 2, do not re-run", "prior sighting vetoes", "ask the maintainer or check by hand"):
+        assert phrase in rule, (skill, phrase)
+print("CI failure sightings: PASS")
+SIGHTINGS
 
 head_sha="1111111111111111111111111111111111111111"
 asset_base_sha=$(git -C "$repo_root" rev-parse HEAD)

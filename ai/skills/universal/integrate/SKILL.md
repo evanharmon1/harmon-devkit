@@ -920,7 +920,7 @@ land here — carried in the PR description, per step 2 — alongside whatever
 the PR reviewers raise. Nothing is waved through for being minor: every
 finding is fixed, declined with reasoning in its thread, or filed as a
 follow-up issue. An orchestrator settles them, replies in threads, re-runs a
-flaked job once, and posts reviewer triggers without asking the maintainer, as
+flaked job only under the CI failure check below, and posts reviewer triggers without asking the maintainer, as
 `orchestrate` § Orchestrator autonomy contract and `track-work`
 § Orchestrator-owned slate writes state; nothing here restates those rows.
 
@@ -2195,8 +2195,14 @@ noise behind the reviewer:
   a missing wiring step, a broken workflow file — fix it in this round.
 - Distinguish unfixable failures: external-service quotas, runner or
   infra outages, and permissions/secrets only the maintainer controls are
-  **not** yours to fix. One re-run for a plainly transient infra failure
-  is fine — but only after checking the **whole workflow graph** is safe
+  **not** yours to fix. **CI failure check.** Before any re-run, including
+  transient infrastructure failures, check the run record and slate rulings.
+  A prior sighting vetoes a retry. For each failed job run
+  `node "${CLAUDE_SKILL_DIR}/assets/ci-failure-sightings.mjs" --repo "$repo" --job <job-id>`.
+  Only exit 0 (first sighting) permits one recorded re-run for an unrelated
+  failure in an untouched file. On 1, fix or file and never re-run. On 2,
+  do not re-run. Report the evidence gap and ask the maintainer or check by hand.
+  Confirm the same head and attempt and check the **whole workflow graph** is safe
   to repeat: a run whose earlier jobs mutated external state is unsafe,
   and so is one where a newly-passing job would unleash a downstream
   deploy/publish for the first time — `--failed` reruns failed jobs

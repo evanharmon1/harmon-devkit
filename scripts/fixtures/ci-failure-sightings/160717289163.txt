@@ -1,0 +1,6 @@
+2026-12-26T17:25:12.2826610Z ::group::test:gate-runner
+2026-12-26T17:25:12.3099109Z   PASS: a counted run ends 0 only when its attempt reads as green: one clean commit from call to end, the record's gate, no stop sent on, its own result
+2026-12-26T17:25:12.3100825Z TEST FAIL: status does not show the slate of the held slot
+2026-12-26T17:25:12.3105668Z ##[endgroup]
+2026-12-26T17:51:58.8567631Z task: Failed to run task "test:project:skills": task: Failed to run task "test:gate-runner": exit status 1
+2026-12-26T17:51:58.8642222Z ##[error]Process completed with exit code 201.
