@@ -347,7 +347,7 @@ head="$(git rev-parse --verify HEAD)" && base="$(git --no-replace-objects merge-
 ```
 
 Before starting any task or runner for an `agent` finder, look at the changed
-paths with `git diff --name-only <base>...<head>` using the captured commits.
+paths with `git diff --no-renames --name-only <base>...<head>` using the captured commits.
 If the change touches `.devflow.toml`, `agent-registry.json`, `Taskfile.yml`, `taskfiles/`,
 the legacy paths `scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/`,
 or the support package (contents, directory or a link in its place) at

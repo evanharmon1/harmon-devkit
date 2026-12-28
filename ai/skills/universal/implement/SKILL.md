@@ -580,19 +580,18 @@ on with the inline procedure.
    commit, `VERIFY-EXIT=0`). Their `entered_at` is the time of this write,
    not of the work; the exits carry the facts.
 3. **One pass per configured finder slot, per round.** Use step 3's `default`
-   and the reservation's `run_id` and `record_directory`. Set `CLAUDE_SKILL_DIR`
-   to the installed implement directory on other harnesses. Capture once per round.
+   and the reservation's `run_id` and `record_directory`. For dispatch,
+   follow the **Runner exception** in `review/SKILL.md` to set `support_dir`
+   and choose where to run Git. Capture once per round.
 
    ```sh
-   skill_dir="$(cd "${CLAUDE_SKILL_DIR}" && pwd -P)"
-   support_dir="$skill_dir/../dev-flow-support/assets"
    head="$(git rev-parse --verify HEAD)" && base="$(git --no-replace-objects merge-base "$default" "$head")" || exit 2
    ```
 
    For an agent, apply the changed-path rule in `review/SKILL.md` to `base` and
    `head` before dispatch. Carry `support_dir`, `head` and `default` into the
-   dispatch shell. Where the finder's runner publishes in envelope mode, run the reviewed
-   checkout's `dev-flow-support/assets/stage-review.sh`. It starts `dev-flow-support/assets/finder-review.sh`
+   dispatch shell. Where the finder's runner publishes in envelope mode, run
+   `dev-flow-support/assets/stage-review.sh`. It starts `dev-flow-support/assets/finder-review.sh`
    for local non-Codex finders. Set `stage` and `round` to the current pass,
    `finder` and `slot` to the selected and requested slugs, and `tier` as below.
 

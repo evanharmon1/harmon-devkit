@@ -9961,10 +9961,12 @@ done
         --rigor deep --add-finder challenge:gemini-low --json >"$record/policy.json" || [ "$?" -eq 3 ]
     "$support/stage-review.sh" challenge --finder copilot-adversarial --base main >"$record/copilot.out"
     grep -qx synced-copilot "$record/copilot.out"
-    # Run each published command literally. The second checkout also has a
-    # linked ai/ with a validator that must never be selected.
+    # Run each published command literally. Load implement from a different
+    # checkout. Dispatch must still use the consumer's package, even with a linked ai/.
     for name in review implement; do
+        installed="$AC5_SKILLS/$name"
         if [ "$name" = implement ]; then
+            installed="$AC5_SRC/ai/skills/universal/$name"
             other="other-ai/skills/universal/dev-flow-support/assets"
             mkdir -p "$other/schemas"
             touch "$other/schemas/result.challenger.schema.json"
@@ -9990,7 +9992,7 @@ done
             printf 'export support_dir head default\nexec bash -eu "$1"\n'
         } >"$script"
         sed -n '/^ *"\$support_dir\/stage-review.sh" "\$stage"/,/^ *```$/p' "$doc" | sed '$d' >"$script.command"
-        candidate="$(CLAUDE_SKILL_DIR="$AC5_SKILLS/$name" default=main stage=challenge round=1 \
+        candidate="$(CLAUDE_SKILL_DIR="$installed" support_dir="$support" default=main stage=challenge round=1 \
             finder=gemini-low slot=gemini-low tier=standard run_id=run-2607 record_directory="$record" \
             bash -eu "$script" "$script.command")"
         [ "$(dirname "$candidate")" = "$record/candidates" ]

@@ -47,6 +47,7 @@ install_finder() {
 python3 - scripts/lib "$finder_assets/lib" "$tmp" <<'PY'
 from pathlib import Path
 from shlex import quote
+import re
 import shutil
 import sys
 
@@ -69,8 +70,11 @@ def shell_library(name):
 
 def contents(path, name):
     data = path.read_bytes()
-    # The two shfmt versions disagree on indentation after a continued command.
-    return data.replace(b"\\\n", b"").split() if shell_library(name) else data
+    if not shell_library(name):
+        return data
+    # Ignore continuation indentation, but keep command boundaries and internal spaces.
+    joined = re.sub(rb"\\\n[ \t]*", b"", data)
+    return [line.strip() for line in joined.split(b"\n")]
 
 
 def differences(left, right):
@@ -100,6 +104,11 @@ wrapped = original.replace(b"exit 1", b"exit \\\n    1", 1)
 scope.write_bytes(wrapped)
 if wrapped == original or list(differences(source, fixture)):
     sys.exit("A continued command must match the same command on one line")
+scope.write_bytes(b"# Stop on failure\nexit 1\n")
+separate = contents(scope, scope.name)
+scope.write_bytes(b"# Stop on failure exit 1\n")
+if contents(scope, scope.name) == separate:
+    sys.exit("Missed a command moved onto the preceding comment line")
 scope.write_bytes(original.replace(b"exit 1", b"return 1", 1))
 with (fixture / "review-instructions/severity.txt").open("ab") as instruction:
     instruction.write(b" ")

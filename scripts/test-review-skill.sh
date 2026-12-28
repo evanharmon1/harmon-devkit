@@ -304,7 +304,7 @@ for text in 'The role agents assemble the pass for every `labelled-text` finder'
     'Codex envelope mode currently fails closed' 'harmon-devkit#1365' \
     '**An `agent` finder always runs through its runner.**' 'It writes its envelope to `<record>/candidates/`, not to `passes/`' \
     'never run the finder on another harness' 'It runs only with the envelope flags.' \
-    'Before starting any task or runner for an `agent` finder' 'git diff --name-only <base>...<head>' \
+    'Before starting any task or runner for an `agent` finder' 'git diff --no-renames --name-only <base>...<head>' \
     '`.devflow.toml`, `agent-registry.json`, `Taskfile.yml`, `taskfiles/`' \
     '`scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/`' \
     'ai/skills/universal/dev-flow-support/' '.claude/skills/dev-flow-support/' '.agents/skills/dev-flow-support/' \
@@ -338,6 +338,7 @@ case "$skill_flat" in
 esac
 implement_flat="$(tr '\n' ' ' <ai/skills/universal/implement/SKILL.md | tr -s '[:space:]' ' ')"
 for text in 'role agents assemble the pass for every `labelled-text` finder' \
+    'follow the **Runner exception** in `review/SKILL.md`' \
     '`task challenge -- --finder <finder> --policy <record>/policy.json` or `task review -- --finder <finder> --policy <record>/policy.json`' \
     'It runs only with the envelope flags.' 'apply the changed-path rule in `review/SKILL.md` to `base` and `head` before dispatch' \
     'pass `--model <model>` before `--envelope` when `policy.json` names no model for it or to override one' \
