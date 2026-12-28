@@ -1692,6 +1692,45 @@ for (const [name, edit, opts, want] of answers) {
   }
   console.log(`  ✓ ${name}`);
 }
+// #2659: numeric choices replace just the requested limits, after profile selection.
+const standard = copy(v2, d => { d.run = { example: { rigor: "standard", breadth: "deep", strategy: "plan" } }; });
+for (const selection of [{}, { breadth: "standard" }, { run: "example" }]) {
+  const [lanes, runs] = selection.run ? [4, 20] : [3, 6];
+  const limits = opts => {
+    const { max_parallel_agents, max_in_flight, max_agent_runs } = resolvePolicy(standard, { ...selection, ...opts }).breadth;
+    return [max_parallel_agents, max_in_flight, max_agent_runs];
+  };
+  assert.deepEqual(limits({}), [lanes, lanes, runs]);
+  assert.deepEqual(limits({ lanes: 2 }), [2, lanes, runs]);
+  assert.deepEqual(limits({ maxInFlight: 6 }), [lanes, 6, runs]);
+  assert.deepEqual(limits({ maxAgentRuns: 1 }), [lanes, lanes, 1]);
+  assert.deepEqual(limits({ lanes: 2, maxInFlight: 6, maxAgentRuns: 101 }), [2, 6, 101]);
+}
+assert.throws(() => resolvePolicy(v2, { lanes: "auto" }), /lanes/);
+assert.throws(() => resolvePolicy(v2, { lanes: 4 }), /in-flight 3.*parallel-lanes 4.*in-flight.*4.*parallel-lanes.*3/);
+assert.throws(() => resolve(undefined, { lanes: 6, maxInFlight: 2 }), /in-flight 2.*parallel-lanes 6.*in-flight.*6.*parallel-lanes.*2/);
+for (const key of ["lanes", "maxInFlight", "maxAgentRuns"]) for (const value of [0, -1, 1.5, 2 ** 53, "3", null]) {
+  assert.throws(() => resolvePolicy(v2, { [key]: value }), /integer/);
+  assert.throws(() => resolve(undefined, { [key]: value }), /integer/);
+}
+for (const selection of [{}, { profile: "fleet" }, { breadth: "deep" }]) {
+  const baseline = resolve(undefined, selection);
+  const only = resolve(undefined, { ...selection, maxAgentRuns: 101 });
+  assert.deepEqual(only.orchestration, baseline.orchestration);
+  assert.deepEqual(only.run.breadth.max_agent_runs, { value: 101, source: "operator", overrides: baseline.run.breadth.max_agent_runs });
+  const all = resolve(undefined, { ...selection, lanes: 2, maxInFlight: 6, maxAgentRuns: 9 });
+  assert.deepEqual([all.orchestration.lanes.value, all.orchestration.max_in_flight.value, all.run.breadth.max_agent_runs.value], [2, 6, 9]);
+  assert.deepEqual(all.run.breadth.max_parallel_agents, baseline.run.breadth.max_parallel_agents);
+}
+assert.throws(() => resolvePolicy(v2, { strategy: "council", maxAgentRuns: 2 }), /max_agent_runs=2.*no smaller.*max_agent_runs >= 3/);
+assert.throws(() => resolvePolicy(v2, { strategy: "orchestrate", lanes: 1, maxInFlight: 1 }), /max_parallel_agents >= 2.*max_in_flight >= 2/);
+const team = d => { d.strategy.orchestrate.min_agents = 4; };
+assert.throws(() => resolve(team, { strategy: "orchestrate", maxAgentRuns: 2 }), /min_agents.*3.*max_agent_runs >= 3/);
+assert.equal(resolve(team, { strategy: "orchestrate", maxAgentRuns: 3 }).run.breadth.max_agent_runs.value, 3);
+const governedLimits = resolvePolicy(copy(v2, d => { d.breadth.standard.max_agent_runs = 99; }), { mergeBaseDoc: v2, lanes: 2 });
+assert.equal(governedLimits.breadth.max_agent_runs, 6);
+assert.equal(governedLimits.breadth.max_parallel_agents, 2);
+console.log("  ✓ independent session limits, strategy minima and merge-base defaults");
 // #2467: the same topology has the same cost under any table name.
 // Cursory allows two runs and one concurrent agent in both fixtures.
 for (const [name, topology, min_agents, parallel, synthesis, v2Needs, v3Needs] of [
@@ -2048,6 +2087,13 @@ v3_cli "the JSON output carries the run scope" 3 '"fix_pushes": {' out --policy 
 v3_cli "the text report names an operator override" 3 'lanes=8 (operator; overrides "auto" from default)' out \
     --policy "$v3_base" --lanes 8 --max-in-flight 20
 v3_cli "--profile selects a profile" 3 'tier="frontier" (profile)' out --policy "$v3_base" --profile fleet
+v3_cli "v2 numeric limits" 0 'max_agent_runs=9 max_parallel_agents=2 max_in_flight=6' out \
+    --policy "$fixtures/policy.toml" --registry "$fixtures/agent-registry.json" --task-targets "$fixtures/task-targets.json" --breadth standard --lanes 2 --max-in-flight=6 --max-agent-runs 9
+v3_cli "v3 run override" 3 'max_agent_runs=9 (operator' out --policy "$v3_base" --profile fleet --max-agent-runs=9
+v3_cli "reject a repeated limit" 2 'only once' err --policy "$v3_base" --max-agent-runs 1 --max-agent-runs=2
+v3_cli "missing count" 2 'requires a value' err --policy "$v3_base" --max-agent-runs
+v3_cli "fractional count" 2 'integer >= 1' err --policy "$v3_base" --max-agent-runs 2.5
+v3_cli "old closure cannot drop runs" 1 'predates --max-agent-runs' err --closure "$scratch/anyclosure" --policy "$v3_base" --max-agent-runs=7
 v3_cli "--run against a v3 file names [profile.*]" 1 '[profile.*]' err --policy "$v3_base" --run fleet
 v3_cli "--profile against a v2 file is refused" 1 'select schema v3 orchestration settings' err \
     --policy "$fixtures/policy.toml" --registry "$fixtures/agent-registry.json" --profile fleet
