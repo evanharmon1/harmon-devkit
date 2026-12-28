@@ -337,8 +337,7 @@ only once its provenance is verified and it is listed in the helper's
 a classified issue resolves indeterminate (exit 3) and keeps its profile tier
 only when the **derived rung would decide**. When an operator tier, an
 honored pin, a `tier:implementer:*` label or a chosen rigor decides instead,
-it applies with exit 0; do not stop that run. This includes harmon-devkit
-until its template update to the harmon-init release carrying #1475.
+it applies with exit 0; do not stop that run.
 Disclose it; never guess a Tier.
 
 ## 4. Inner loop
