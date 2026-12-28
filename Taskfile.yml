@@ -1296,12 +1296,12 @@ tasks:
   review:
     desc: "Verification review by the review stage's finders (task review -- [--finder <slug>]... [--focus <text>] [--rigor <level>|--policy <file>] [--base <ref>|--uncommitted])"
     cmds:
-      - ./scripts/stage-review.sh review {{.CLI_ARGS}}
+      - ./ai/skills/universal/dev-flow-support/assets/stage-review.sh review {{.CLI_ARGS}}
 
   challenge:
     desc: "Adversarial review by the challenge stage's finders (task challenge -- [--finder <slug>]... [--focus <text>] [--rigor <level>|--policy <file>] [--base <ref>|--uncommitted])"
     cmds:
-      - ./scripts/stage-review.sh challenge {{.CLI_ARGS}}
+      - ./ai/skills/universal/dev-flow-support/assets/stage-review.sh challenge {{.CLI_ARGS}}
 
   triage:
     # Backlog triage with a cheap headless model. Dry-run by default;
@@ -1355,22 +1355,22 @@ tasks:
   review:coderabbit:
     desc: "CodeRabbit verification review (registered; refuses locally pending harmon-devkit#809)"
     cmds:
-      - ./scripts/finder-review.sh review coderabbit {{.CLI_ARGS}}
+      - ./ai/skills/universal/dev-flow-support/assets/finder-review.sh review coderabbit {{.CLI_ARGS}}
 
   challenge:coderabbit:
     desc: "CodeRabbit adversarial review (registered; refuses locally pending harmon-devkit#809)"
     cmds:
-      - ./scripts/finder-review.sh challenge coderabbit {{.CLI_ARGS}}
+      - ./ai/skills/universal/dev-flow-support/assets/finder-review.sh challenge coderabbit {{.CLI_ARGS}}
 
   review:copilot:
     desc: "Copilot verification review (usage: task review:copilot -- [--base <ref>|--uncommitted] [focus text])"
     cmds:
-      - ./scripts/finder-review.sh review copilot {{.CLI_ARGS}}
+      - ./ai/skills/universal/dev-flow-support/assets/finder-review.sh review copilot {{.CLI_ARGS}}
 
   challenge:copilot:
     desc: "Copilot adversarial review (usage: task challenge:copilot -- [--base <ref>|--uncommitted] [focus text])"
     cmds:
-      - ./scripts/finder-review.sh challenge copilot {{.CLI_ARGS}}
+      - ./ai/skills/universal/dev-flow-support/assets/finder-review.sh challenge copilot {{.CLI_ARGS}}
 
   devflow:policy:
     desc: "Resolve a Dev flow v2 .devflow.toml (usage: task devflow:policy -- resolve --policy <file> [--registry <file>] [--rigor <level>] [--json])"
