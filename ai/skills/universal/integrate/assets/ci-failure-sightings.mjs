@@ -1,4 +1,5 @@
 // node ci-failure-sightings.mjs --repo OWNER/REPO --job ID [--days 14]
+// Exit 0 for a first sighting, 1 for a repeat, 2 if the search cannot tell.
 // One workflow, all branches, by run creation. Skips single-attempt green runs
 // and failures in cancelled jobs with a different name from the subject.
 // Outside agent mode, log reads require gh api with --allow-escape-sequences.
@@ -118,11 +119,12 @@ function subject(rows, job) {
     let last
     for (const raw of part) {
       const line = normalize(raw), mark = raw.match(prefix)?.[0]
+      if (/^FAILED \((?:failures|errors)=\d+(?:, [^()]*)?\)$/.test(line)) continue
       const diagnostic = line.replace(/^(?:TEST |ASSERT |--- )?FAIL(?:ED)?:? /, '')
       if (!diagnostic || /^task: .*\bexit status \d+/.test(diagnostic) ||
         /^(?:process completed with |command )?exit(?:ed)?(?: with)?(?: status| code)? \d+\.?$/i.test(diagnostic)) continue
       last = line
-      if (diagnostic !== line || /^AssertionError\b/.test(line) || /[✗✘✖❌]/.test(mark)) marked.add(line)
+      if (diagnostic !== line || /^(?:AssertionError\b|ERROR: test_)/.test(line) || /[✗✘✖❌]/.test(mark)) marked.add(line)
       else if (mark) errors.add(line)
     }
     if (report.test && last) return marked.size ? [...marked] : errors.size ? [...errors] : [last]
@@ -190,7 +192,7 @@ async function search() {
     for (const raw of rows) {
       const line = normalize(raw)
       for (const [key, result] of shapes.get(numeric(line)) ?? []) {
-        if (key === line) found.add(result)
+        if (key === line && !line.endsWith(':')) found.add(result)
         else if (!result.ambiguous.length) result.ambiguous.push({ ...evidence, line: display(line) })
       }
     }
@@ -204,7 +206,7 @@ for (const result of report.failures) {
   result.status = result.matches.length ? 'seen-before'
     : gaps.size || result.ambiguous.length ? 'could-not-tell' : 'first-sighting'
 }
-if (report.failures.some(r => r.ambiguous.length)) gaps.add('lines differ only in numbers')
+if (report.failures.some(r => r.ambiguous.length)) gaps.add('ambiguous match (only numbers differ or the line ends in a colon)')
 const seen = report.failures.some(r => r.matches.length)
 report.gaps = [...gaps].sort()
 if (gaps.size) report.reason = display((seen ? 'sighting list may be incomplete: ' : '') + report.gaps.join(', '))

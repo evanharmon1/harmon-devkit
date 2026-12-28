@@ -2,6 +2,8 @@
 2026-12-25T04:48:21.8284109Z ======================================================================
 2026-12-25T04:48:21.8531027Z FAIL: test_success_and_step_summary (__main__.ConcurrentFixture.test_success_and_step_summary)
 2026-12-25T04:48:21.8775672Z ----------------------------------------------------------------------
+2026-12-25T04:48:22.0636997Z Ran 6 tests in 4.010s
+2026-12-25T04:48:22.1176651Z FAILED (failures=1)
 2026-12-25T04:48:22.1540136Z ##[endgroup]
 2026-12-25T04:50:09.3899874Z ##[group]test:consumer-pin-audit
 2026-12-25T04:50:12.0756716Z   ✓ the scan catches a planted violation: reads-policy demo/assets/decoder.py

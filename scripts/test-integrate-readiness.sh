@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Hermetic regression tests for the integration-stage readiness gate and the
-# read-only gh wrapper (ai/skills/universal/integrate/assets/readiness-gate.sh,
-# gh-ro.sh) — formerly the shepherd stage's; renamed with the stage, see
-# specs/dev-flow-v2.md.
+# Regression tests for the integration-stage readiness gate, CI failure
+# sightings and read-only gh wrapper (ai/skills/universal/integrate/assets/
+# readiness-gate.sh, ci-failure-sightings.mjs and gh-ro.sh).
 #
 # The point of the gate is that no condition can be printed-and-promoted past:
 # every fixture below asserts an exit code AND the machine token naming the
@@ -163,6 +162,7 @@ if [ -n "${SIGHTINGS_DIR:-}" ]; then
     elif [[ "$route" == runs_*_jobs\?filter=all* ]]; then
         route="${route%%\?*}_${route##*page=}"
     fi
+    if [[ -f "$SIGHTINGS_DIR/slow-$route" ]]; then sleep 1; fi
     if [[ -f "$SIGHTINGS_DIR/wait-$route" ]]; then
         until [[ -f "$SIGHTINGS_DIR/done-$(<"$SIGHTINGS_DIR/wait-$route")" ]]; do sleep 0.02; done
     fi
@@ -499,6 +499,14 @@ for target, ids in families.items():
         assert result["test"] == target and len(result["failures"]) == 1, result
         previous = current
 both = sample(159906736971)
+case("unittest summary", 0, both, lines("FAILED (failures=1)"))
+error = "ERROR: test_success_and_step_summary (__main__.ConcurrentFixture.test_success_and_step_summary)"
+case("unittest error", 1, lines(error, "Traceback", "FAILED (errors=1)"), lines(error))
+case("only unittest summary", 2, lines("FAILED (errors=1)"))
+heading = "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
+unclear = case("repeated heading", 2, lines(heading, "1 !== 2"), lines(heading, "3 !== 4"))
+assert unclear["failures"][0]["ambiguous"][0]["line"] == heading and "colon" in unclear["reason"]
+case("new heading", 0, lines(heading))
 assert case("C owns the failing task chain", 0, both, sample(159918949983))["test"] == "test:verify-ci-parity"
 assert case("D also appears in C's job", 1, sample(159918949983), both)["test"] == "test:consumer-pin-audit"
 assert case("named closure failure", 0, sample(160343693545))["test"] == "test:dev-flow-exit"
@@ -718,6 +726,9 @@ for limit, reduced in [("searchMs", 0), ("callMs", 0), ("requests", 6), ("logs",
     marker = "const deadline ="
     copy.write_text(source.replace(marker, f"limits.{limit} = {reduced}\n{marker}"))
     case(limit, 2, a, b, program=copy)
+copy.write_text(source.replace(marker, f"limits.callMs = 500\n{marker}"))
+slow = case("slow read", 2, a, b, program=copy, **{"slow-jobs_30": ""})
+assert "jobs/30" in slow["reason"]
 copy.write_text(source.replace(marker, f"limits.requests = 7\nlimits.logs = 2\n{marker}"))
 case("inclusive request and log limits", 1, a, b, program=copy)
 copy.write_text(source.replace(marker, f"limits.logs = 2\n{marker}"))
@@ -749,7 +760,8 @@ before, rule = body.split("- **CI failure check.**")
 rule, after = rule.split("\n- ", 1)
 assert "Diagnose every failed workflow" in before and "CI failure check above" in after
 for phrase in ("If the PR could have caused the failure, fix it without a lookup and never re-run it",
-               "Record any re-run in a PR comment", "where `orchestrate` specifies", "Check that record first",
+               "Record any re-run in a PR comment naming the job ID and failing test", "where `orchestrate` specifies",
+               "Check that record first", "Without the helper's JSON output, treat any exit status as 2",
                "A recorded re-run or sighting of the same failure rules out a re-run", "Before any other re-run",
                "If a read failed and the helper returned 2, you may repeat the lookup once",
                "every failed or timed-out job", "only report others' results", "databaseId",
