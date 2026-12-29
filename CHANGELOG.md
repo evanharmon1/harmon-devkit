@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.88.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.87.0...v0.88.0) (2026-12-29)
+
+
+### Features
+
+* **ci:** run the skills tests in three jobs side by side ([#2652](https://github.com/evanharmon1/harmon-devkit/issues/2652)) ([539e20b](https://github.com/evanharmon1/harmon-devkit/commit/539e20b3a26e0cb0b4d2651d7fc3ad5f28a030a9))
+* **gate-runner:** give a gate as many workers as the cores it was admitted for ([#2662](https://github.com/evanharmon1/harmon-devkit/issues/2662)) ([307e88a](https://github.com/evanharmon1/harmon-devkit/commit/307e88a4d9982c6acdef29297e9dce426fbf0208))
+* **gate-runner:** reserve the memory that a gate has really used ([#2658](https://github.com/evanharmon1/harmon-devkit/issues/2658)) ([a0e58bc](https://github.com/evanharmon1/harmon-devkit/commit/a0e58bc37ca5b4e88817b132faa7ee73a4325082))
+* **integrate:** accept only declared notices and runs after a promotion ([#2668](https://github.com/evanharmon1/harmon-devkit/issues/2668)) ([6b36aa5](https://github.com/evanharmon1/harmon-devkit/commit/6b36aa5a37809cbe47e09796644c619dcbe41181))
+* **integrate:** look up earlier sightings of a CI failure before a re-run ([#2664](https://github.com/evanharmon1/harmon-devkit/issues/2664)) ([7c47554](https://github.com/evanharmon1/harmon-devkit/commit/7c475541340ed72541009712d5726574218b61e1))
+* **orchestrate:** let the operator set lanes, issues in flight and agent runs to any numbers ([#2666](https://github.com/evanharmon1/harmon-devkit/issues/2666)) ([b1d516c](https://github.com/evanharmon1/harmon-devkit/commit/b1d516ced20da3200bf97af8113419ec9ab03cea))
+* **review:** run the stage and finder runners from the synced skills ([#2661](https://github.com/evanharmon1/harmon-devkit/issues/2661)) ([81637cd](https://github.com/evanharmon1/harmon-devkit/commit/81637cd1a35aca70b864143e99b781e0b48d2da5))
+* **round-push:** run the tests that a fix names before the push ([#2651](https://github.com/evanharmon1/harmon-devkit/issues/2651)) ([4713180](https://github.com/evanharmon1/harmon-devkit/commit/47131808e3100d713fa159a3c607d62d0387ec8f))
+
+
+### Bug Fixes
+
+* **integrate:** start the Codex integrator with the --effort option ([#2663](https://github.com/evanharmon1/harmon-devkit/issues/2663)) ([6fbb122](https://github.com/evanharmon1/harmon-devkit/commit/6fbb1222052cbbef8ca9de6d20eb8fb324d2f3c5))
+* **orchestrate:** watch the lanes' panes with the command that resume prints ([#2655](https://github.com/evanharmon1/harmon-devkit/issues/2655)) ([fbe012d](https://github.com/evanharmon1/harmon-devkit/commit/fbe012d57f3af4f4d2f35004118d8d3361dbd9e6)), refs [#2592](https://github.com/evanharmon1/harmon-devkit/issues/2592)
+* **standardize-repo:** say that a Claude review runs on a claimed target ([#2657](https://github.com/evanharmon1/harmon-devkit/issues/2657)) ([c872c30](https://github.com/evanharmon1/harmon-devkit/commit/c872c30a47f7eeb9de55be4a362b0a0c247f027f))
+
 ## [0.87.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.86.0...v0.87.0) (2026-12-27)
 
 
