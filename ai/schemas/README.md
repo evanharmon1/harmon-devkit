@@ -2074,7 +2074,7 @@ harmon-init's own corpus, vendored byte-identical with its runner:
 `scripts/test-devflow-conformance.py`, and the corpus base policy and registry
 (`corpus-policy.toml`, `corpus-registry.json`) under
 `ai/schemas/fixtures/devflow-conformance/`, all blob-pinned to harmon-init
-`c01f8707` and run by `scripts/test-devflow-conformance.sh`
+`a29c55c7` and run by `scripts/test-devflow-conformance.sh`
 (`task test:devflow-conformance`, wired into `task verify`). Label parsing
 and label conflicts stay out of the reader: the stage skills translate an
 issue's labels with `dev-flow-support/assets/tier-inputs.mjs`.
@@ -2125,10 +2125,10 @@ failing closed.
 **A present `[stage.*]` table is closed, and `review_trigger` belongs to
 `[stage.integration]` alone** (harmon-init#1571, ported in
 harmon-devkit#1376). Any key other than `finders`/`finder_fallbacks`/`pool`
-— plus `review_trigger` on integration — is a `PolicyError` (`[stage.<name>]
-has invalid keys; unsupported: …`) rather than a silently ignored setting: a
-misplaced `review_trigger` on another stage would otherwise read as configured
-while changing nothing. `review_trigger` resolves to
+— plus `review_trigger`, `finder` and `expected_activity` on integration —
+raises a `PolicyError` (`[stage.<name>] has invalid keys; unsupported: …`).
+Without this check, a misplaced `review_trigger` on another stage would
+appear configured while changing nothing. `review_trigger` resolves to
 `stages.integration.review_trigger` on every path — `after-ci` when absent,
 including the built-in fallback and a historical decode — and a value outside
 `after-ci`/`with-push`/`after-ci-first` is refused, never widened to the

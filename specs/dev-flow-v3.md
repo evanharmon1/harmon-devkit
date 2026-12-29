@@ -349,6 +349,7 @@ finders = ["codex-verification", "gemini-reviewer", "claude-reviewer"]
 [stage.lane_pr]
 review_trigger = "with-push"
 preview        = "on-request"
+# Planned for lane and batch PRs: [stage.lane_pr.expected_activity]. Today promotion reads stages.integration.expected_activity in policy.json.
 
 [stage.batch_pr]
 min_other_families = 1          # from a family other than the lane PR gate's

@@ -926,7 +926,8 @@ through `--finder-overrides <file>` and `--run-id <run-id>` (library:
 "finders": [{ "id": "claude", "budget": 1, "rounds": 1, "gates": false }] }`.
 The reader checks the instruction's `run_id` against the run ID the caller passes. Integration IDs
 configured by the repository or added with `--add-finder` may be overridden;
-additions resolve before overrides. Omitted fields inherit;
+additions resolve before overrides. The reader rejects an override that makes
+an actor listed in `expected_activity.notices` a gating reviewer. Omitted fields inherit;
 nested `rounds` and `completion` tables replace the whole field. The resolver
 retains the instruction and its `instruction_sha256` as `finder_overrides`,
 and the repository settings as `finder_repository`. `validateResolvedPolicy`

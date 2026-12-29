@@ -1537,7 +1537,7 @@ run_checker_gate() {
     ensure_issue_evidence_markers
     add_disclosure
     set +e
-    gate_out="$("$watchdog_bin" -k 5 "$watchdog_sec" "$recheck_gate" check \
+    gate_out="$("$watchdog_bin" -k 5 "$watchdog_sec" "$recheck_gate" "${checker_mode:-check}" \
         --repo example/repo --pr 493 --head "$head_sha" \
         --record "$record_dir" --integration-cap 1 --remediation-cap 4 \
         --codex-recheck "$recheck_state" "$@" 2>&1)"
@@ -1670,6 +1670,47 @@ assert_gate 0 pass ready
     fail "checker-only verdict must record its cycle: $gate_out"
 ! compgen -G "${record_dir}/passes/integration-*.json" >/dev/null ||
     fail "checker-only test accidentally supplied an integrator pass"
+
+echo "==> #1532: checker-only draft and promoted checks use only the run's declared notices"
+tail -1 <<<"$gate_out" | jq -e 'has("expected_activity") | not' >/dev/null || fail "unexpected opt-in"
+declare_notice() {
+    jq --argjson actor "$1" '.stages.integration.expected_activity =
+        {notices:[{actor_id:$actor,surface:"review",body:"Trial ended."}],workflows:[]}' \
+        "$record_dir/policy.json" >"$record_dir/policy.next"
+    mv "$record_dir/policy.next" "$record_dir/policy.json"
+}
+declare_notice 199175422
+run_checker_gate
+assert_gate 0 pass ready
+[ "$(gate_field activity_conflict)" = codex-cloud ] || fail "lost legacy Codex identity"
+declare_notice 55
+run_checker_gate
+assert_gate 0 pass ready
+[ "$(gate_field activity_conflict)" = null ] || fail "advisory notice conflicts with Codex"
+before_notice=$(gate_field fingerprint)
+jq -cn '[[{id:88,user:{id:55,type:"Bot",login:"trial"},body:"Trial ended.",state:"COMMENTED"}]]' >"$fixtures/reviews.pages.json"
+run_checker_gate
+assert_gate 0 pass ready
+[ "$(gate_field fingerprint)" != "$before_notice" ] || fail "the check digest lost an earlier notice"
+jq -cn --argjson table "$(gate_field expected_activity)" '{expected_activity:$table,old:{review:[],comment:[]}}' >"$fixtures/activity.json"
+comparison="$("$watchdog_bin" -k 5 "$watchdog_sec" "$gate" fingerprint --repo example/repo --pr 493 \
+    --promotion-activity "$fixtures/activity.json" 2>"$fixtures/activity.err")" || fail "manual comparison failed"
+jq -e --arg before "$before_notice" --arg full "$(gate_field fingerprint)" \
+    '.fingerprint == $before and .full_fingerprint == $full and .notices == ["review 88"]' <<<"$comparison" >/dev/null ||
+    fail "expected the two digests and the listed review in JSON: $comparison"
+! grep -q 'review 88' "$fixtures/activity.err" || fail "the listed review leaked to stderr"
+jq '.isDraft=false' "$fixtures/pr-view.json" >"$fixtures/non-draft"
+mv "$fixtures/non-draft" "$fixtures/pr-view.json"
+checker_mode=promoted run_checker_gate
+assert_gate 0 pass promoted
+accepted="$fixtures/accepted.json"
+jq -cn '{expected_activity:{notices:[{actor_id:55,surface:"review",body:"Trial ended."}]}}' >"$accepted"
+checker_mode=promoted run_checker_gate --promotion-activity "$accepted"
+[ "$gate_rc" -ne 0 ] && grep -q 'Usage:' <<<"$gate_out" || fail "promoted accepted policy input"
+declare_notice 56
+checker_mode=promoted run_checker_gate
+assert_gate 2 indeterminate checker-fast-path-unavailable
+write_checker_defaults
 
 echo "==> #1183: a solo record written by the inline path passes the checker-only gate"
 # No orchestrator and no brief envelope: an interactive session reserves the
@@ -4426,6 +4467,15 @@ coverage_result="$(write_integrator_result coverage "$(codex_cycle_json 0)")"
 jq '.payload.finder_cycles = [{finder:"coderabbit-cloud",head:.head,cycle:1,charged:1,exempt:0,attempt:1,exit_code:0,accepted:{surface:"review",id:"2",reviewed_commit:.head}}]' "$coverage_result" >"${fixtures}/coverage.json"
 run_gate_recheck_clean --integrator-result "${fixtures}/coverage.json" --integration-cap 2
 assert_gate 0 pass ready
+declare_notice 55
+run_gate_recheck_clean --integrator-result "${fixtures}/coverage.json" --integration-cap 2
+assert_gate 0 pass ready
+[ "$(gate_field activity_conflict)" = coderabbit-cloud ] || fail "unresolved required identity"
+jq '.stages.integration.finder[0].completion.actor_id=55' "$record_dir/policy.json" >"$record_dir/policy.next"
+mv "$record_dir/policy.next" "$record_dir/policy.json"
+run_gate_recheck_clean --integrator-result "${fixtures}/coverage.json" --integration-cap 2
+assert_gate 0 pass ready
+[ "$(gate_field activity_conflict)" = coderabbit-cloud ] || fail "required actor collision"
 jq '.payload.finder_cycles[0] |= (.cycle=2 | .charged=2)' "${fixtures}/coverage.json" >"${fixtures}/coverage-capped.json"
 run_gate_recheck_clean --integrator-result "${fixtures}/coverage-capped.json" --integration-cap 2
 assert_gate 1 fail finder-capped
@@ -4446,8 +4496,10 @@ jq --arg old "$stale_head_sha" '.head=$old | .payload.finder_cycles = [{finder:"
 current_result="$(write_integrator_result later-spend null)"
 jq '.payload.integration_round=2' "$current_result" >"${fixtures}/later-spend.json"
 cp "${fixtures}/later-spend.json" "${record_dir}/passes/integration-r2-coderabbit-cloud.json"
+declare_notice 55
 run_gate --integrator-result "${fixtures}/later-spend.json" --integration-cap 2
 assert_gate 0 pass ready
+[ "$(gate_field activity_conflict)" = null ] || fail "spent finder still required for notices"
 
 echo "==> #1602 r2: prior spend never removes Codex or an implicit non-Codex requirement (REPRO-G)"
 for prior_finder in codex-cloud coderabbit-cloud; do
@@ -7124,10 +7176,22 @@ gate_flags="$(printf '%s\n' "$gate_usage" |
     awk '/^Usage:/{inblock=1; next} inblock && /^[[:space:]]*$/{exit} inblock' |
     grep -oE -- '--[a-z][a-z-]*' | sort -u)"
 [ -n "$gate_flags" ] || fail "could not extract any flag from the gate's usage text"
+grep -qxF -- '--promotion-activity' <<<"$gate_flags" || fail "usage omits --promotion-activity"
 while IFS= read -r gate_flag; do
     [ -n "$gate_flag" ] || continue
     case "$gate_flag" in
     --help) continue ;;
+    --promotion-activity)
+        # Only fingerprint may accept the caller's notice baseline.
+        write_defaults
+        jq -cn '{expected_activity:{notices:[],workflows:[]},old:{review:[],comment:[]}}' >"$fixtures/activity.json"
+        gate_probe="$("$gate" fingerprint --repo example/repo --pr 493 --status-rules '[]' "$gate_flag" "$fixtures/activity.json")" ||
+            fail "fingerprint rejected $gate_flag"
+        jq -e '.status == "fingerprint" and (.fingerprint | length == 64) and
+            .fingerprint == .full_fingerprint and .notices == [] and (has("accepted") | not)' <<<"$gate_probe" >/dev/null ||
+            fail "unexpected promotion fingerprint output: $gate_probe"
+        continue
+        ;;
     esac
     # Unlike the checker's probe, this one has to supply every REQUIRED flag
     # first: the gate prints usage for a missing one, so a bare probe reports

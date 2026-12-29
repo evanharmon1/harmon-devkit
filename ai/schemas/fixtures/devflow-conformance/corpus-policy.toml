@@ -106,7 +106,7 @@ challenger_tier   = "standard"
 reviewer_tier     = "economy"
 integrator_tier   = "economy"
 tier_escalation   = false
-description       = "Rigor: one quick adversarial glance, economy elsewhere — near-zero-risk changes"
+description       = "Rigor: one quick adversarial glance, economy reviewer — near-zero-risk changes"
 
 [rigor.light]
 rounds            = "light"
@@ -117,7 +117,7 @@ challenger_tier   = "frontier"
 reviewer_tier     = "standard"
 integrator_tier   = "economy"
 tier_escalation   = false
-description       = "Rigor: light rounds, frontier orchestrator/challenger, economy implementer"
+description       = "Rigor: light rounds, frontier orchestrator/challenger, standard reviewer"
 
 [rigor.standard]
 rounds            = "standard"
@@ -128,7 +128,7 @@ challenger_tier   = "frontier"
 reviewer_tier     = "standard"
 integrator_tier   = "economy"
 tier_escalation   = true
-description       = "Rigor: standard rounds and breadth, frontier challenger, standard implementer — the default"
+description       = "Rigor: standard rounds and breadth, frontier challenger, standard reviewer — the default"
 
 [rigor.thorough]
 rounds            = "thorough"
@@ -150,7 +150,7 @@ challenger_tier   = "apex"
 reviewer_tier     = "frontier"
 integrator_tier   = "economy"
 tier_escalation   = true
-description       = "Rigor: deep rounds, apex orchestrator/challenger, frontier implementer/reviewer"
+description       = "Rigor: deep rounds, apex orchestrator/challenger, frontier reviewer"
 
 [rigor.forensic]
 rounds            = "forensic"
@@ -161,7 +161,7 @@ challenger_tier   = "apex"
 reviewer_tier     = "apex"
 integrator_tier   = "standard"
 tier_escalation   = true
-description       = "Rigor: maximum scrutiny at every role — irreversible failure modes, security, data paths"
+description       = "Rigor: maximum scrutiny, apex challenger/reviewer — irreversible failures, security, data paths"
 
 # A [rigor.<level>.convergence] table may replace `converged`, `diverging`,
 # or both with a full composed expression, but only when the replacement is
@@ -538,6 +538,14 @@ finder = [
 # min_rounds = 2 requires. It takes effect only where the vendored integration
 # stage implements it; until then every request waits for CI, as after-ci.
 review_trigger = "after-ci"
+
+# Land a skills pin with harmon-devkit#1532 on the default branch first.
+# The merge base's reader judges the branch. Older pins reject the file
+# (unsupported_key). For actor_id use the bot user ID from
+# gh api "users/<name>[bot]" --jq .id, never the GitHub App ID.
+# [stage.integration.expected_activity]
+# notices = [{ actor_id = 424242, surface = "review", body = "[Demo] *paused*" }]
+# workflows = [".github/workflows/ready.yml"]
 
 # ── Strategies — how the work is organized ──────────────────────────────────
 # topology/planning/delegation/coordination semantics and the
