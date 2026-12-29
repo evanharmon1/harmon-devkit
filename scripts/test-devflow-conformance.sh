@@ -57,10 +57,10 @@
 # Run via `task test:devflow-conformance`. Needs node, python3, and task.
 set -euo pipefail
 
-SOURCE_REV="c01f870771c363e0cbce1faecf723671784adb45"
-CORPUS_BLOB="b5051dc1098bbb78dcab53392736575c5afa236e"
-RUNNER_BLOB="af4ab72c5e9f040b6da626fd6951455bb8aae142"
-POLICY_BLOB="26efa754dcb68c732cb29b72f629eaeece00af65"
+SOURCE_REV="a29c55c7bc6c648c57affb2596d83201d86be983"
+CORPUS_BLOB="cebe2b67a13229b422120386fa04208d36da9821"
+RUNNER_BLOB="f86cc2d43ad22f64234ceeedc89f6336fce4a70f"
+POLICY_BLOB="7102362331bf856ba23f7b3d036d0476fb80bf3f"
 REGISTRY_BLOB="acb6eef7cf520bcee7628b80eeed4f2f7f909fd6"
 
 # Resolved from this script's own location, not the caller's directory.
@@ -1613,7 +1613,7 @@ if node --input-type=module - "$support/devflow-policy.mjs" "$v3_base" "$fixture
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-const { readBranchPolicy, resolvePolicy, crossValidate, detectShape, V3_SOURCES, TOPOLOGY_FIELDS } = await import(pathToFileURL(process.argv[2]));
+const { readBranchPolicy, resolvePolicy, crossValidate, detectShape, requireStageResolution, validateResolvedPolicy, V3_SOURCES, TOPOLOGY_FIELDS } = await import(pathToFileURL(process.argv[2]));
 const v3 = readBranchPolicy(process.argv[3]);
 const v2 = readBranchPolicy(process.argv[4]);
 const copy = (doc, edit = () => {}) => { const d = structuredClone(doc); edit(d); return d; };
@@ -2038,6 +2038,60 @@ for (const [name, edit, opts, pattern] of refused) {
   const doc = edit === "v2" ? copy(v2) : copy(v3, edit ?? undefined);
   assert.throws(() => resolvePolicy(doc, { ...V3, ...opts }), pattern, name);
   console.log(`  ✓ refused: ${name}`);
+}
+
+// Both schemas use one promotion projection. An untrusted branch cannot widen it.
+{
+  const notice = { actor_id: 42, surface: "review", body: "通知\n[Demo] *paused*" };
+  const finder = { id: "codex-cloud", completion: { kind: "review", actor_id: 42 }, gates: false };
+  const activity = { notices: [notice] };
+  const policy = (base, stage, table, entry = finder) => copy(base, d => {
+    d.stage[stage] = { ...d.stage[stage], expected_activity: table, finder: [entry] };
+  });
+  const projected = p => p.stages?.integration?.expected_activity;
+  const workflow = ".github/workflows/ready.yml";
+  const v2Table = policy(v2, "integration", activity);
+  const v3Table = policy(v3, "lane_pr", { workflows: [workflow] });
+  for (const [base, stage] of [[v2, "integration"], [v3, "lane_pr"]]) {
+    assert.equal(projected(resolvePolicy(base, V3)), undefined);
+    assert.deepEqual(projected(resolvePolicy(policy(base, stage, activity), V3)), { ...activity, workflows: [] });
+    const authored = (a, f) => resolvePolicy(policy(base, stage, a, f), V3);
+    for (const gates of [true, undefined]) assert.throws(() => authored(activity, { ...finder, gates }), /finder that gates/);
+    assert.throws(() => authored({}, finder), /requires notices or workflows/);
+    assert.throws(() => authored({ notices: [notice, { body: notice.body, ...notice }] }), /duplicate entries/);
+    assert.throws(() => authored({ notices: Array(17).fill(notice) }), /at most 16/);
+    assert.throws(() => authored({ workflows: [workflow, workflow] }), /duplicate entries/);
+    assert.throws(() => authored({ workflows: [".github/workflows/sub/file.yml"] }), /must match/);
+    assert.throws(() => authored({ notices: [{ ...notice, actor_id: 2 ** 53 }] }), /positive safe integer/);
+    assert.throws(() => authored({ notices: [{ ...notice, surface: "inline" }] }), /review or comment/);
+    for (const body of ["\u2800", "a\r", "ab\u202e", "😀".repeat(2049)]) {
+      assert.throws(() => authored({ notices: [{ ...notice, body }] }), /visible text/);
+    }
+    authored({ notices: [{ ...notice, body: "😀".repeat(2048) }] });
+  }
+  for (const stage of ["integration", "batch_pr", "review"]) {
+    assert.throws(() => resolvePolicy(policy(v3, stage, activity), V3), /expected_activity belongs under/);
+  }
+  const governed = (branch, base) => resolvePolicy(branch, { ...V3, mergeBaseDoc: base });
+  assert.deepEqual(projected(governed(v2Table, v3Table)), { notices: [], workflows: [workflow] });
+  assert.deepEqual(projected(governed(v3Table, v2Table)), { ...activity, workflows: [] });
+  assert.equal(projected(governed(v3Table, v2)), undefined);
+  assert.equal(projected(resolvePolicy(v3Table, { ...V3, mergeBasePolicyAbsent: true })), undefined);
+  assert.throws(() => requireStageResolution(resolvePolicy(v3Table, V3)), /stage cannot operate/);
+  // An override can introduce a conflict by changing either gates or the actor.
+  const override = (doc, fields) => resolvePolicy(doc, {
+    runId: "run-1", finderOverrides: { run_id: "run-1", instruction: "update reviewer", finders: [{ id: finder.id, ...fields }] },
+  });
+  assert.throws(() => override(v2Table, { gates: true }), /finder that gates/);
+  const other = { ...finder, gates: true, completion: { kind: "review", actor_id: 43 } };
+  const distinct = policy(v2, "integration", activity, other);
+  assert.throws(() => override(distinct, { completion: finder.completion }), /finder that gates/);
+  const retained = JSON.parse(JSON.stringify(override(distinct, { gates: false })));
+  validateResolvedPolicy(retained);
+  retained.finder_repository[0].completion.actor_id = notice.actor_id;
+  retained.stages.integration.finder[0].completion.actor_id = notice.actor_id;
+  assert.throws(() => validateResolvedPolicy(retained), /finder that gates/);
+  console.log("  ✓ expected activity refuses conflicting finder overrides and replays a valid override");
 }
 
 // The merge-base rule holds for v3 unchanged: the branch is validated under

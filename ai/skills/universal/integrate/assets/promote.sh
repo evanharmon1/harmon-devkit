@@ -8,12 +8,14 @@
 # 14 remote state unknown after one undo; 15 ready command failed, undone.
 # 16 promotion precheck refused before mutation; 17 unrecorded non-draft promotion
 # (no mutation; caller uses unexplained-promotion reconciliation).
-# After mutation: at most ten network reads/writes (fingerprint contributes five):
+# After mutation: at most ten network reads/writes (five for the fingerprint),
+# excluding gates, labels and the optional activity poll (up to 300s).
 # 10 × 60s + 10 × 1s kill grace + two writer mutex waits × 15s = 640s.
 # The pre-mutation gate uses its own per-read limits. Callers must allow at least
 # 640s after it completes, plus gate/runtime overhead in the tool timeout.
+# With a table add 300s for polling plus baseline reads, the base check and fresh gates.
 # A run killed before exit is exit 14
-# (remote state unknown), never a confirmed handoff. No read retries.
+# (remote state unknown), never a confirmed handoff.
 # An exit-0 writer warning about incomplete active-pointer retirement is success.
 set -euo pipefail
 
@@ -244,6 +246,90 @@ if ! "$lifecycle_sh" promote --check --repo "$repo" --issue "$issue" --pr "$pr" 
     echo 'BLOCKER: promotion label precheck refused; no promotion attempted' >&2
     exit 16
 fi
+# Keep every PR run on this head, including older runs of the same workflow.
+list_runs() {
+    "$timeout_bin" -k 1 "${1:-60}" gh api --paginate --slurp "repos/$repo/actions/runs?head_sha=$head&per_page=100" |
+        jq -ce --arg head "$head" '
+          [.[].workflow_runs[]] as $rows | ($rows | length) as $n |
+          if length == 0 or $n >= 1000 or any(.[]; .total_count != $n or (.workflow_runs | type != "array"))
+            or ($rows | unique_by(.id) | length) != $n or
+            any($rows[]; .head_sha != $head or (.event | type != "string") or
+              (.id | type != "number") or (.run_attempt | type != "number"))
+          then error("incomplete workflow run list") else
+            $rows | map(select(.event | IN("pull_request","pull_request_target"))) | INDEX(.id)
+          end'
+}
+notice_ids() {
+    run_gh api --paginate --slurp "repos/$repo/$1" |
+        jq -ce 'select(length > 0 and all(.[]; type == "array")) | add | map(.id) | select(all(.[]; type == "number"))'
+}
+poll_runs() {
+    local start end sample left result
+    start=$(date +%s) || return 1
+    end=$((start + 300))
+    reason='no complete run list before deadline'
+    while (($(date +%s) + 10 < end)); do
+        sleep 10 || return 1
+        sample=$(date +%s) || return 1
+        left=$((end - sample))
+        ((left > 0)) || break
+        list_runs "$((left < 60 ? left : 60))" >"$activity.next" || continue
+        result="$(jq -ce --slurpfile old "$activity.runs" --slurpfile seen "$activity.seen" --slurpfile gate "$gate_document" '
+          . as $runs | [to_entries[] | select($old[0][.key] == null) | .value] as $new |
+          if any($seen[0] | to_entries[]; $runs[.key].run_attempt != .value.run_attempt) or any($new[]; .run_attempt != 1)
+          then {error:"run vanished or restarted"} else
+            {error:first(($new[] | if (.path as $p | $gate[0].expected_activity.workflows | index($p) == null)
+              then "unlisted workflow \(.path)" elif .status == "completed" and (.conclusion | IN("success","skipped") | not)
+              then "\(.path) ended with \(.conclusion)" else empty end), null),
+             waiting:any($new[]; .status != "completed"), runs:[$new[] | "\(.path) \(.id)"]} end' "$activity.next")" || return 1
+        mv "$activity.next" "$activity.seen" || return 1
+        (($(date +%s) < end)) || break
+        reason=$(jq -r '.error // (if .waiting then "runs still going at deadline" else "no complete run list before deadline" end)' <<<"$result")
+        jq -e '.error == null' <<<"$result" >/dev/null || return 1
+        ((sample >= start + 30)) || continue
+        jq -e '.waiting == false' <<<"$result" >/dev/null || continue
+        run_summary=$(jq -r '.runs | join(", ")' <<<"$result")
+        return
+    done
+    return 1
+}
+block_activity() {
+    echo "BLOCKER: $1; no promotion attempted" >&2
+    exit 16
+}
+activity= full_fingerprint=
+if jq -e '.expected_activity' "$gate_document" >/dev/null; then
+    conflict=$(jq -r '.activity_conflict // empty' "$gate_document")
+    [ -z "$conflict" ] || block_activity "required finder $conflict matches a listed notice actor or lacks completion.actor_id in the finder list under [stage.integration]"
+    activity_base=$(jq -er '.activity_base | select(test("^[0-9a-fA-F]{40}$"))' "$gate_document") || block_activity 'cannot read activity base'
+    paths=$(jq -r '.expected_activity.workflows[]' "$gate_document") || block_activity 'cannot read workflow paths'
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        content=$(run_gh api "repos/$repo/contents/$path?ref=$activity_base" --jq '.content | @base64d') || block_activity "cannot read workflow at base for $path"
+        if ! awk '
+          {sub(/#.*/, ""); if ($0 ~ /^[[:space:]]*$/) next}
+          block && /^[[:space:]]*-[[:space:]]+/ {sub(/^[[:space:]]*-[[:space:]]+/, ""); if (ready($0)) found=1; next}
+          {block = /^[[:space:]]*types:[[:space:]]*$/}
+          /^[[:space:]]*types:[[:space:]]*\[.*\][[:space:]]*$/ {
+            sub(/^[^[]*\[/, ""); sub(/\][[:space:]]*$/, ""); n=split($0,a,","); for(i=1;i<=n;i++) if(ready(a[i])) found=1}
+          function ready(s) {return s ~ /^[[:space:]]*(ready_for_review|"ready_for_review"|\047ready_for_review\047)[[:space:]]*$/}
+          END {exit !found}' <<<"$content"; then
+            block_activity "ready_for_review not declared at base in a form that is understood for $path"
+        fi
+    done <<<"$paths"
+    work=$(mktemp -d) || block_activity 'cannot create baseline directory'
+    activity=$work/activity
+    trap 'rm -f "$gate_document" && rm -rf "$work"' EXIT
+    list_runs >"$activity.runs" || block_activity 'cannot read workflow run baseline'
+    cp "$activity.runs" "$activity.seen" || block_activity 'cannot save workflow run baseline'
+    reviews='[]' comments='[]'
+    if jq -e '.expected_activity.notices | length > 0' "$gate_document" >/dev/null; then
+        reviews=$(notice_ids "pulls/$pr/reviews") || block_activity 'cannot read review baseline'
+        comments=$(notice_ids "issues/$pr/comments") || block_activity 'cannot read comment baseline'
+    fi
+    printf '%s\n' "$reviews" "$comments" | jq -s --slurpfile gate "$gate_document" \
+        '{expected_activity:$gate[0].expected_activity,old:{review:.[0],comment:.[1]}}' >"$activity" || block_activity 'cannot save notice baseline'
+fi
 ready_rc=0
 run_gh pr ready "$pr" --repo "$repo" >&2 || ready_rc=$?
 undo_code=13
@@ -256,10 +342,19 @@ scalars="$(read_scalars)" || undo
 if ! jq -e --arg head "$head" '.state == "OPEN" and .isDraft == false and .headRefOid == $head' <<<"$scalars" >/dev/null; then
     undo
 fi
-fingerprint="$("$gate" fingerprint --repo "$repo" --pr "$pr" --status-rules "$status_rules")" || undo
-if ! jq -e --arg fp "$gate_fingerprint" '.status == "fingerprint" and .fingerprint == $fp' <<<"$fingerprint" >/dev/null; then
-    undo
+read_fingerprint() {
+    fingerprint="$("$gate" fingerprint --repo "$repo" --pr "$pr" --status-rules "$status_rules" ${activity:+--promotion-activity "$activity"})" || return 1
+    jq -e --arg fp "$gate_fingerprint" '.status == "fingerprint" and .fingerprint == $fp' <<<"$fingerprint" >/dev/null || return 1
+    [ -z "$activity" ] || full_fingerprint="$(jq -er '.full_fingerprint | select(length > 0)' <<<"$fingerprint")"
+}
+if [ -n "$activity" ]; then
+    [ "$ready_rc" -eq 0 ] || undo
+    poll_runs || undo
+    reason='base moved or head and base could not be confirmed after polling'
+    "$gate" behind --repo "$repo" --pr "$pr" | jq -e --arg head "$head" '.head == $head' >/dev/null || undo
+    reason='post-promotion readback mismatch or unknown'
 fi
+read_fingerprint || undo
 # This read MUST follow the fingerprint, which deliberately excludes the head.
 scalars="$(read_scalars)" || undo
 jq -e --arg head "$head" '.state == "OPEN" and .isDraft == false and .headRefOid == $head' <<<"$scalars" >/dev/null || undo
@@ -268,6 +363,7 @@ if [ "$ready_rc" -ne 0 ]; then
     undo_code=15
     undo
 fi
+[ -z "$activity" ] || promoted_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || undo
 if ! node "$support_dir/run-record.mjs" "$writer_command" ${writer_args[@]+"${writer_args[@]}"} \
     --slate "$slate" --session "$session" --owner-token "$owner_token" --run-id "$run_id" \
     --head "$head" --fingerprint "$gate_fingerprint" --gate "$gate_document" --at "$promoted_at"; then
@@ -281,7 +377,7 @@ if ! node "$support_dir/run-record.mjs" "$writer_command" ${writer_args[@]+"${wr
         undo
     fi
 fi
-verify_promoted_gate() {
+check_promoted_gate() {
     local out_file="$1" gate_rc=0 cond="" verdict=""
     verdict="$("$gate" promoted "${gate_args[@]}")" || gate_rc=$?
     cond="$(jq -r '.condition // empty' <<<"$verdict" 2>/dev/null || true)"
@@ -291,10 +387,20 @@ verify_promoted_gate() {
         promoted_fail_cond="${cond:-exit $gate_rc}"
         return 1
     fi
+    if [ -n "$activity" ] && ! jq -e --arg full "$full_fingerprint" '.fingerprint == $full' <<<"$verdict" >/dev/null; then
+        promoted_fail_cond=content-moved
+        return 1
+    fi
     if [ -n "$out_file" ]; then
         printf '%s\n' "$verdict" >"$out_file"
     fi
     return 0
+}
+verify_promoted_gate() {
+    check_promoted_gate "$1" && return 0
+    # Moved content earns one more check if the filtered digest still matches the draft.
+    [ -n "$activity" ] && [ "$promoted_fail_cond" = content-moved ] &&
+        read_fingerprint && check_promoted_gate "$1"
 }
 abort_post_record_readiness() {
     local reason_msg="$1" withdrawn="readiness withdrawn"
@@ -305,7 +411,7 @@ abort_post_record_readiness() {
     exit 11
 }
 promoted_gate_document="$(mktemp)" || exit 11
-trap 'rm -f "$gate_document" "$promoted_gate_document"' EXIT
+trap 'rm -f "$gate_document" "$promoted_gate_document"; if [ -n "$activity" ]; then rm -rf "$work"; fi' EXIT
 promoted_fail_cond=""
 if ! verify_promoted_gate "$promoted_gate_document"; then
     abort_post_record_readiness "fresh promoted gate check failed ($promoted_fail_cond)"
@@ -317,4 +423,5 @@ fi
 if ! verify_promoted_gate ""; then
     abort_post_record_readiness "post-label promoted gate check failed ($promoted_fail_cond)"
 fi
+if [ -n "$activity" ]; then printf 'Expected activity: notices [%s], runs [%s]\n' "$(jq -r '.notices | join(", ")' <<<"$fingerprint")" "$run_summary" >&2; fi
 printf 'Promoted and recorded %s#%s at %s\n' "$repo" "$pr" "$head"

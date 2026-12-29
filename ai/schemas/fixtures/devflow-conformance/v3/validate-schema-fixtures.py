@@ -42,13 +42,14 @@ import copy
 import json
 import math
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
 
 SUPPORTED = {
     "$schema", "$id", "$defs", "$ref", "title", "description", "type", "const", "enum",
-    "required", "properties", "additionalProperties", "minProperties", "items", "minItems",
+    "required", "properties", "additionalProperties", "minProperties", "items", "minItems", "maxItems",
     "uniqueItems", "minLength", "maxLength", "pattern", "minimum", "maximum", "exclusiveMinimum",
     "allOf", "anyOf", "oneOf", "not", "if", "then", "else",
 }
@@ -200,6 +201,8 @@ def validate(value, spec, schema, where="$"):
     if types["array"]:
         if len(value) < spec.get("minItems", 0):
             raise ValueError(f"{where}: minItems")
+        if len(value) > spec.get("maxItems", float("inf")):
+            raise ValueError(f"{where}: maxItems")
         if spec.get("uniqueItems") and len({json.dumps(v, sort_keys=True) for v in value}) != len(value):
             raise ValueError(f"{where}: uniqueItems")
         for i, item in enumerate(value):
@@ -207,8 +210,18 @@ def validate(value, spec, schema, where="$"):
     if types["string"]:
         if not spec.get("minLength", 0) <= len(value) <= spec.get("maxLength", float("inf")):
             raise ValueError(f"{where}: string length")
-        if "pattern" in spec and not re.search(spec["pattern"], value):
-            raise ValueError(f"{where}: pattern")
+        if "pattern" in spec:
+            pattern = spec["pattern"]
+            if r"\p{" in pattern:
+                # JSON Schema uses ECMAScript Unicode properties, absent from Python re.
+                match = subprocess.check_output(
+                    ["node", "-e", """const [pattern, text] = JSON.parse(require('node:fs').readFileSync(0))
+                    console.log(new RegExp(pattern, 'u').test(text))"""],
+                    input=json.dumps([pattern, value]), text=True).strip() == "true"
+            else:
+                match = re.search(pattern, value)
+            if not match:
+                raise ValueError(f"{where}: pattern")
     if types["number"]:
         if not spec.get("minimum", -float("inf")) <= value <= spec.get("maximum", float("inf")):
             raise ValueError(f"{where}: numeric bounds")

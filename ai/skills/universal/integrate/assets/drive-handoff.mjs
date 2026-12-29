@@ -649,7 +649,7 @@ async function main(o, bind, note) {
     writeState({ ...existing, catchup })
   }
   const waitTimeout = o['command-timeout-ms'] ? timeout : Math.max(timeout, (o.waitSeconds + 60) * 1000)
-  const promoteTimeout = o['command-timeout-ms'] ? timeout : Math.max(timeout, 720_000)
+  const promoteTimeout = o['command-timeout-ms'] ? timeout : Math.max(timeout, policy.stages?.integration?.expected_activity ? 1_080_000 : 720_000)
   const integrationCap = policyCaps.integration
   const remediationCap = policyCaps.remediation
   const integrationExemptCap = policyCaps.integration_exempt
