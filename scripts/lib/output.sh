@@ -286,7 +286,11 @@ output_spinner_loop() {
 # frame, and returns COMMAND's exact status. Redirected/CI output runs COMMAND
 # directly and emits no control sequences.
 output_run() (
-    local label="$1" spinner_pid="" diagnostics="" rc
+    local label="$1" rc
+    # Not local: when a signal trap calls exit, bash 3.2 drops the locals before
+    # it runs the EXIT trap, which needs these two. The subshell contains them.
+    spinner_pid=""
+    diagnostics=""
     shift
 
     if [ "${OUTPUT_FD}" != 2 ] || { ! output_is_tty && [ "${OUTPUT_TEST_SPINNER:-0}" != 1 ]; } ||
@@ -300,8 +304,14 @@ output_run() (
     spinner_pid=$!
     output_spinner_cleanup() {
         if [ -n "$spinner_pid" ]; then
-            kill "$spinner_pid" 2>/dev/null || true
-            wait "$spinner_pid" 2>/dev/null || true
+            # KILL, not TERM: bash can take a TERM that arrives while it draws a
+            # frame and never run its trap, and the wait would then last forever.
+            # The spinner has nothing to clean up. One redirection covers both
+            # commands so that bash does not report the killed job.
+            {
+                kill -KILL "$spinner_pid" || true
+                wait "$spinner_pid" || true
+            } 2>/dev/null
             spinner_pid=""
         fi
         printf '\r\033[2K' >&2

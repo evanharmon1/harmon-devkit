@@ -531,12 +531,12 @@ rewrites. On an unpinned issue with Risk and Complexity set, the reconciler
 tier label. Before that first write, add `tier:pinned` to each open issue
 whose hand-set tier label you want to keep.
 
-In execution-policy resolution the order is: an operator instruction, then the
-pinned Tier, then `rigor:*` and `tier:<role>:*`, then the derived Tier, then
-`default_rigor`. The pinned and the derived Tier set the **implementer** tier
-only; the other role tiers come from the resolved rigor profile. A
-`tier:<role>:*` label is a role override, not the issue's Tier (see
-[Labels](#labels)).
+In execution-policy resolution the implementer tier is the first of: an operator
+tier instruction, the pinned Tier, a `tier:implementer:*` label, the derived
+Tier, the resolved rigor profile's tier. Choosing a rigor never displaces the
+derived Tier. The pinned and the derived Tier set the **implementer** tier only;
+the other role tiers come from the resolved rigor profile. A `tier:<role>:*`
+label is a role override, not the issue's Tier (see [Labels](#labels)).
 
 ### The Agent queue
 
@@ -813,7 +813,8 @@ the taxonomy table below is generated from) and the starter set is created by
   rather than leaving it implicit
 - **Rigor** — the primary depth/effort/budget axis: which `[rigor.*]` profile
   in [`.devflow.toml`](../.devflow.toml) an agent works the issue under — a
-  rounds policy, five role tiers, and a breadth envelope together
+  rounds policy, a profile tier for each of the five roles, and a breadth
+  envelope together
   ([docs/guides/devflow.md](guides/devflow.md); AGENTS.md, "Rigor and
   strategy are resolved, not stated here"). An agent reads it and never
   self-applies one. It is advisory rather than an authenticated gate: nothing
@@ -841,9 +842,10 @@ the taxonomy table below is generated from) and the starter set is created by
   (`tier:orchestrator:<value>` / `tier:implementer:<value>` /
   `tier:reviewer:<value>` / `tier:challenger:<value>` /
   `tier:integrator:<value>`) target exactly the role they name and stay
-  human-written. Absent any override, all five roles come from the resolved
-  rigor level. All 25 scoped values (5 roles × 5 concrete tiers) are
-  **provisioned** like every other tier value, not created on demand.
+  human-written. The implementer follows the order in
+  [The Tier: derivation and pin](#the-tier-derivation-and-pin). The other four
+  roles default to the resolved rigor level. All 25 scoped values (5 roles × 5
+  concrete tiers) are **provisioned** like every other tier value.
 
 The prose above describes what each family *means*; the actual values — names,
 colors, writers, lifecycle — live in `label-registry.json` and appear in the
@@ -1076,7 +1078,7 @@ that can only stop work:
 |---|---|---|
 | `foreman:<adapter>`, `foreman:approved` | **yes** — arms an issue for dispatch | Foreman reads the `labeled` **timeline event**, takes the actor from it, and requires that login in `trusted_actors` (`.foreman.toml`). Unattributable arming is a fail-closed refusal, never a dispatch — which is also why issue-field arming is refused outright: field events carry an actor only under a preview GraphQL API, and the timeline algorithm is specified for labels (ponderousdev/foreman#139) |
 | the Claude Actions workflows | **no** — labels trigger nothing at all | Execution starts only on an explicit `@claude` mention naming `plan`, `implement`, or `review`, from a login on the workflow's sender allowlist. The allowlist is enforced in the job `if:` and re-asserted in a token-free step *before* any credential is minted |
-| `claim:*` (and legacy `agent:*`) | **no** — read as a gate, not a trigger | Those workflows refuse to start on a target that already carries one. No actor check is needed for a signal that can only *withhold* execution: the worst outcome is a visible, reversible refusal |
+| `claim:*` (and legacy `agent:*`) | **no** — read as a gate, not a trigger | The plan and implement workflows refuse to start on a target that already carries one; the review workflow runs and leaves it alone. No actor check is needed for a signal that can only *withhold* execution: the worst outcome is a visible, reversible refusal |
 | `autorelease: *` | **no** | release-please writes them on its own release PRs and reads only what it wrote; nothing dispatches from one |
 | everything else | **no** | human-facing facets, read by people and saved views |
 
@@ -1187,10 +1189,10 @@ deliberately leaves it alone.
 | `area:{templates,agents,security,scripts}` | humans or agents, at triage | humans, `gh issue list --label` | provisioned; inert | durable classification; area = solution space, domain = problem space, layer = stack slice |
 | `area:shepherd` (**retired**) | nobody — renamed | humans, `gh issue list --label` | retired — renamed to `area:integration`, after the stage it covers | rename the label in place to `area:integration`, in the same sitting as merging the change that brings the new names and before anyone runs `task setup:github-labels`; where both already exist, use guarded `--prune` with `--migrate area:shepherd=area:integration` |
 | `area:{triage,track-work,standardize-repo,design,session-flow,foreman,none}` | humans or agents, at triage | humans, `gh issue list --label` | provisioned; inert | durable classification; area = solution space, domain = problem space, layer = stack slice |
-| `rigor:{cursory,light,standard,thorough,deep,forensic}` | humans, at triage — **never an agent on itself** | agents, when entering the Dev Loop | provisioned; **read by agents** — selects a rounds policy, five role tiers, and a breadth envelope; arms nothing | set when the default rigor is wrong for the change; survives the work |
-| `tier:micro` | agents, in the write that sets Risk or Complexity, and the GitHub Actions reconciler; humans may set one, and pin it with `tier:pinned` | humans and agents — readers recompute the derived Tier from Risk × Complexity, so the label is a cache (a stale value is ignored); with `tier:pinned` and trusted provenance, the label is the pinned Tier, which sets the implementer; models are classified in `agent-registry.json` (ADR 0006/0007) | provisioned; **read by agents** — a pin outranks the derived Tier and both rank below an operator instruction; resolved against `.devflow.toml`'s `tier_order`; arms nothing | a materialized cache — rewritten whenever Risk or Complexity changes and by the scheduled reconciler (daily on personal-account repositories, monthly on organization ones), recomputed by readers when absent; never rewritten while `tier:pinned` is present |
+| `rigor:{cursory,light,standard,thorough,deep,forensic}` | humans, at triage — **never an agent on itself** | agents, when entering the Dev Loop | provisioned; **read by agents** — selects a rounds policy, a profile tier for each of the five roles, and a breadth envelope; arms nothing | set when the default rigor is wrong for the change; survives the work |
+| `tier:micro` | agents, in the write that sets Risk or Complexity, and the GitHub Actions reconciler; humans may set one, and pin it with `tier:pinned` | humans and agents — readers recompute the derived Tier from Risk × Complexity, so the label is a cache (a stale value is ignored); with `tier:pinned` and trusted provenance, the label is the pinned Tier, an input to the implementer tier; models are classified in `agent-registry.json` (ADR 0006/0007) | provisioned; **read by agents** — a pin outranks the derived Tier and both rank below an operator instruction; resolved against `.devflow.toml`'s `tier_order`; arms nothing | a materialized cache — rewritten whenever Risk or Complexity changes and by the scheduled reconciler (daily on personal-account repositories, monthly on organization ones), recomputed by readers when absent; never rewritten while `tier:pinned` is present |
 | `tier:local` (**retired**) | nobody — renamed | readers still resolve it as the bottom rung during the alias window | retired — renamed to `tier:micro` (ADR 2026-12-20); never provisioned | rename the label in place to `tier:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:local=tier:micro` |
-| `tier:{economy,standard,frontier,apex}` | agents, in the write that sets Risk or Complexity, and the GitHub Actions reconciler; humans may set one, and pin it with `tier:pinned` | humans and agents — readers recompute the derived Tier from Risk × Complexity, so the label is a cache (a stale value is ignored); with `tier:pinned` and trusted provenance, the label is the pinned Tier, which sets the implementer; models are classified in `agent-registry.json` (ADR 0006/0007) | provisioned; **read by agents** — a pin outranks the derived Tier and both rank below an operator instruction; resolved against `.devflow.toml`'s `tier_order`; arms nothing | a materialized cache — rewritten whenever Risk or Complexity changes and by the scheduled reconciler (daily on personal-account repositories, monthly on organization ones), recomputed by readers when absent; never rewritten while `tier:pinned` is present |
+| `tier:{economy,standard,frontier,apex}` | agents, in the write that sets Risk or Complexity, and the GitHub Actions reconciler; humans may set one, and pin it with `tier:pinned` | humans and agents — readers recompute the derived Tier from Risk × Complexity, so the label is a cache (a stale value is ignored); with `tier:pinned` and trusted provenance, the label is the pinned Tier, an input to the implementer tier; models are classified in `agent-registry.json` (ADR 0006/0007) | provisioned; **read by agents** — a pin outranks the derived Tier and both rank below an operator instruction; resolved against `.devflow.toml`'s `tier_order`; arms nothing | a materialized cache — rewritten whenever Risk or Complexity changes and by the scheduled reconciler (daily on personal-account repositories, monthly on organization ones), recomputed by readers when absent; never rewritten while `tier:pinned` is present |
 | `tier:adaptive` (**retired**) | nobody — retired 2026-10-01 | humans — retired, see the derived Tier (`tier:<value>`) | retired — no rung on the Tier scale (ADR 2026-09-30 D8); never provisioned | remove the label from each issue — it then resolves through its derived Tier — then use guarded `--prune` |
 | `tier:pinned` | humans only, from the GitHub UI, together with setting the Tier | agents and automation — a pinned Tier is never rewritten | provisioned; **provenance-checked** — an interactive session confirms a pin the operator has not authorized, and unattended automation honors one only after verifying who applied it (ADR 2026-09-30 D5) | added with the Tier value; removed to hand the Tier back to derivation; a human pinning a different tier replaces the existing Tier label first, since two tier values at once is a conflict for the reader to resolve, never one a writer creates |
 | `tier:<role>:<tier>` | humans, at triage or planning — never an agent on itself | humans and agents — targets exactly the role it names; models are classified in `agent-registry.json` (ADR 0006/0007), unlike the unqualified `tier:<value>`, which is the issue's stored Tier rather than a role override | provisioned; **advisory** — resolved against `.devflow.toml`'s `tier_order`; arms nothing | set when one role's tier should differ from the rigor's own profile; strongest-wins per role |
@@ -1641,10 +1643,13 @@ string, but it has two very different consumers:
   each other: the assignee converges, the label is idempotent, and the field is
   last-writer-wins. A claim makes concurrent work discoverable by a human; it
   does not prevent it.
-- **The Claude Actions workflows — a fail-closed gate.** A run refuses to
-  start on a target that already carries any `claim:*` or `agent:*` label, and
-  says which one. That is enforcement, not advice, and it is why a stale claim
-  blocks mentions on that issue until somebody removes the label.
+- **The Claude Actions workflows — a fail-closed gate.** A `plan` or
+  `implement` run refuses to start on a target that already carries any
+  `claim:*` or `agent:*` label, and says which one. That is enforcement, not
+  advice, and it is why a stale claim blocks `plan` and `implement` mentions on
+  that target until somebody removes the label.
+  A `review` run on a claimed target goes ahead and leaves the label as it is,
+  because a review only reads and comments.
 
 The gap between the two is deliberate rather than unfinished: a workflow run
 has one entry point to gate, while an interactive session can start anywhere,
@@ -1734,14 +1739,16 @@ again in a token-free step that re-asserts it *before* any App token is
 minted — so a gap in the expression can never mint a credential.
 
 **Claim-aware, fail-closed.** After the sender gate passes and before the token
-is minted, the run acquires `claim:claude` on the target:
+is minted, the run checks the target's labels and acquires `claim:claude` where
+the target is free:
 
 | Situation | What the run does |
 |---|---|
 | Target is unclaimed and the label lands | claims it and runs |
 | Event has no issue or PR number | runs unclaimed — there is nothing to collide with |
-| Target already carries any `claim:*` or `agent:*` label | **refuses**, naming the held label and the remedy |
-| The label list cannot be read | **refuses** — it cannot prove the target is free |
+| Target already carries any `claim:*` or `agent:*` label, plan or implement | **refuses**, naming the held label and the remedy |
+| Target already carries any `claim:*` or `agent:*` label, review | runs, and neither adds nor removes a claim label — a review only reads and comments, so it is not a second worker |
+| The label list cannot be read | **refuses** — it cannot tell whether the target is free or held |
 | The label will not apply | **refuses** — it would work the target unmarked |
 
 Only ownership labels count (`claim:*` and the legacy `agent:*`): the Tier
@@ -1762,8 +1769,8 @@ acquire it, and never cleans it either.
 
 It is not a guarantee. Runner loss, a force-cancel, or the job cap firing can
 strand `claim:claude` with no cleanup at all, and a stranded claim blocks
-further mentions on that target until somebody removes the label by hand. That
-residual is accepted rather than reconciled by a workflow of its own.
+further `plan` and `implement` mentions on that target until somebody removes
+the label by hand. That residual is accepted rather than reconciled by a workflow of its own.
 
 Because acquiring is a read-then-add, the three workflows share one job-level
 `concurrency` group keyed on the target number, so two runs on the same issue

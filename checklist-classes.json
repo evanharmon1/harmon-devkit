@@ -297,6 +297,15 @@
       "write_task": null
     },
     {
+      "id": "template-set-up-notifications-097",
+      "source": "template",
+      "section": "2. GitHub repo settings",
+      "label": "**Set up notifications** — create the bot, webhook or app of each chosen",
+      "class": "human-only",
+      "probe": "Read Actions secret names with gh secret list and inspect the latest log of the failed-runs report.",
+      "write_task": null
+    },
+    {
       "id": "template-product-security-this-is-a-web-app-l-033",
       "source": "template",
       "section": "2. GitHub repo settings",
@@ -1104,6 +1113,15 @@
       "label": "**Activate scheduled Snyk (weekly)** — set the Actions secret `SNYK_TOKEN`",
       "class": "human-only",
       "probe": "Read Actions secret names with gh secret list and inspect the Snyk workflow schedule.",
+      "write_task": null
+    },
+    {
+      "id": "root-set-up-notifications-telegram-050",
+      "source": "root",
+      "section": "2. GitHub repo settings",
+      "label": "**Set up notifications (Telegram)** — create the bot, then store",
+      "class": "human-only",
+      "probe": "Read Actions secret names with gh secret list and inspect the latest log of the failed-runs report.",
       "write_task": null
     },
     {

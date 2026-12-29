@@ -9,8 +9,18 @@
 # remote HEAD. A final pass runs a deliberately broken copy of the guard (one
 # that never asks about the target branch) and requires the matrix to catch
 # it, so the suite cannot pass vacuously.
+#
+# Starting an interpreter costs far more than a decision, so the matrix does
+# not start one per case: a helper process compiles the guard once and forks a
+# child that runs it for each case, on the same input and output as the hook
+# (see "guard helper" below). The transport regressions and the registered-hook
+# section keep starting real processes, and one section requires both routes to
+# give the same answers.
 # Run via `task test:hooks`.
+# No tracing: a request to the helper carries every exported variable.
+{ set +x; } 2>/dev/null
 set -euo pipefail
+SECONDS=0
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 guard="${GUARD:-${repo_root}/.claude/hooks/git-merge-guard.py}"
@@ -21,7 +31,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETER
 unset FOREMAN_DEVCONTAINER
 # The read-allow proof reads the host from the environment: the ordinary matrix
 # runs with none set, and each host case sets its own explicitly.
-unset GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+unset GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN PROBE_VALUE
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
 
 # macOS ignores TMPDIR for a bare `mktemp -d` and returns a /var/folders path;
@@ -29,7 +39,16 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYST
 # from the fixture paths the matrix feeds it (#2009). Name the parent and resolve it.
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/merge-guard.XXXXXX")" || exit 1
 tmp="$(cd "$tmp" && pwd -P)" || exit 1
-trap 'rm -rf "$tmp"' EXIT
+helper_pid=''
+helper_stop() {
+    [[ -n $helper_pid ]] || return 0
+    trap - PIPE
+    exec 3>&- 4>&- 5>&- 6>&-
+    kill "$helper_pid" 2>/dev/null || true
+    wait "$helper_pid" 2>/dev/null || true
+    helper_pid=''
+}
+trap 'helper_stop; rm -rf "$tmp"' EXIT
 fixture() { # dir default-branch feature-branch set-remote-head(yes|no) [remote-name]
     local rem=${5:-origin}
     git init -q -b "$2" "$1"
@@ -127,7 +146,7 @@ fi
 
 failures=0
 case_count=0
-decide() { # guard cwd command [reason] -> silent|allow|ask|reason|rc<N>
+decide_process() { # guard cwd command [reason] -> silent|allow|ask|reason|rc<N>
     local input out rc
     if input="$(jq -nc --arg c "$3" --arg d "$2" \
         '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}')"; then
@@ -183,7 +202,7 @@ import time
 time.sleep(0.1)
 PY
 chmod +x "$early_guard"
-if [[ $(decide "$early_guard" "$r" "$large_command") != silent ]]; then
+if [[ $(decide_process "$early_guard" "$r" "$large_command") != silent ]]; then
     echo "TEST FAIL: successful early-return consumer changed the direct decision" >&2
     exit 1
 fi
@@ -193,7 +212,7 @@ cat >"${tmp}/generator-fails/jq" <<'SH'
 exit 23
 SH
 chmod +x "${tmp}/generator-fails/jq"
-if [[ $(PATH="${tmp}/generator-fails:$PATH" decide "$early_guard" "$r" command) != rc23 ]]; then
+if [[ $(PATH="${tmp}/generator-fails:$PATH" decide_process "$early_guard" "$r" command) != rc23 ]]; then
     echo "TEST FAIL: direct JSON generator sentinel 23 was not preserved" >&2
     exit 1
 fi
@@ -202,17 +221,382 @@ cat >"${tmp}/failed-guard.py" <<'PY'
 raise SystemExit(29)
 PY
 chmod +x "${tmp}/failed-guard.py"
-if [[ $(decide "${tmp}/failed-guard.py" "$r" command) != rc29 ]]; then
+if [[ $(decide_process "${tmp}/failed-guard.py" "$r" command) != rc29 ]]; then
     echo "TEST FAIL: direct consumer sentinel 29 was not preserved" >&2
     exit 1
 fi
+
+# The guard helper. One process per guard file reads requests from a named pipe
+# and answers each on another. Per case it forks a child that takes on the
+# environment and the working directory of the call, has the payload on its real
+# standard input, runs the whole guard program as `__main__`, and prints to its
+# real standard output. The child then ends, so no case leaves state for the
+# next one. What a case cannot change here is how the interpreter itself starts
+# (its locale and PYTHON* settings): those are the helper's own.
+#
+# A request is NUL-terminated fields: id, reason flag, working directory,
+# payload cwd, command, number of variables, NAME=value... The answer is the id
+# and the decision. Whatever goes wrong in the helper ends it without an
+# answer, and that ends the test: it can never read as a decision.
+guard_helper="${tmp}/guard-helper.py"
+cat >"$guard_helper" <<'PY'
+import json
+import os
+import re
+import signal
+import sys
+import tempfile
+import traceback
+import types
+
+guard, requests_path, replies_path, case_seconds = sys.argv[1:]
+child = 0
+
+
+def end_child():
+    if child:
+        for stop in os.kill, os.killpg:
+            try:
+                stop(child, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def on_term(signum, frame):
+    end_child()
+    os._exit(0)
+
+
+def on_alarm(signum, frame):
+    end_child()
+    print(f"guard helper: a case ran longer than {case_seconds} s", file=sys.stderr)
+    os._exit(1)
+
+
+def fields(fd):
+    rest = b""
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:  # the test script is gone
+            return
+        *done, rest = (rest + chunk).split(b"\0")
+        yield from done
+
+
+def become_guard_process(stdin, stdout, cwd, variables):
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    # The child sets its own group so the guard's Git commands end with it.
+    # When the parent sets it too, macOS sometimes refuses one call.
+    os.setpgid(0, 0)
+    os.dup2(stdin.fileno(), 0)
+    os.dup2(stdout.fileno(), 1)
+    os.close(requests)
+    os.close(replies)
+    os.chdir(cwd)
+    os.environ.clear()
+    os.environb.update(variables)
+    program = types.ModuleType("__main__")
+    program.__file__ = guard
+    sys.modules["__main__"] = program
+    sys.argv = [guard]
+    return program
+
+
+def run_guard(*case):
+    """In the child: do what `python3 <guard>` does. Never returns."""
+    try:
+        program = become_guard_process(*case)
+    except BaseException:
+        # Not a result of the guard: end the helper, so that no answer comes.
+        traceback.print_exc()
+        os.kill(os.getppid(), signal.SIGTERM)
+        os._exit(1)
+    status = 0
+    try:
+        exec(code, program.__dict__)
+    except SystemExit as stop:
+        if isinstance(stop.code, int):
+            status = stop.code & 0xFF
+        elif stop.code is not None:
+            print(stop.code, file=sys.stderr)
+            status = 1
+    except BaseException:
+        traceback.print_exc()
+        status = 1
+    try:
+        sys.stdout.flush()
+    except Exception:
+        status = 120
+    os._exit(status)
+
+
+def judge(status, output, want_reason):
+    if status:
+        return f"rc{status}"
+    text = output.decode("utf-8", "replace").rstrip("\n")
+    if not text:
+        return "silent"
+    try:
+        answer = json.loads(text)["hookSpecificOutput"]
+        decision = answer["permissionDecision"]
+        reason = answer["permissionDecisionReason"]
+    except (ValueError, LookupError, TypeError):
+        return f"unexpected:{text}"
+    if isinstance(reason, str):
+        if decision == "ask" and reason:
+            return f"reason:{reason}" if want_reason else "ask"
+        # The only approval the guard ever gives: a proved read-only `gh api`.
+        if decision == "allow" and reason.startswith("git-merge-guard: gh api proved read-only"):
+            return "allow"
+    return f"unexpected:{text}"
+
+
+signal.signal(signal.SIGTERM, on_term)
+signal.signal(signal.SIGALRM, on_alarm)
+requests = os.open(requests_path, os.O_RDONLY)
+replies = os.open(replies_path, os.O_WRONLY)
+# bash cannot list a variable whose name is no shell identifier (an exported
+# function, for one), but it does pass it on to what it runs.
+unlisted = {name: value for name, value in os.environb.items()
+            if not re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_]*", name)}
+sys.path[0] = os.path.dirname(guard)
+with open(guard, "rb") as source:
+    code = compile(source.read(), guard, "exec")
+# Run the module body once, not as `__main__`, so that every child finds the
+# imports loaded and the regular expressions compiled. A guard that fails here
+# fails again in each child, where it counts as the result of the case.
+try:
+    exec(code, {"__name__": "guard_warm_up", "__file__": guard})
+except (Exception, SystemExit):
+    pass
+os.write(replies, b"ready\0")
+
+request = fields(requests)
+for request_id in request:
+    want_reason = next(request) == b"reason"
+    cwd = next(request)
+    payload_cwd = next(request).decode()
+    command = next(request).decode()
+    variables = dict(unlisted)
+    for _ in range(int(next(request))):
+        name, _, value = next(request).partition(b"=")
+        variables[name] = value
+    payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": payload_cwd}
+    with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stdout:
+        stdin.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
+        stdin.seek(0)
+        signal.alarm(int(case_seconds))
+        child = os.fork()
+        if child == 0:
+            run_guard(stdin, stdout, cwd, variables)
+        ended = os.waitpid(child, 0)[1]
+        child = 0
+        signal.alarm(0)
+        # As a shell reports it: a signal is 128 plus its number.
+        status = 128 + os.WTERMSIG(ended) if os.WIFSIGNALED(ended) else os.WEXITSTATUS(ended)
+        stdout.seek(0)
+        decision = judge(status, stdout.read(), want_reason)
+    os.write(replies, request_id + b"\0" + decision.encode() + b"\0")
+PY
+helper_guard=''
+helper_id=0
+helper_case_seconds=60
+helper_fail() {
+    echo "TEST FAIL: guard helper: $1" >&2
+    exit 1
+}
+helper_start() { # guard
+    local ready='' tries=0
+    helper_stop
+    rm -f "${tmp}/requests" "${tmp}/replies"
+    mkfifo "${tmp}/requests" "${tmp}/replies"
+    # Opening a named pipe for one direction waits for the other end, which a
+    # helper that failed to start never opens; opening it for both never waits.
+    exec 3<>"${tmp}/requests" 4<>"${tmp}/replies"
+    python3 "$guard_helper" "$1" "${tmp}/requests" "${tmp}/replies" "$helper_case_seconds" \
+        </dev/null >/dev/null 3>&- 4>&- &
+    helper_pid=$!
+    until IFS= read -r -d '' -t 1 ready <&4; do
+        tries=$((tries + 1))
+        if [[ $tries -ge 60 ]] || ! kill -0 "$helper_pid" 2>/dev/null; then
+            helper_fail "did not start for $1"
+        fi
+    done
+    [[ $ready == ready ]] || helper_fail "unreadable greeting '${ready}'"
+    # Now keep one direction of each pipe. The helper then sees the end of its
+    # requests when this script is gone, however it ended, and this script sees
+    # the end of the answers when the helper is gone.
+    exec 5>"${tmp}/requests" 6<"${tmp}/replies"
+    exec 3>&- 4>&-
+    # A write to a helper that is gone must reach helper_fail, not kill the
+    # script. A trap, unlike an ignored signal, is not passed on to programs.
+    trap : PIPE
+    helper_guard=$1
+    return 0
+}
+# Sets $decision instead of printing it: a caller's $(...) would swallow the
+# exit of helper_fail. The locals are prefixed so that they hide no variable a
+# case exports.
+decide() { # guard cwd command [reason] -> decision=silent|allow|ask|reason|rc<N>
+    local helper_name helper_reply=''
+    local -a helper_env
+    decision=''
+    [[ -n $helper_pid && $1 == "$helper_guard" ]] || helper_fail "not started for $1"
+    helper_id=$((helper_id + 1))
+    helper_env=()
+    compgen -e >"${tmp}/exported"
+    while IFS= read -r helper_name; do
+        [[ -z ${!helper_name+x} ]] || helper_env+=("${helper_name}=${!helper_name}")
+    done <"${tmp}/exported"
+    if ! printf '%s\0' "$helper_id" "${4:-}" "$PWD" "$2" "$3" \
+        "${#helper_env[@]}" "${helper_env[@]}" >&5; then
+        helper_fail "is gone"
+    fi
+    if ! IFS= read -r -d '' -t $((helper_case_seconds + 30)) helper_reply <&6 ||
+        ! IFS= read -r -d '' -t $((helper_case_seconds + 30)) decision <&6; then
+        helper_fail "no answer for :: $3"
+    fi
+    [[ $helper_reply == "$helper_id" ]] || helper_fail "answered '${helper_reply}' to request ${helper_id}"
+    case $decision in
+    silent | allow | ask | rc[0-9]* | unexpected:*) ;;
+    reason:*) decision=${decision#reason:} ;;
+    *) helper_fail "unreadable answer '${decision}' for :: $3" ;;
+    esac
+    return 0
+}
+
+echo "==> the guard helper gives the answers of a real python3 process"
+same_answer() { # expected-prefix guard cwd command [reason]
+    local by_process
+    by_process="$(decide_process "${@:2}")"
+    decide "${@:2}"
+    if [[ $by_process != "$decision" || $decision != "$1"* ]]; then
+        echo "TEST FAIL: expected=$1 process=${by_process} helper=${decision} :: $4" >&2
+        exit 1
+    fi
+}
+helper_start "$guard"
+same_answer silent "$guard" "${r}/wt" 'git merge origin/main --no-edit'
+same_answer allow "$guard" "$r" 'gh api repos/o/r/pulls/1'
+same_answer ask "$guard" "$r" 'git merge feat'
+same_answer "git-merge-guard: merge/pull would land on" "$guard" "$r" 'git merge feat' reason
+FOREMAN_DEVCONTAINER=bot same_answer silent "$guard" "$r" 'git merge feat'
+helper_start "${tmp}/failed-guard.py"
+same_answer rc29 "${tmp}/failed-guard.py" "$r" command
+# A guard that prints what reached it: the payload byte for byte, the working
+# directory, and the two variables that the calls below set. It looks at no
+# other variable: a failure prints what the probe saw, which must not put a
+# caller's credentials into a log, and a `python3` that is a shim, or the
+# interpreter itself, may change others (PATH, LC_CTYPE) for a real process.
+probe_guard="${tmp}/probe-guard.py"
+cat >"$probe_guard" <<'PY'
+import json
+import os
+import sys
+
+if __name__ == "__main__":
+    print(json.dumps({
+        "payload": sys.stdin.buffer.read().decode(),
+        "environment": {name: os.environ.get(name) for name in ("PROBE_VALUE", "GH_HOST")},
+        "cwd": os.getcwd(),
+        "argv": sys.argv,
+    }))
+PY
+probe_command=$'printf "%s\\n" \'a\tb\' | cat # \xc3\xa9\xe2\x82\xac\nsecond line \\ end\n'
+helper_start "$probe_guard"
+start_dir=$PWD
+# Inside the checkout, because a version manager may offer `python3` only there.
+# Only the end of the path is compared: JSON escapes some characters before it.
+cd -P "${repo_root}/scripts"
+PROBE_VALUE=$'two\nlines = \xc3\xa9' GH_HOST='' same_answer unexpected: "$probe_guard" "$r" "$probe_command"
+[[ $decision == *'"PROBE_VALUE": "two\nlines = '*'"GH_HOST": ""'*'"cwd": "'*'/scripts", "argv"'* ]] ||
+    helper_fail "a case did not see its own environment and directory: ${decision}"
+cd "$start_dir"
+same_answer unexpected: "$probe_guard" "$r" "$probe_command"
+[[ $decision == *'"PROBE_VALUE": null, "GH_HOST": null'* ]] ||
+    helper_fail "a case saw the environment of the one before it: ${decision}"
+
+echo "==> a guard helper that hangs or dies stops the test"
+printf 'import time\nif __name__ == "__main__":\n    time.sleep(300)\n' >"${tmp}/hanging-guard.py"
+helper_case_seconds=1
+helper_start "${tmp}/hanging-guard.py" 2>/dev/null # its own report of the hang is expected
+if (decide "${tmp}/hanging-guard.py" "$r" command) 2>/dev/null; then
+    echo "TEST FAIL: a hanging guard produced a decision" >&2
+    exit 1
+fi
+helper_case_seconds=60
+helper_start "$guard"
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+# A subshell drops the PIPE trap that the matrix runs under. Without it the write
+# would kill the subshell, and the report of helper_fail would go untested.
+if gone="$(
+    trap : PIPE
+    decide "$guard" "$r" 'git merge feat' 2>&1
+)"; then
+    gone_rc=0
+else
+    gone_rc=$?
+fi
+if [[ $gone_rc -ne 1 || $gone != *'TEST FAIL: guard helper: is gone'* ]]; then
+    echo "TEST FAIL: a dead guard helper gave status ${gone_rc} and '${gone}', not 1 and the report that it is gone" >&2
+    exit 1
+fi
+
+echo "==> the guard helper stops if the child cannot set its group"
+real_helper=$guard_helper
+if [[ $(grep -oF 'os.setpgid(' "$real_helper" | wc -l) -ne 1 ]]; then
+    echo "TEST FAIL: only the child may set its group. Expected exactly one os.setpgid call" >&2
+    exit 1
+fi
+guard_helper="${tmp}/refused-setpgid-helper.py"
+expect_no_answer() {
+    local reply rc
+    if reply="$(
+        trap : PIPE
+        decide "$guard" "$r" 'git merge feat' 2>&1
+    )"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    if [[ $rc -ne 1 || $reply != *'TEST FAIL: guard helper: no answer'* ]]; then
+        echo "TEST FAIL: $1 gave status ${rc} and '${reply}', not 1 and no answer" >&2
+        exit 1
+    fi
+}
+sed 's/^    os\.setpgid(0, 0)$/    raise PermissionError(1, "forced")/' "$real_helper" >"$guard_helper"
+if cmp -s "$real_helper" "$guard_helper"; then
+    echo "TEST FAIL: alteration did not apply (refused setpgid)" >&2
+    exit 1
+fi
+helper_start "$guard" 2>/dev/null # the child's own traceback is expected
+expect_no_answer "a refused setpgid"
+
+# A surviving child holds the reply pipe open until the 31-second read times out.
+sed 's/^    os\.setpgid(0, 0)$/    signal.alarm(60); signal.pause()/' "$real_helper" >"$guard_helper"
+if cmp -s "$real_helper" "$guard_helper"; then
+    echo "TEST FAIL: alteration did not apply (stalled setpgid)" >&2
+    exit 1
+fi
+helper_case_seconds=1
+helper_start "$guard" 2>/dev/null
+started=$SECONDS
+expect_no_answer "a stalled setpgid"
+if ((SECONDS - started >= 20)); then
+    echo "TEST FAIL: a child without a group held the reply pipe open for $((SECONDS - started)) seconds" >&2
+    exit 1
+fi
+helper_case_seconds=60
+guard_helper=$real_helper
+
 case_() { # guard expected cwd command [reason]
-    local got
     case_count=$((case_count + 1))
-    got="$(decide "$1" "$3" "$4" "${5:-}")"
-    if [[ $got != "$2" ]]; then
+    decide "$1" "$3" "$4" "${5:-}"
+    if [[ $decision != "$2" ]]; then
         failures=$((failures + 1))
-        [[ ${QUIET:-0} == 1 ]] || echo "  FAIL expected=$2 got=${got} :: [${3#"$tmp"/}] $4" >&2
+        [[ ${QUIET:-0} == 1 ]] || echo "  FAIL expected=$2 got=${decision} :: [${3#"$tmp"/}] $4" >&2
     fi
     return 0
 }
@@ -221,6 +605,7 @@ cr=$'\r'
 nbsp=$'\xc2\xa0'
 matrix() { # shell-robustness: ok — accumulates failures and returns 0; nested fixtures hide that return from the textual guard
     local g=$1
+    helper_start "$g"
     # #787: GitHub merge entry points, writes versus reads, and push destinations.
     local cmd op flag
     for cmd in 'gh pr merge 1' 'gh pr merge --auto 1' 'gh pr merge --admin 1' 'gh pr merge --disable-auto 1' 'gh -R o/r pr merge 1' 'gh --repo=o/r pr merge 1' 'gh pr -R o/r merge 1' 'gh pr --repo=o/r merge 1'; do
@@ -1449,7 +1834,8 @@ mutation { resolveReviewThread(input: {}) { clientMutationId } }'"'"''
         'gh api repos/o/r --jq input' 'gh api repos/o/r --jq inputs' 'gh api repos/o/r --jq input_filename' \
         'gh api repos/o/r --jq builtins' "gh api repos/o/r --jq '.a | getpath([\"b\"])'" \
         "gh api repos/o/r --jq '.a // 1'" "gh api repos/o/r --jq '.[] | select(.x)'"; do
-        [[ $(decide "$g" "$r" "$cmd") != allow ]] || {
+        decide "$g" "$r" "$cmd"
+        [[ $decision != allow ]] || {
             failures=$((failures + 1))
             echo "  FAIL approved a write-capable form :: $cmd" >&2
         }
@@ -1464,7 +1850,8 @@ mutation { resolveReviewThread(input: {}) { clientMutationId } }'"'"''
         '/usr/bin/gh api repos/o/r' "gh api repos/o/r --jq '\$ENV'" 'gh api repos/o/r --jq "$(printf x)"' \
         'gh api repos/o/r -t "{{.}}"' 'gh api ~/x' 'gh api repos/o/r # -X POST' \
         'gh pr view 1' 'herdr pane list' 'gh api repos/o/r/pulls/1/reviews -f event=COMMENT -f body=x'; do
-        [[ $(decide "$g" "$r" "$cmd") != allow ]] || {
+        decide "$g" "$r" "$cmd"
+        [[ $decision != allow ]] || {
             failures=$((failures + 1))
             echo "  FAIL approved outside the proved-read grammar :: $cmd" >&2
         }
@@ -1480,7 +1867,8 @@ mutation { resolveReviewThread(input: {}) { clientMutationId } }'"'"''
         '{ gh api repos/o/r; }' 'gh api repos/o/r &' 'gh api repos/o/r & gh api repos/o/s' \
         'while gh api repos/o/r; do done' 'if gh api repos/o/r; then :; fi' \
         'for i in 1; do gh api repos/o/r; done' '! gh api repos/o/r' 'time gh api repos/o/r'; do
-        [[ $(decide "$g" "$r" "$cmd") == silent ]] || {
+        decide "$g" "$r" "$cmd"
+        [[ $decision == silent ]] || {
             failures=$((failures + 1))
             echo "  FAIL control flow around a read is not silent :: $cmd" >&2
         }
@@ -1492,7 +1880,8 @@ mutation { resolveReviewThread(input: {}) { clientMutationId } }'"'"''
         'time' '!' 'coproc' 'do' 'done' '{' '}' '(' ')' '((' '[[' '&' ';' '&&' '||' '|' '|&' ';;' 'nohup' 'exec' 'command' 'builtin'; do
         for cmd in "${kw} gh api repos/o/r" "${kw} gh api repos/o/r; ${kw}" "gh api repos/o/r ${kw}" \
             "gh api repos/o/r ${kw} gh api repos/o/s" "x=1 ${kw} gh api repos/o/r"; do
-            [[ $(decide "$g" "$r" "$cmd") != allow ]] || {
+            decide "$g" "$r" "$cmd"
+            [[ $decision != allow ]] || {
                 failures=$((failures + 1))
                 echo "  FAIL approved a read wrapped in shell syntax (${kw}) :: $cmd" >&2
             }
@@ -1501,7 +1890,8 @@ mutation { resolveReviewThread(input: {}) { clientMutationId } }'"'"''
     # An operator glued to the path is outside the grammar too (a glued WORD is
     # just a longer literal path, so only operator tokens are tried).
     for kw in '&' ';' '&&' '||' '|' '|&' ';;' ')' '('; do
-        [[ $(decide "$g" "$r" "gh api repos/o/r${kw}") != allow ]] || {
+        decide "$g" "$r" "gh api repos/o/r${kw}"
+        [[ $decision != allow ]] || {
             failures=$((failures + 1))
             echo "  FAIL approved a read with a glued operator (${kw})" >&2
         }
@@ -1511,23 +1901,30 @@ mutation { resolveReviewThread(input: {}) { clientMutationId } }'"'"''
         'gh api repos/{owner}/{repo}/pulls/1' 'gh api {owner}/{repo}' 'gh api repos/o/{repo}' \
         'gh api repos/{branch}' "gh api 'repos/{owner}/{repo}/pulls/1'" 'gh api repos/o/r/{x}' \
         'gh api repos/o/r }' 'gh api repos/o/r {'; do
-        [[ $(decide "$g" "$r" "$cmd") != allow ]] || {
+        decide "$g" "$r" "$cmd"
+        [[ $decision != allow ]] || {
             failures=$((failures + 1))
             echo "  FAIL approved outside the single-command grammar :: $cmd" >&2
         }
     done
     # Round 1 finding: the effective host must be github.com.
-    local ghcmd='gh api repos/o/r/pulls/1' host_got
-    host_got() { env -u GH_HOST -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN "$@" bash -c "$(declare -f decide); decide \"\$0\" \"\$1\" \"\$2\"" "$g" "$r" "$ghcmd"; }
+    # None of the three variables is set here, so each case sees only its own.
+    local ghcmd='gh api repos/o/r/pulls/1'
+    host_decide() { # NAME=value
+        local -x "$1"
+        decide "$g" "$r" "$ghcmd"
+    }
     for hostenv in GH_HOST=evil.example.com GH_HOST=ghe.corp.example GH_HOST=api.github.com \
         GH_ENTERPRISE_TOKEN=x GITHUB_ENTERPRISE_TOKEN=x; do
-        [[ $(host_got "$hostenv") != allow ]] || {
+        host_decide "$hostenv"
+        [[ $decision != allow ]] || {
             failures=$((failures + 1))
             echo "  FAIL approved under ${hostenv%%=*} :: $ghcmd" >&2
         }
     done
     for hostenv in GH_HOST=github.com GH_HOST=GitHub.com GH_HOST= FOO=bar; do
-        [[ $(host_got "$hostenv") == allow ]] || {
+        host_decide "$hostenv"
+        [[ $decision == allow ]] || {
             failures=$((failures + 1))
             echo "  FAIL not approved with ${hostenv} :: $ghcmd" >&2
         }
@@ -1545,10 +1942,9 @@ fi
 primary_case_count=$case_count
 echo "==> git-merge-guard applies only in the dev profile"
 profile_case() { # profile expected cwd command
-    local got
-    got="$(FOREMAN_DEVCONTAINER="$1" decide "$guard" "$3" "$4")"
-    if [[ $got != "$2" ]]; then
-        echo "TEST FAIL: FOREMAN_DEVCONTAINER='$1': expected=$2 got=${got} :: $4" >&2
+    FOREMAN_DEVCONTAINER="$1" decide "$guard" "$3" "$4"
+    if [[ $decision != "$2" ]]; then
+        echo "TEST FAIL: FOREMAN_DEVCONTAINER='$1': expected=$2 got=${decision} :: $4" >&2
         exit 1
     fi
 }
@@ -1615,6 +2011,7 @@ for mut in 'shape:^    if not GH_READ_SHAPE.fullmatch(command):$' \
     fi
     failures=0
 done
+helper_stop
 
 # The guard only protects anything if settings.json runs it. Exercise the
 # REGISTERED command, not the file: a removed or misspelled entry, or a broken
@@ -1710,4 +2107,5 @@ if [[ -z ${GUARD:-} && -f $settings ]]; then
     fi
 fi
 
+echo "==> git-merge-guard test took ${SECONDS} s"
 echo "==> git-merge-guard OK (${primary_case_count} decision cases)"

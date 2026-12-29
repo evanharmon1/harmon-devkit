@@ -3,7 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
-# Verified against github-mcp-server v0.17.1 (the image claude-code-action v1.0.269 starts) on 2026-11-15: get_pull_request returns the PR JSON including base.sha, and get_file_contents takes the commit in `sha`, not `ref`. These tool semantics are not checkable offline; re-verify them when a claude-code-action bump changes the pinned server image.
+# In github-mcp-server v0.17.1, get_pull_request returns base.sha,
+# get_file_contents takes the commit in sha, and get_pull_request_diff
+# returns the current raw diff and takes no commit argument.
+# Recheck these when the action changes server images.
 if [ -f .github/workflows/claude-review.yml ]; then
     python3 - .github/workflows/claude-review.yml <<'PYTOOLS'
 import re, shlex, sys
@@ -14,15 +17,17 @@ attempts = re.findall(
     r'(?m)^( +)claude_args: "([^"\n]*)"\n\1prompt: \|\n((?:(?:\1  [^\n]*)?\n)+)', text)
 if len(attempts) != 2:
     raise ValueError("expected exactly two Claude review attempts with prompts")
+if attempts[0][2] != attempts[1][2]:
+    raise ValueError("The two Claude review prompts differ")
 for _, command, prompt in attempts:
     args = shlex.split(command)
     if args.count("--allowedTools") != 1:
         raise ValueError("expected exactly one allowlist per attempt")
     value = args[args.index("--allowedTools") + 1]
-    if value != "mcp__github__get_file_contents,mcp__github__get_pull_request":
-        raise ValueError("Claude review must allow exactly the two required read tools")
+    if value != "mcp__github__get_file_contents,mcp__github__get_pull_request,mcp__github__get_pull_request_diff":
+        raise ValueError("Claude review must allow exactly the three required read tools")
     for tool in value.split(","):
-        if tool not in prompt:
+        if not re.search(rf"\b{re.escape(tool)}\b", prompt):
             raise ValueError(f"allowlisted tool missing from the same attempt's prompt: {tool}")
         if set(tool.rsplit("__", 1)[-1].split("_")) & {"create", "update", "merge", "delete", "push", "add", "fork"}:
             raise ValueError(f"write tool is not allowed for review: {tool}")

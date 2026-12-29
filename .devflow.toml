@@ -62,11 +62,13 @@ tier_order = ["micro", "economy", "standard", "frontier", "apex"]
 #   replace scalar selections as one bundle.
 # tier:<role>:* labels refine the resolved profile ([role.*] baseline, then
 # the rigor level's *_tier override). The implementer tier has two more
-# rungs (ADR 2026-09-30 D5), each setting the implementer only:
+# rungs (ADR 2026-09-30 D5, 2026-12-26), each setting the implementer only:
 #   operator tier instruction > pinned Tier (tier:pinned, provenance of both
-#   the marker and the value verified) > tier:<role>:* label / the profile of
-#   an operator- or rigor:*-chosen rigor > derived Tier ([tier.matrix]) >
-#   default_rigor's profile
+#   the marker and the value verified) > tier:<role>:* label > derived Tier
+#   ([tier.matrix]) > the resolved rigor's profile
+# Choosing a rigor never displaces the derived Tier. The vendored reader follows
+# this from the skills release that carries harmon-devkit#2054; before it, a
+# chosen rigor's profile outranks the derived Tier.
 # Off-default/off-profile resolutions — including a role tier a pin or a
 # derived Tier leaves below the implementer — are disclosed in the PR body,
 # never corrected. Merge-base rule: when the change under review
@@ -112,7 +114,7 @@ reviewer_tier     = "economy"
 integrator_tier   = "economy"
 tier_escalation   = false
 effort            = "medium"
-description       = "Rigor: one quick adversarial glance, economy elsewhere — near-zero-risk changes"
+description       = "Rigor: one quick adversarial glance, economy reviewer — near-zero-risk changes"
 
 [rigor.light]
 rounds            = "light"
@@ -124,7 +126,7 @@ reviewer_tier     = "standard"
 integrator_tier   = "economy"
 tier_escalation   = false
 effort            = "medium"
-description       = "Rigor: light rounds, frontier orchestrator/challenger, economy implementer"
+description       = "Rigor: light rounds, frontier orchestrator/challenger, standard reviewer"
 
 [rigor.standard]
 rounds            = "standard"
@@ -136,7 +138,7 @@ reviewer_tier     = "standard"
 integrator_tier   = "economy"
 tier_escalation   = true
 effort            = "high"
-description       = "Rigor: standard rounds and breadth, frontier challenger, standard implementer — the default"
+description       = "Rigor: standard rounds and breadth, frontier challenger, standard reviewer — the default"
 
 [rigor.thorough]
 rounds            = "thorough"
@@ -160,7 +162,7 @@ reviewer_tier     = "frontier"
 integrator_tier   = "economy"
 tier_escalation   = true
 effort            = "high"
-description       = "Rigor: deep rounds, apex orchestrator/challenger, frontier implementer/reviewer"
+description       = "Rigor: deep rounds, apex orchestrator/challenger, frontier reviewer"
 
 [rigor.forensic]
 rounds            = "forensic"
@@ -172,7 +174,7 @@ reviewer_tier     = "apex"
 integrator_tier   = "standard"
 tier_escalation   = true
 effort            = "xhigh"
-description       = "Rigor: maximum scrutiny at every role — irreversible failure modes, security, data paths"
+description       = "Rigor: maximum scrutiny, apex challenger/reviewer — irreversible failures, security, data paths"
 
 # A [rigor.<level>.convergence] table may replace `converged`, `diverging`,
 # or both with a full composed expression, but only when the replacement is
@@ -203,6 +205,7 @@ description       = "Rigor: maximum scrutiny at every role — irreversible fail
 # table below sets 1. A spent budget is a ceiling on work and never a
 # verdict: a gate that last ran red or indeterminate stays red. The key requires
 # harmon-devkit v0.84.0 or later (older policy readers silently ignore it).
+# See [gates].after_red_full_gate for fix pushes.
 # A fully-disabled custom policy (all caps 0) remains schema-valid for repos
 # that want zero AI review at a level; no shipped level uses one.
 
@@ -340,6 +343,15 @@ docs_only_paths = ["docs/**", "specs/**", "*.md"]   # (allowlist)
 # absent (the shipped default) = unbounded. Requires harmon-devkit v0.84.0 or
 # later (older policy readers silently ignore it).
 # max_concurrent_full_gates = 1
+# After a red full gate with no budget left, "ask" (default) stops and asks
+# the operator. "lighter-gate" permits a fix under the conditions in AGENTS.md.
+# The vendored policy reader does not read or check this key yet; agents read it here.
+# The schema accepts only these two values. Where nothing checks the file,
+# any other value counts as "ask".
+# Once the budget is spent, an indeterminate full gate (a hang, a killed run
+# or a run with no exit line) stops the lane under either setting.
+# With budget left, the lane may run the full gate again.
+# after_red_full_gate = "ask"
 
 # ── Review guidelines — what every reviewer is told, from one file ──────────
 # Names the canonical reviewer instructions: review priorities, the P0–P3
