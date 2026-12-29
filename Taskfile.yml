@@ -121,6 +121,7 @@ tasks:
       - task: test:status
       - task: test:gh-scopes
       - task: test:related-repos
+      - task: test:agent-access
       - task: test:setup-remote
       - task: test:reconcile-toolchain
       - task: test:meta-install
@@ -953,6 +954,11 @@ tasks:
     cmds:
       - ./scripts/test-bootstrap-related-repos.sh
 
+  test:agent-access:
+    desc: Unit-test the agent access sync for related repos (temporary fixtures, no network)
+    cmds:
+      - ./scripts/test-sync-agent-access.sh
+
   test:setup-remote:
     desc: Unit-test task setup:remote — idempotency, the lefthook shim, sibling clone/fetch cases, and the SessionStart wrapper (stubbed tools, no network)
     cmds:
@@ -1294,11 +1300,13 @@ tasks:
   # review's base revision), each at its policy-resolved model and effort
   # (harmon-devkit#942). The per-finder targets below run one finder directly.
   review:
+    interactive: true
     desc: "Verification review by the review stage's finders (task review -- [--finder <slug>]... [--focus <text>] [--rigor <level>|--policy <file>] [--base <ref>|--uncommitted])"
     cmds:
       - ./ai/skills/universal/dev-flow-support/assets/stage-review.sh review {{.CLI_ARGS}}
 
   challenge:
+    interactive: true
     desc: "Adversarial review by the challenge stage's finders (task challenge -- [--finder <slug>]... [--focus <text>] [--rigor <level>|--policy <file>] [--base <ref>|--uncommitted])"
     cmds:
       - ./ai/skills/universal/dev-flow-support/assets/stage-review.sh challenge {{.CLI_ARGS}}
@@ -1332,12 +1340,18 @@ tasks:
       - ./ai/skills/universal/groom/assets/groom.sh {{.CLI_ARGS}}
 
   review:codex:
-    desc: "Codex verification review (usage: task review:codex -- [--base <ref>|--uncommitted] [focus text])"
+    desc: "Codex verification review (usage: task review:codex -- [--finder <slug>] [--policy <file>] [--base <ref>|--uncommitted] [focus text])"
+    # Opt out of global `output: group`: a review runs for minutes, and grouping
+    # would hold back its progress until it ends.
+    interactive: true
     cmds:
       - ./scripts/codex-review.sh review {{.CLI_ARGS}}
 
   challenge:codex:
-    desc: "Codex adversarial review (usage: task challenge:codex -- [--base <ref>|--uncommitted] [focus text])"
+    desc: "Codex adversarial review (usage: task challenge:codex -- [--finder <slug>] [--policy <file>] [--base <ref>|--uncommitted] [focus text])"
+    # Opt out of global `output: group`: a review runs for minutes, and grouping
+    # would hold back its progress until it ends.
+    interactive: true
     cmds:
       - ./scripts/codex-review.sh challenge {{.CLI_ARGS}}
 
@@ -1687,6 +1701,11 @@ tasks:
     interactive: true
     cmds:
       - ./scripts/status.sh env
+
+  sync:agent-access:
+    desc: Give the coding agents read and write access to the repos in .devcontainer/related-repos.txt
+    cmds:
+      - ./scripts/sync-agent-access.sh
 
   devcontainer:rebuild:
     desc: Recreate a devcontainer on the host (default dev; pass dev, bot, or agent)

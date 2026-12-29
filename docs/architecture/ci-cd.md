@@ -106,14 +106,17 @@ scheduling only.
   label trigger and no open/assign trigger; the retired `claude-plan`,
   `claude-implement`, and `claude-review` labels are gone, because a label or an
   assignment carries no actor the allowlist can check on every path. Each run
-  applies `claim:claude` to the target once the sender gate passes and removes it
-  in an `always()` cleanup step, which covers the failure, step-timeout and
-  cancellation paths. It is not a guarantee: a release whose DELETE fails leaves
-  the marker in place and turns the job **red** on purpose (a masked failure
-  would be permanent, since the next run reads the surviving claim and refuses),
+  applies `claim:claude` to an unclaimed target once the sender gate passes and
+  removes it in an `always()` cleanup step, which covers the failure,
+  step-timeout and cancellation paths. On a target that already carries a
+  `claim:*` or `agent:*` label, `claude-plan` and `claude-implement` refuse to
+  start; `claude-review` only reads and comments, so it runs and leaves that
+  label as it is. The cleanup is not a guarantee: a release whose DELETE fails
+  leaves the marker in place and turns the job **red** on purpose (a masked
+  failure would be permanent, since no later run removes a claim it did not add),
   and runner loss, a force-cancel, or the job cap firing can strand the label
-  with no cleanup at all. A stranded `claim:claude` blocks further mentions on
-  that target until someone removes it by hand.
+  with no cleanup at all. A stranded `claim:claude` blocks further `plan` and
+  `implement` mentions on that target until someone removes it by hand.
 - `snyk-scheduled.yml` — optional weekly Snyk Code + Open
   Source second-opinion scans. It has schedule/manual triggers only, consumes no
   PR checks, and is not part of branch protection. See
@@ -211,11 +214,14 @@ logic is `scripts/report-failed-runs.sh`, tested offline by
   from the `code_owner` answer, not from `CODEOWNERS`; change `MENTION` in the
   workflow to reach somebody else.
 - **Not reported:** a failure of the report itself, which only the Actions tab
-  shows; a run that GitHub ends as `cancelled`, which a job that hits its
+  shows; a failure that a later run of the same workflow has repaired before the
+  report starts; a run that GitHub ends as `cancelled`, which a job that hits its
   `timeout-minutes` may be; and some runs of an invalid workflow file, which
   GitHub files under no workflow name.
 - **Cost:** one short job for each finished run of a watched workflow on the
   default branch, which a private repository pays as at least one minute.
+- **Messages outside GitHub:** none here. The Copier answers `notification_channel`
+  (Slack, Telegram or Discord) and `use_pushover` (paid, for emergencies) add them.
 - **Labels:** the report sets none, so the classification reconciler adds
   `needs-triage` to the issue as to any other. Leave it there.
 

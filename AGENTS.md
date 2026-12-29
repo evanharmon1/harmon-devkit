@@ -306,23 +306,30 @@ Binding on every stage, skill, and harness, whatever rigor resolved:
   `[gates]` names them (`verify` for a code push, `check` for a docs-only one,
   `security:secrets` always, `security` before the draft PR); the `pre-push`
   hook runs what it can, otherwise run them yourself. `task ci` stays on demand.
-  When the resolved `[rounds.*].full_gate_runs` budget is spent and the issue's
-  last full gate run concluded **green**, a fix commit the agent pushes itself
-  may pass the lighter gate instead — `[gates].round_docs`, targeted tests for
-  the touched files, then `[gates].secret_scan`, on a clean tree — but only
-  where `[gates].round_docs` names a different target than `[gates].round_code`
-  and the PR's required CI will run the full gate on that exact head, and with
-  a PR-body disclosure naming the commit the last full gate ran on and what
-  changed since.
-  Once the budget is spent, every other code push keeps the full round gate or
-  stops and asks the operator: for
-  example a PR whose required gate jobs are skipped (an untrusted fork PR), a
-  push carrying a base merge (the catch-up rule below), or a push through the
-  review stage's round-push broker (`review/assets/push-fix-round.sh`), which
-  runs `[gates].round_code` on every code diff because it does not read
-  `full_gate_runs`, unless an attributable operator instruction for the run says
-  how that fix is pushed. A spent budget after a red or indeterminate full gate
-  is a blocker; a lighter gate never clears it.
+  Once the issue's `[rounds.*].full_gate_runs` budget is spent, an agent
+  pushing its own fix may use the lighter gate if the last full gate was green.
+  On a clean tree run `[gates].round_docs`, targeted tests for the touched
+  files, then `[gates].secret_scan`. This requires distinct `round_docs` and
+  `round_code` targets, no base merge, and required PR CI that will run the
+  full gate on that exact head. Name the last full gate's commit and what
+  changed since in the PR body.
+  After a red full gate with no budget left, `[gates].after_red_full_gate`
+  defaults to `ask` (stop and ask the operator). With `lighter-gate`, the agent
+  may use the lighter gate under the same conditions only after identifying
+  and fixing the cause and naming the red run, its commit and what changed
+  since in the PR body. The full gate stays red until required CI runs it.
+  Under `lighter-gate`, that does not hold the lane: the stages up to the
+  draft PR go on as after a green full gate, and later fixes the agent pushes
+  itself use the same lighter gate. The handoff check still requires that CI
+  green on the exact head.
+  The operator may override either way for one run. Disclose this in the PR
+  body as an off-default resolution. Vendored stage skills and push tools that
+  still stop after a red full gate follow this setting only once they read it.
+  Once the budget is spent, an indeterminate full gate (a hang, a killed run
+  or a run with no exit line) stops the lane under either setting.
+  With budget left, the lane may run the full gate again.
+  Other code pushes with no budget left, including those through the review
+  stage's push broker, require the full gate or must stop and ask the operator.
   A head move GitHub makes at your request (the catch-up below) authors no
   bytes; the handoff check's CI condition on the new head governs it instead.
 - **Catch a behind PR up on the server, at the gate.** When the base merges
@@ -636,7 +643,7 @@ never 🏁 converged.
 
 **Rigor and strategy are resolved from `.devflow.toml`, not restated here.**
 Rigor selects a `[rigor.<level>]` profile, which points to a `[rounds.*]`
-policy and `[breadth.*]` envelope and supplies all five role-tier choices.
+policy and `[breadth.*]` envelope and supplies a profile tier for each of the five roles.
 Strategy selects a `[strategy.*]` topology. Resolve explicit operator input,
 then trusted issue labels, then `default_rigor` / `default_strategy`;
 use the reader's built-in fallback only when the policy file is absent. Read
@@ -670,12 +677,10 @@ The selected `[rounds.*]` table supplies independent `challenge`, `review`,
 wall-clock ceiling, and an optional `full_gate_runs` ceiling (integer `1..100`;
 absent = unbounded). `[gates]` supplies the round/pre-PR target names,
 `docs_only_paths`, and an optional slate-wide `max_concurrent_full_gates`
-ceiling (integer `1..100`; absent = unbounded). Both gate-budget keys govern
-how often and how concurrently the full definition-of-done gate
-(`[gates].round_code`) runs: they are policy ceilings followed by the
-orchestrator and agents, governed by the merge-base rule, and never a verdict —
-a full gate that last ran red or indeterminate stays red, and required CI checks
-on the PR remain authoritative. Challenge and review bound confidence passes;
+ceiling (integer `1..100`; absent = unbounded). The merge-base rule governs
+both limits and `[gates].after_red_full_gate`, which controls whether a fix
+may proceed after a failure. A red full gate stays red. Required CI checks
+on the PR remain authoritative. Challenge and review bound confidence passes.
 `integration` bounds current-head Codex review cycles; `remediation` bounds
 integration-stage fix pushes. A zero cap disables only the work it names,
 never a deterministic gate, security scan, branch rule, or human approval.
@@ -714,13 +719,16 @@ the same caveat applies: carry needs the vendored assets at harmon-devkit
 **Role tiers refine the resolved rigor level; they never replace it.** Each
 `[rigor.<level>]` profile carries `orchestrator_tier`, `implementer_tier`,
 `challenger_tier`, `reviewer_tier`, and `integrator_tier`; `[role.*]` supplies
-the role's baseline tier and ordered family/harness preferences. Only an
-unqualified operator tier instruction targets the implementer;
-`tier:<role>:<value>` targets exactly one role. An unqualified `tier:<value>`
-label is not a role override — it is the issue's stored Tier (a cache of the
-derived Tier, or, with `tier:pinned`, the pinned Tier). Resolve conflicts on
-`tier_order`, disclose every off-profile choice, and never silently change
-model family or vendor.
+the role's baseline tier and ordered family/harness preferences. An
+unqualified operator tier instruction targets the implementer, and
+`tier:<role>:<value>` targets one of those five roles. An unqualified
+`tier:<value>` label is not a role override: it is the issue's stored Tier, a
+cache of the derived Tier, or the pinned Tier when `tier:pinned` is also
+present. The implementer tier is the first of: an operator tier instruction, the
+pinned Tier, a `tier:implementer:*` label, the derived Tier, the resolved rigor
+profile's tier. Choosing a rigor never displaces the derived Tier, except in a
+vendored reader from before harmon-devkit#2054. Resolve role-label conflicts on `tier_order`, disclose every
+off-profile choice, and never silently change model family or vendor.
 
 **When the change under review edits `.devflow.toml`, `agent-registry.json`,
 or the policy reader itself**, resolve every parameter from the merge-base

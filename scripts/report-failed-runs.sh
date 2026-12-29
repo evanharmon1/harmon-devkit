@@ -24,12 +24,20 @@
 # a comment notifies people, so a comment is written when a series starts to
 # fail and when the last one has recovered, never for a repeat.
 #
+# At the same two moments it hands a short plain text to the next step of the
+# workflow, as the step outputs `message` and `urgent`. They are written last, so
+# there is no message about something that the issue does not show. `urgent` is
+# true when a workflow that has just started to fail is marked in the watched
+# list, with `# urgent` behind its name.
+#
 # Usage: report-failed-runs.sh            read the state and write the issue
 #        report-failed-runs.sh --watched  print the watched workflow names
+#        report-failed-runs.sh --urgent   print those that are marked as urgent
 #
 # Environment: GH_TOKEN (issues: write, actions: read), GITHUB_REPOSITORY,
 # GITHUB_SERVER_URL, DEFAULT_BRANCH, MENTION (a user or org/team, without the
-# @), RUN_ID (the run that triggered this one), RETRY_PAUSE (seconds, default 5).
+# @), RUN_ID (the run that triggered this one), RETRY_PAUSE (seconds, default 5),
+# GITHUB_OUTPUT (without it there are no outputs).
 #
 # Names, branches and titles from the API are data: they reach jq as values and
 # are rendered inside code spans. Must stay portable to bash 3.2 and BSD tools.
@@ -43,27 +51,37 @@ die() {
     exit 1
 }
 
-# The `workflows:` list of the reporting workflow is the only watched list.
+# watched [urgent] — the `workflows:` list of the reporting workflow is the only
+# watched list; "urgent" leaves out the names without the mark.
 watched() {
-    awk '
+    awk -v only="${1:-}" '
         /^[[:space:]]*(#|$)/ { next }
         /^    workflows:[[:space:]]*$/ { on = 1; next }
         on && /^[[:space:]]+- / {
             sub(/^[[:space:]]+- +/, "")
+            entry = $0
             if (sub(/^"/, "")) sub(/"[[:space:]]*(#.*)?$/, "")
             else if (sub(/^\047/, "")) sub(/\047[[:space:]]*(#.*)?$/, "")
             else { sub(/[[:space:]]+#.*$/, ""); sub(/[[:space:]]+$/, "") }
-            print
+            # What stands behind the name, and behind its closing quote.
+            comment = substr(entry, length($0) + 1 + (entry ~ /^["\047]/ ? 2 : 0))
+            if (only == "" || comment ~ /^[[:space:]]+# urgent[[:space:]]*$/) print
             next
         }
         on { exit }
     ' "$workflow_file"
 }
 
-if [ "${1:-}" = --watched ]; then
+case "${1:-}" in
+--watched)
     watched
     exit 0
-fi
+    ;;
+--urgent)
+    watched urgent
+    exit 0
+    ;;
+esac
 
 for required in GITHUB_REPOSITORY GITHUB_SERVER_URL DEFAULT_BRANCH MENTION RUN_ID; do
     [ -n "${!required:-}" ] || die "$required is required"
@@ -94,6 +112,7 @@ run_check='(.id | type) == "number" and (.workflow_id | type) == "number"
 # ── Read ─────────────────────────────────────────────────────────────
 
 watched >"$work/names"
+watched urgent >"$work/urgent"
 [ -s "$work/names" ] || die "$workflow_file lists no watched workflow"
 read_json "$work/event" ".[0] | $run_check" "repos/$repo/actions/runs/$RUN_ID"
 read_json "$work/workflows" 'all(.[]; (.workflows | type) == "array")' \
@@ -167,6 +186,7 @@ read_json "$work/issues" 'all(.[]; type == "array")' \
 # reads as no records.
 jq -n --slurpfile pages "$work/issues" --slurpfile results "$work/results" \
     --slurpfile counted "$work/counted" --rawfile names "$work/names" \
+    --rawfile urgent "$work/urgent" --arg repo "$repo" \
     --arg mention "$MENTION" --arg branch "$DEFAULT_BRANCH" \
     --arg base "$GITHUB_SERVER_URL/$repo" --arg source "$workflow_file" '
     "<!-- harmon:failed-runs -->" as $marker
@@ -183,6 +203,18 @@ jq -n --slurpfile pages "$work/issues" --slurpfile results "$work/results" \
         + "[run \(.run)](\($base)/actions/runs/\(.run))"
         + (if .state == "failing" then " at commit [\(.sha[0:12] | code)](\($base)/commit/\(.sha))\n  - failed jobs: \(.jobs)" else "" end);
     def lines: map(line + "\n") | join("");
+    # The short text for a chat: names in one line each and cut, at most three
+    # jobs and five series. The rest is in the issue.
+    def plain: gsub("[\\p{C}\\p{Zl}\\p{Zp}]+"; " ") | .[0:60] | if test("[^ ]") then . else "?" end;
+    def some($max; $separator): (.[0:$max] | join($separator))
+        + (if length > $max then "\($separator)and \(length - $max) more" else "" end);
+    def short_jobs:
+        if . == [] then "none (the run failed before a job could)"
+        else map((.name | plain) + (if .conclusion == "failure" then "" else " (\(.conclusion))" end)) | some(3; ", ")
+        end;
+    def short: "\(.name | plain) (\(.series)): \($base)/actions/runs/\(.run)"
+        + (if .state == "failing" then "\nFailed jobs: \(.short_jobs)" else "" end);
+    def text($title): {title: "\($repo): \($title)", lines: (map(short) | some(5; "\n"))};
     def section($heading): if . == [] then "" else "\n## \($heading)\n\n" + lines end;
 
     ([$pages[][]
@@ -193,14 +225,15 @@ jq -n --slurpfile pages "$work/issues" --slurpfile results "$work/results" \
     | ([$old | match("<!-- harmon:failed-runs:state ([A-Za-z0-9+/=]+) -->").captures[0].string][0] // ""
         | try (@base64d | fromjson | with_entries(select(.value | valid))) catch {}) as $records
     | ([$results[] as $result | $counted[0][] | select(.run == $result.run)
-        | {key, value: ($result + {sha, jobs: ($result.jobs | job_list)})}] | from_entries) as $now
+        | {key, value: ($result + {sha, jobs: ($result.jobs | job_list), short_jobs: ($result.jobs | short_jobs)})}] | from_entries) as $now
     | [$names | split("\n")[] | select(. != "") as $name | ("push", "scheduled") as $series
         | "\($name) (\($series))" as $key | $records[$key] as $was
         | (if $now[$key] == null or ($was != null and (($now[$key] | [.run, .attempt]) < [$was.run, $was.attempt]
                 or ($was.state == "passing" and $now[$key].state == "passing")))
             then $was else $now[$key] end)
         | select(.state == "failing" or $was != null)
-        | . + {key: $key, name: $name, series: $series, new: ($was.state != "failing")}] as $series
+        | . + {key: $key, name: $name, series: $series, new: ($was.state != "failing"),
+            urgent: ($urgent | split("\n") | index([$name]) != null)}] as $series
     | ($series | map(select(.state == "failing"))) as $failing
     | ($series | map(select(.state == "passing"))) as $recovered
     | ($series | map({key, value: (if .state == "failing" then {state, run, attempt, sha, jobs} else {state, run, attempt} end)})
@@ -220,7 +253,12 @@ jq -n --slurpfile pages "$work/issues" --slurpfile results "$work/results" \
         update: {body: $body},
         close: {state: "closed", state_reason: "completed", body: $body},
         started: {body: "@\($mention): started to fail on \($branch | code):\n\n\($new | lines)"},
-        finished: {body: "@\($mention): nothing that is watched fails on \($branch | code) any more.\n\n\($recovered | lines)"}
+        finished: {body: "@\($mention): nothing that is watched fails on \($branch | code) any more.\n\n\($recovered | lines)"},
+        # The urgent ones first, so that a cut takes away the others.
+        message: (if $new != [] then $new | sort_by(.urgent | not) | text("started to fail on \($branch | plain)")
+            elif $issue != null and $failing == [] then $recovered | text("nothing that is watched fails on \($branch | plain) any more")
+            else null end),
+        urgent: any($new[]; .urgent)
     }
 ' >"$work/plan" || die "could not work out the state; nothing was changed"
 
@@ -229,7 +267,18 @@ jq -n --slurpfile pages "$work/issues" --slurpfile results "$work/results" \
 # send METHOD PATH KEY — the plan's KEY object is the request body.
 send() {
     jq -c ".$3" "$work/plan" >"$work/payload"
-    gh api --method "$1" "$2" --input "$work/payload" >/dev/null || die "could not write the rolling issue ($1 $2)"
+    gh api --method "$1" "$2" --input "$work/payload" >"$work/answer" || die "could not write the rolling issue ($1 $2)"
+}
+
+# hand_over — the message for the next step. It has several lines and holds names
+# from outside, so its end is marked by a word that nobody can know before.
+hand_over() {
+    [ -n "${GITHUB_OUTPUT:-}" ] && [ "$(jq -r '.message != null' "$work/plan")" = true ] || return 0
+    local delimiter
+    delimiter="end-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+    jq -r --arg issue "$GITHUB_SERVER_URL/$repo/issues${number:+/$number}" --arg delimiter "$delimiter" '
+        "urgent=\(.urgent)", "message<<\($delimiter)", .message.title, "Details: \($issue)", .message.lines, $delimiter
+    ' "$work/plan" >>"$GITHUB_OUTPUT"
 }
 
 number="$(jq -r '.number // ""' "$work/plan")"
@@ -238,6 +287,7 @@ if [ -z "$number" ] && [ "$failing" -eq 0 ]; then
     echo "Nothing that is watched is failing."
 elif [ -z "$number" ]; then
     send POST "repos/$repo/issues" create
+    number="$(jq -r '.number | numbers' "$work/answer" 2>/dev/null || true)"
     echo "Opened the rolling issue: $failing failing."
 elif [ "$failing" -eq 0 ]; then
     # Close first: a lost all-clear is better than one that outlives its truth.
@@ -255,3 +305,4 @@ else
     fi
     echo "#$number is current: $failing failing."
 fi
+hand_over

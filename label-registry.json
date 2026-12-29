@@ -559,22 +559,22 @@
       "readers": "agents, when entering the Dev Loop",
       "lifecycle": "durable",
       "lifecycle_note": "set when the default rigor is wrong for the change; survives the work",
-      "trust_note": "provisioned; **read by agents** \u2014 selects a rounds policy, five role tiers, and a breadth envelope; arms nothing",
+      "trust_note": "provisioned; **read by agents** \u2014 selects a rounds policy, a profile tier for each of the five roles, and a breadth envelope; arms nothing",
       "exclusive": false,
       "provision": true,
       "color": "D4C5F9",
       "values": [
         {
           "value": "cursory",
-          "description": "Rigor: one quick adversarial glance, economy elsewhere \u2014 near-zero-risk changes"
+          "description": "Rigor: one quick adversarial glance, economy reviewer \u2014 near-zero-risk changes"
         },
         {
           "value": "light",
-          "description": "Rigor: light rounds, frontier orchestrator/challenger, economy implementer"
+          "description": "Rigor: light rounds, frontier orchestrator/challenger, standard reviewer"
         },
         {
           "value": "standard",
-          "description": "Rigor: standard rounds and breadth, frontier challenger, standard implementer \u2014 the default"
+          "description": "Rigor: standard rounds and breadth, frontier challenger, standard reviewer \u2014 the default"
         },
         {
           "value": "thorough",
@@ -582,11 +582,11 @@
         },
         {
           "value": "deep",
-          "description": "Rigor: deep rounds, apex orchestrator/challenger, frontier implementer/reviewer"
+          "description": "Rigor: deep rounds, apex orchestrator/challenger, frontier reviewer"
         },
         {
           "value": "forensic",
-          "description": "Rigor: maximum scrutiny at every role \u2014 irreversible failure modes, security, data paths"
+          "description": "Rigor: maximum scrutiny, apex challenger/reviewer \u2014 irreversible failures, security, data paths"
         }
       ]
     },
@@ -602,7 +602,7 @@
         "tool:github-actions"
       ],
       "writer_note": "agents, in the write that sets Risk or Complexity, and the GitHub Actions reconciler; humans may set one, and pin it with `tier:pinned`",
-      "readers": "humans and agents \u2014 readers recompute the derived Tier from Risk \u00d7 Complexity, so the label is a cache (a stale value is ignored); with `tier:pinned` and trusted provenance, the label is the pinned Tier, which sets the implementer; models are classified in `agent-registry.json` (ADR 0006/0007)",
+      "readers": "humans and agents \u2014 readers recompute the derived Tier from Risk \u00d7 Complexity, so the label is a cache (a stale value is ignored); with `tier:pinned` and trusted provenance, the label is the pinned Tier, an input to the implementer tier; models are classified in `agent-registry.json` (ADR 0006/0007)",
       "lifecycle": "durable",
       "lifecycle_note": "a materialized cache \u2014 rewritten whenever Risk or Complexity changes and by the scheduled reconciler (daily on personal-account repositories, monthly on organization ones), recomputed by readers when absent; never rewritten while `tier:pinned` is present",
       "trust_note": "provisioned; **read by agents** \u2014 a pin outranks the derived Tier and both rank below an operator instruction; resolved against `.devflow.toml`'s `tier_order`; arms nothing",

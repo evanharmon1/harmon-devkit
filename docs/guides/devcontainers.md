@@ -1365,25 +1365,39 @@ checkout.
 When a sibling does not appear after a start or a scope refresh, read the logs:
 `$HOME/.related-repos-bootstrap.log` holds the clone job (from container start
 and from `task setup:gh-scopes`) and `$HOME/.related-repos-fetch.log` the fetch job.
+A newly generated repository lists `evanharmon1/harmon-init` (its template
+source) and `evanharmon1/harmon-devkit` (the source of its shared skills) by
+default; delete either line if you do not need it, but keep the file, because
+the next `copier update` creates a deleted file again.
 The list is preserved across `copier update` (an empty list is a no-op).
 
-To let Claude read and search the cloned siblings, add them to
-`.claude/settings.json` in **two** places — `permissions.additionalDirectories`
-(Claude's own Read/Grep/Glob tools) and `sandbox.filesystem.allowRead` (the Bash
-sandbox):
+To give the coding agents access to the cloned siblings, run
+`task sync:agent-access` after changing the list and commit the result. For each
+listed repository it adds what is missing to:
 
-```json
-{
-  "permissions": {
-    "additionalDirectories": ["../sibling-repo"]
-  },
-  "sandbox": {
-    "filesystem": {
-      "allowRead": ["../sibling-repo"]
-    }
-  }
-}
-```
+| Agent       | File                              | Setting                                       |
+| ----------- | --------------------------------- | --------------------------------------------- |
+| Claude Code | `.claude/settings.json`           | `permissions.additionalDirectories`           |
+| Gemini CLI  | `.gemini/settings.json`           | `context.includeDirectories`                  |
+| Codex CLI   | the project's Codex `config.toml` | `writable_roots` in `sandbox_workspace_write` |
+
+Each gets three relative paths: the sibling clone seen from the main checkout
+(`../<name>`), from a `.worktrees/<lane>` worktree (`../../../<name>`), and from
+a worktree of a project nested two folders below the folder that holds the clone
+(`../../../../../<name>`). Codex resolves its paths from the folder that holds
+its `config.toml`, so each of them has one more `../`. Claude Code needs no
+`sandbox` entry: an additional directory is also writable from its Bash sandbox.
+
+Access goes by folder name. A folder at any of those three places that has a
+listed repository's name gets it, whatever repository it holds.
+
+This gives agents **write** access to those clones, so review the diff like any
+other permission change. The task only adds entries: when you drop a repository
+from the list, remove its entries by hand. Claude Code agents are not allowed to
+edit `.claude/settings.json`, so a person runs the task. Generating a repository
+runs it once for the default list. `copier update` never runs it, so in an
+existing repository run it once after the update that brings the task, then
+review the diff and commit it.
 
 ## See also
 

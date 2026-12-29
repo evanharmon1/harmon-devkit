@@ -57,7 +57,8 @@
             "secret_scan": { "type": "string" },
             "pre_pr": { "type": "string" },
             "docs_only_paths": { "$ref": "#/$defs/strings" },
-            "max_concurrent_full_gates": { "type": "integer", "minimum": 1, "maximum": 100 }
+            "max_concurrent_full_gates": { "type": "integer", "minimum": 1, "maximum": 100 },
+            "after_red_full_gate": { "type": "string", "enum": ["ask", "lighter-gate"] }
           }
         },
         "session_defaults": { "$ref": "#/$defs/session_defaults" },
