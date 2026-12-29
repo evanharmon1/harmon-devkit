@@ -1303,7 +1303,7 @@ assert_streams_live() {
     local dir="${test_tmp}/stream-${name//:/-}" pid rc streamed=0 still_running=0 wait_i=0 out
     local gate="${dir}/release" log="${dir}/out.log"
     echo "==> ${name} streams output live without a TTY or outer group wrapper"
-    mkdir -p "${dir}/scripts"
+    mkdir -p "${dir}/${script%/*}"
     cp Taskfile.yml "${dir}/Taskfile.yml"
     if [ -d taskfiles ]; then
         cp -R taskfiles "${dir}/taskfiles"
@@ -1360,6 +1360,8 @@ if [ -e scripts/codex-review.sh ]; then
     # The unsuffixed tasks run DevKit’s multi-finder stage dispatcher.
     # The flags the dev-flow skills pass must reach the script too.
     for t in review challenge; do
+        assert_streams_live "$t" ai/skills/universal/dev-flow-support/assets/stage-review.sh "$t --base main --finder codex-x --policy p.json" \
+            --base main --finder codex-x --policy p.json
         assert_streams_live "$t:codex" scripts/codex-review.sh "$t --base main --finder codex-x --policy p.json" \
             --base main --finder codex-x --policy p.json
     done

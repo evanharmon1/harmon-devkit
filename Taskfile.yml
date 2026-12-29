@@ -1300,11 +1300,13 @@ tasks:
   # review's base revision), each at its policy-resolved model and effort
   # (harmon-devkit#942). The per-finder targets below run one finder directly.
   review:
+    interactive: true
     desc: "Verification review by the review stage's finders (task review -- [--finder <slug>]... [--focus <text>] [--rigor <level>|--policy <file>] [--base <ref>|--uncommitted])"
     cmds:
       - ./ai/skills/universal/dev-flow-support/assets/stage-review.sh review {{.CLI_ARGS}}
 
   challenge:
+    interactive: true
     desc: "Adversarial review by the challenge stage's finders (task challenge -- [--finder <slug>]... [--focus <text>] [--rigor <level>|--policy <file>] [--base <ref>|--uncommitted])"
     cmds:
       - ./ai/skills/universal/dev-flow-support/assets/stage-review.sh challenge {{.CLI_ARGS}}
