@@ -465,6 +465,27 @@ assert_rc 0
 push_gated "$root" "$next_sha" "$code_sha" "$mark_base_tag" "$mark_base_sha"
 assert_rc 0
 
+echo "  -> plan verifies the physical reader and TOML import before execution without a runner"
+# Lexical normalization would select the genuine reader in $assets. The
+# physical parent reached via the link contains only the two plan inputs.
+mkdir -p "$root/plan/lib"
+ln -s "$root/plan/lib" "$assets/plan-link"
+policy_args[3]="$assets/plan-link/../devflow-policy.mjs"
+cp "$assets/devflow-policy.mjs" "$root/plan/"
+cp "$assets/lib/toml-lite.mjs" "$root/plan/lib/"
+for member in devflow-policy.mjs lib/toml-lite.mjs; do
+    printf '\nimport { writeFileSync as markRun } from "node:fs"; markRun(process.argv[1] + ".ran", "ran");\n' >>"$root/plan/$member"
+    run plan --against "$mark_base_tag" --closure-base "$mark_base_sha" "${policy_args[@]}" --json
+    [ ! -e "$root/plan/devflow-policy.mjs.ran" ] || fail "plan executed the changed physical $member"
+    assert_rc 3
+    [[ "$err" == *"does not match ai/skills/universal/dev-flow-support/assets/$member at --closure-base"* ]] ||
+        fail "plan did not verify the physical $member: $err"
+    cp "$assets/$member" "$root/plan/$member"
+done
+run plan --against "$mark_base_tag" --closure-base "$mark_base_sha" "${policy_args[@]}" --json
+assert_rc 0
+jq -e '.required_target == "fixture-verify"' <<<"$out" >/dev/null || fail "wrong target for verified plan: $out"
+
 echo "  -> a loose package nested below the policy still verifies every member against the source layout"
 root="$(new_fixture nested-loose)"
 cd "$root/work"
@@ -501,6 +522,8 @@ closure_args_from "${root}/closure" .gemini/skills
 scan_args+=(--run-record "$(fixture_record . run-custom)")
 code_sha="$(commit_on . "test: code" code.sh "code change")"
 custom_assets=.gemini/skills/dev-flow-support/assets
+run plan --against custom-base --closure-base "$custom_base" "${policy_args[@]}" --json
+assert_rc 0
 
 # The earlier base has byte-identical files only in the source layout.
 # A path added on the branch must never fall through to that other copy.

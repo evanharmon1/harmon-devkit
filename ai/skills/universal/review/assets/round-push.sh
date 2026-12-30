@@ -180,6 +180,9 @@ plan re-derives the diff class between the merge base of --against and
 caller knows which `task <target>` to run before minting a gate token. It
 names the gate of the diff class and does not look at the full-gate budget. It
 touches no marker, scanner, or remote and never pushes.
+Both plan and push verify the physical reader and its lib/toml-lite.mjs
+import against the same installation at --closure-base before running Node.
+Only push needs the gate runner.
 
 --registry and one of --task-targets/--taskfile-dir are not bash-enforced
 as usage errors, but omitting either leaves devflow-policy.mjs's own
@@ -722,6 +725,11 @@ resolved_json=
 resolve_policy() {
     local out rc=0 args=(resolve --policy "$policy" --json)
 
+    devflow_policy_script="$(physical_entrypoint "$devflow_policy_script" devflow-policy.mjs)" ||
+        refuse "cannot resolve --devflow-policy-script as devflow-policy.mjs"
+    resolve_policy_canonical
+    verify_policy_closure
+
     [ -z "$rigor" ] || args+=(--rigor "$rigor")
     [ -z "$strategy" ] || args+=(--strategy "$strategy")
     [ -z "$registry" ] || args+=(--registry "$registry")
@@ -894,17 +902,15 @@ verify_scanner_closure() {
     verify_closure_gitleaksignore
 }
 
-# Verifies the policy reader and the gate runner (harmon-devkit#2541) with what
-# they import: a branch may not supply the program that admits and counts its
-# own gate. Node resolves an import relative to the importing file, so each file
-# is checked against the directory at --closure-base that the canonical path
-# resolved to, and the runner has to sit beside the reader. push runs this twice
-# too: before any of them runs, and again before the runner's second look,
-# because a gate has run the branch's code in between.
-verify_runner_closure() {
+# Both modes load the reader and its relative TOML import. Only push loads
+# the sibling runner and its ledger. Recheck the same pinned paths before
+# the runner's second look because the gate has run branch code in between.
+verify_policy_closure() {
     local dir=${devflow_policy_script%/*} canonical=${devflow_policy_canonical%/*}
     verify_closure_member "$devflow_policy_script" "$devflow_policy_canonical"
     verify_closure_member "${dir}/lib/toml-lite.mjs" "${canonical}/lib/toml-lite.mjs"
+    [ "$mode" = plan ] && return 0
+
     verify_closure_member "$gate_runner_script" "${canonical}/gate-runner.mjs"
     verify_closure_member "${dir}/lib/gate-ledger.mjs" "${canonical}/lib/gate-ledger.mjs"
     [ "${gate_runner_script%/*}" = "$dir" ] ||
@@ -1156,8 +1162,6 @@ if [ "$mode" = plan ]; then
     trap 'rm -f "$paths_file" "$patterns_file"' EXIT
     changed_paths "$target" >"$paths_file"
 
-    devflow_policy_script="$(physical_entrypoint "$devflow_policy_script" devflow-policy.mjs)" ||
-        refuse "cannot resolve --devflow-policy-script as devflow-policy.mjs"
     resolve_policy
     jq -r '.gates.docs_only_paths[]' <<<"$resolved_json" >"$patterns_file"
     diff_class="$(classify_diff "$patterns_file" "$paths_file")"
@@ -1279,12 +1283,8 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/round-push.XXXXXX")"
 trap 'rm -rf "$work" || true' EXIT # a cleanup that fails is no failed push
 verify_scanner_closure
 verify_closure_member "$policy" ".devflow.toml"
-devflow_policy_script="$(physical_entrypoint "$devflow_policy_script" devflow-policy.mjs)" ||
-    refuse "cannot resolve --devflow-policy-script as devflow-policy.mjs"
 gate_runner_script="$(physical_entrypoint "$gate_runner_script" gate-runner.mjs)" ||
     refuse "cannot resolve --gate-runner-script as gate-runner.mjs"
-resolve_policy_canonical
-verify_runner_closure
 [ -z "$registry" ] || verify_closure_member "$registry" "agent-registry.json"
 
 # Recompute the diff class and required target ourselves — never trust a
@@ -1531,7 +1531,7 @@ fi
 # it runs before the destination check below: after that check only git runs, so
 # nothing that a gate could have changed can still redirect the push.
 if [ -n "$light_evidence" ]; then
-    verify_runner_closure
+    verify_policy_closure
     attempts_now="$(node "$gate_runner_script" status --record "$run_record" --json)" ||
         refuse "the full gate attempts of this run could not be read again after the lighter gate"
     [ "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts_now")" = "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts")" ] ||
