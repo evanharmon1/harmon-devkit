@@ -340,38 +340,100 @@ fi
 echo "==> only lane worktrees take leases and only completed removal returns them"
 (
     mkdir -p "$fixture/.agents/skills"
+    helper="$fixture/.agents/skills/orchestrate/assets/provision-lane.mjs"
+    older="$test_tmp/old-orchestrate"
+    mkdir -p "$older/assets"
+    printf 'require("fs").writeFileSync("%s", "called")\n' "$test_tmp/called" >"$older/assets/provision-lane.mjs"
+    ln -s "$older" "$fixture/.agents/skills/orchestrate"
+    if new unsupported --lane >"$test_tmp/preflight" 2>&1; then fail "older helper accepted --lane"; fi
+    if grep -q 'Preparing worktree' "$test_tmp/preflight"; then fail "checked prerequisites after checkout"; fi
+    refute_exists "$test_tmp/called" "called an older helper with a lease command"
+    unlink "$fixture/.agents/skills/orchestrate"
     ln -s "$repo/ai/skills/universal/orchestrate" "$fixture/.agents/skills/orchestrate"
+    lease_count() { find "$DEVFLOW_GATE_DIR" -name 'lane-*.json' | wc -l; }
     new ordinary >/dev/null
-    refute_exists "$DEVFLOW_GATE_DIR/lanes" "an ordinary worktree claimed a lease"
+    [ "$(lease_count)" -eq 0 ] || fail "an ordinary worktree claimed a lease"
     output="$(new leased --lane)"
     tree="$fixture/.worktrees/leased"
     admin="$(record_admin_dir_probe "$fixture" "$tree")"
-    helper="$fixture/.agents/skills/orchestrate/assets/provision-lane.mjs"
-    env_file="$(node "$helper" lease "$tree")"
-    case "$output" in *"$env_file"*) : ;; *) fail "worktree:new did not hand off the environment" ;; esac
-    [ -f "$env_file" ] && [ "${env_file%/*}" = "$admin" ] || fail "lane environment missing from worktree metadata"
+    launcher="$(node "$helper" lease "$tree")"
+    case "$output" in *"$launcher"*) : ;; *) fail "worktree:new did not hand off the launcher" ;; esac
     [ -z "$(git -C "$tree" status --porcelain)" ] || fail "lease dirtied checkout"
-    lease_count() { find "$DEVFLOW_GATE_DIR/lanes" -name '*.json' | wc -l; }
     [ "$(lease_count)" -eq 1 ] || fail "reprovisioning took a second lease"
     rm_wt ordinary >/dev/null
     printf 'keep\n' >"$tree/notes"
     if rm_wt leased >/dev/null 2>&1; then fail "removed dirty lane"; fi
-    [ "$(lease_count)" -eq 1 ] && [ -f "$env_file" ] || fail "refusal or unrelated removal dropped a lease"
+    [ "$(lease_count)" -eq 1 ] || fail "refusal or unrelated removal dropped a lease"
+
+    # A provisioner publishing under the admin lock excludes even forced
+    # removal. A launched command must hold that same lock until it exits.
+    (
+        exec 7<"$admin"
+        flock -n 7 || fail "could not model lease publication"
+        if rm_wt leased --force >/dev/null 2>&1; then fail "teardown raced publication"; fi
+    )
+    result=0
+    (cd "$tree" && bash -c "$launcher"' flock -n -E 42 "$1" true' _ "$admin") || result=$?
+    [ "$result" -eq 42 ] || fail "launcher lost the lifecycle lock or command status"
+    [ -d "$tree" ] && [ "$(lease_count)" -eq 1 ] || fail "contended teardown released the lease"
+
     new neighbor --lane >/dev/null
     neighbor="$fixture/.worktrees/neighbor"
-    neighbor_env="$(node "$helper" lease "$neighbor")"
+    neighbor_admin="$(record_admin_dir_probe "$fixture" "$neighbor")"
     [ "$(lease_count)" -eq 2 ] || fail "second lane did not take a separate lease"
     rm_wt leased --force >/dev/null
-    [ "$(lease_count)" -eq 1 ] && [ -f "$neighbor_env" ] || fail "teardown did not release exactly one lane"
-    refute_exists "$env_file" "teardown leaked the lane environment"
-    # Losing a checkout can leave its Git administrative directory intact.
-    rm -rf "$neighbor"
+    [ "$(lease_count)" -eq 1 ] || fail "teardown did not release exactly one lane"
+    # Neither a damaged gitlink nor an unmounted locked checkout proves death.
+    mv "$neighbor/.git" "$test_tmp/gitlink"
+    new probe --lane >/dev/null
+    [ "$(lease_count)" -eq 2 ] || fail "lost lease for a surviving checkout directory"
+    rm_wt probe >/dev/null
+    mv "$test_tmp/gitlink" "$neighbor/.git"
+    git -C "$fixture" worktree lock "$neighbor"
+    mv "$neighbor" "$test_tmp/unmounted"
+    new locked-probe --lane >/dev/null
+    [ "$(lease_count)" -eq 2 ] || fail "lost lease for a locked worktree"
+    rm_wt locked-probe >/dev/null
+    git -C "$fixture" worktree unlock "$neighbor"
     new successor --lane >/dev/null
     [ "$(lease_count)" -eq 1 ] || fail "a stale Git record held a lease"
+    [ -z "$(find "$neighbor_admin" -name 'dev-flow*' -print -quit)" ] || fail "lease debris blocks stale Git cleanup"
     rm_wt neighbor >/dev/null
     [ "$(lease_count)" -eq 1 ] || fail "late stale cleanup took the new owner's lease"
     rm_wt successor >/dev/null
     [ "$(lease_count)" -eq 0 ] || fail "teardown leaked the lease"
+
+    add_help="$(git -C "$fixture" worktree add -h 2>&1 || true)"
+    if grep -q 'relative-paths' <<<"$add_help"; then
+        git -C "$fixture" worktree add -q --relative-paths -b rel "$fixture/.worktrees/rel"
+        node "$helper" lease "$fixture/.worktrees/rel" >/dev/null
+        rm_wt rel >/dev/null
+        [ "$(lease_count)" -eq 0 ] || fail "relative gitdir backlink leaked its lease"
+    fi
+    new aliased --lane >/dev/null
+    ln -s "$fixture" "$test_tmp/repo-link"
+    git -C "$fixture" worktree remove "$fixture/.worktrees/aliased"
+    (cd "$fixture" && node "$helper" release "$test_tmp/repo-link/.git/worktrees/aliased")
+    [ "$(lease_count)" -eq 0 ] || fail "symlinked parent prevented release"
+
+    new no-node --lane >/dev/null
+    (
+        # A minimal PATH supplies the removal tools without a Node runtime.
+        tools="$test_tmp/no-node"
+        mkdir "$tools"
+        for tool in bash git ps awk sed head grep id flock hostname cat dirname rm mkdir tr date find rmdir cksum; do
+            ln -s "$(command -v "$tool")" "$tools/$tool"
+        done
+        PATH="$tools"
+        if command -v node >/dev/null; then fail "node is still on the masked PATH"; fi
+        rm_wt no-node >/dev/null
+    )
+    new legacy --lane >/dev/null
+    [ "$(lease_count)" -eq 1 ] || fail "a removal without Node permanently stranded a slot"
+    unlink "$fixture/.agents/skills/orchestrate"
+    ln -s "$older" "$fixture/.agents/skills/orchestrate"
+    rm_wt legacy >/dev/null
+    refute_exists "$test_tmp/called" "called an older helper after removing the checkout"
     unlink "$fixture/.agents/skills/orchestrate"
 )
 

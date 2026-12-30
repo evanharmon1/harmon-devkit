@@ -70,7 +70,12 @@ record_admin_dir() {
     [ -d "$admin_common/worktrees" ] || return 1
     for admin_candidate in "$admin_common"/worktrees/*; do
         [ -f "$admin_candidate/gitdir" ] || continue
-        if [ "$(cat "$admin_candidate/gitdir" 2>/dev/null || true)" = "$1/.git" ]; then
+        backlink="$(cat "$admin_candidate/gitdir" 2>/dev/null)" || continue
+        case "$backlink" in
+        /*) ;;
+        *) backlink="$(realpath -m "$admin_candidate/$backlink" 2>/dev/null)" || continue ;;
+        esac
+        if [ "$backlink" = "$1/.git" ]; then
             printf '%s\n' "$admin_candidate"
             return 0
         fi
@@ -424,13 +429,16 @@ if [ "$nested_found" -eq 1 ]; then
     die "remove those first (task worktree:rm -- <name> for each) — they are separate worktrees, not this one's contents, and --force does not override this"
 fi
 
-# Remember only whether this record carries a lane environment. Never source
-# it, and keep the lease through every refusal and failed removal.
-leased=0
-if [ "$tree_is_registered" -eq 1 ] && lease_admin="$(record_admin_dir "$tree")"; then
-    for marker in "$lease_admin"/dev-flow-lane-*.env; do
-        if [ -f "$marker" ]; then leased=1; fi
-    done
+# Provisioning and commands lock the same Git admin directory. Take the
+# lock even before a marker exists: publication may still be in progress.
+# Keep the descriptor open through Git removal and scoped lease cleanup.
+lease_admin=""
+if [ "$tree_is_registered" -eq 1 ]; then
+    lease_admin="$(record_admin_dir "$tree" || true)"
+    if [ -n "$lease_admin" ] && command -v flock >/dev/null; then
+        exec 8<"$lease_admin" || die "cannot open worktree record for locking"
+        flock -n 8 || die "lane is provisioning or running a command — retry removal later"
+    fi
 fi
 
 if [ "$tree_exists" -eq 0 ]; then
@@ -887,13 +895,17 @@ if [ -d "$tree" ]; then
     fi
 fi
 
-if [ "$leased" -eq 1 ]; then
-    # Older or foreign clones may lack the helper. The next allocation also
-    # reclaims absent worktrees in the original machine directory.
-    for skills in .agents/skills .claude/skills ai/skills/universal; do
-        helper="$main_root/$skills/orchestrate/assets/provision-lane.mjs"
-        [ -f "$helper" ] || continue
-        node "$helper" release "$lease_admin" || die "worktree removed but lease cleanup failed"
+# Only compatible helpers may release. A foreign or older installation can
+# leave this to reclamation at the next allocation in the original pool.
+if [ -n "$lease_admin" ] && command -v node >/dev/null && command -v flock >/dev/null; then
+    for marker in "${lease_admin%/worktrees/*}"/dev-flow-lease-*.json; do
+        [ -f "$marker" ] || continue
+        for skills in .agents/skills .claude/skills ai/skills/universal; do
+            helper="$main_root/$skills/orchestrate/assets/provision-lane.mjs"
+            [ -f "$helper" ] && grep -Fxq '// dev-flow lane lease protocol v2' "$helper" || continue
+            node "$helper" release "$lease_admin" || echo "worktree:rm: removed checkout; lane lease cleanup deferred" >&2
+            break
+        done
         break
     done
 fi
