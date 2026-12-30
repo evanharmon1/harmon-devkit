@@ -2734,6 +2734,40 @@ jq -e '.actions[0].state == "cancelled" and .actions[0].cancellation.observation
     "$owner_state" >/dev/null || fail 'refused owner gate left a reserved push'
 grep -q 'retry refused' "$test_tmp/owner-refused.log" || fail 'refused owner push omitted absent reconciliation'
 
+echo "  -> the installed owner command verifies its lease before reservation, without a prefix"
+(
+    owner_fixture leased
+    lease_tool="$owner_tools/orchestrate/assets/provision-lane.mjs"
+    ln -s "$asset_dir/../../orchestrate/assets/provision-lane.mjs" "$lease_tool"
+    # A branch copy must never be invoked for discovery, even from a package.
+    mkdir -p ai/skills/universal/orchestrate/assets package
+    branch_tool="$PWD/ai/skills/universal/orchestrate/assets/provision-lane.mjs"
+    printf '%s\n' '// dev-flow lane lease protocol v3' 'throw new Error("branch lease lookup")' >"$branch_tool"
+    git_q . add ai/skills/universal/orchestrate
+    cat >>Taskfile.yml <<'EOF'
+  fixture-test:
+    cmds: ['echo "$DEVFLOW_PORT_START $DEVFLOW_PORT_END $DEVFLOW_SANDBOX" >"$OWNER_GATE_MARKER"']
+EOF
+    commit_on . 'test: leased command' Taskfile.yml "$(cat Taskfile.yml)" >/dev/null
+    node "$lease_tool" lease "$PWD" >/dev/null
+    expected="$(jq -r '.environment | [.DEVFLOW_PORT_START,.DEVFLOW_PORT_END,.DEVFLOW_SANDBOX] | join(" ")' .git/dev-flow-lease-*.json)"
+    cd package
+    export DEVFLOW_PORT_START=wrong DEVFLOW_PORT_END=wrong DEVFLOW_SANDBOX=wrong
+    ln -sf "$branch_tool" "$lease_tool"
+    if owner_push branch >"$root/branch.log" 2>&1; then fail 'owner trusted a branch launcher'; fi
+    grep -q 'cannot load the lane launcher from the feature worktree' "$root/branch.log" || fail "branch lookup: $(cat "$root/branch.log")"
+    ln -sf "$asset_dir/../../orchestrate/assets/provision-lane.mjs" "$lease_tool"
+    mkdir "$test_tmp/lost"
+    if DEVFLOW_GATE_DIR="$test_tmp/lost" owner_push missing --fix-test fixture-test >"$root/missing.log" 2>&1; then
+        fail 'owner ran without its leased pool'
+    fi
+    grep -qi 'lease' "$root/missing.log" && [ ! -e "$OWNER_GATE_MARKER" ] || fail "missing lease reached the gate: $(cat "$root/missing.log")"
+    [ ! -e "$owner_state" ] || jq -e '(.actions // []) | length == 0' "$owner_state" >/dev/null || fail 'lease refusal reserved a push'
+    owner_push leased --fix-test fixture-test >"$root/leased.log" 2>&1 || fail "leased push: $(cat "$root/leased.log")"
+    [ "$(cat "$OWNER_GATE_MARKER")" = "$expected" ] || fail 'named test missed leased resources'
+    unlink "$lease_tool"
+)
+
 owner_fixture stale
 stale_head="$(commit_on "$root/work" 'test: stale owner change' code.sh 'echo stale')"
 "$monitor" reserve --state "$owner_state" --event stale --action push --expected-head "$stale_head" \

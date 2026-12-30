@@ -36,6 +36,7 @@ fail() {
     printf 'push-fix-round: %s\n' "$*" >&2
     exit 2
 }
+owner_args=("$@")
 run_id= active_state= generation= event= remote= branch= host= repo= against= scratch_dir= stale_event=
 policy_args=() transport=() gate_args=() permission=() fix_tests=()
 while [ "$#" -gt 0 ]; do
@@ -63,9 +64,28 @@ done
 for value in "$run_id" "$active_state" "$generation" "$event" "$remote" "$branch" "$host" "$repo" "$against" "$scratch_dir"; do
     [ -n "$value" ] || usage
 done
-asset_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-monitor="$asset_dir/../../orchestrate/assets/dev-flow-monitor.sh"
 root="$(git rev-parse --show-toplevel)"
+asset_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# The run owner invokes this installed script directly. Resolve only its
+# trusted sibling, never a helper found via the feature tree or its manifest.
+# The launcher sources this same transaction once under the checkout lock.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    common="$(git rev-parse --path-format=absolute --git-common-dir)"
+    admin="$(git rev-parse --absolute-git-dir)"
+    key=main
+    if [ ! "$admin" -ef "$common" ]; then key="linked-${admin##*/}"; fi
+    marker="$common/dev-flow-lease-$key.json"
+    if [ -e "$marker" ]; then
+        lease_id="$(jq -er '.id | strings | select(length > 0)' "$marker")" || fail 'invalid lane lease'
+        launcher="$asset_dir/../../orchestrate/assets/provision-lane.mjs"
+        launcher="$(node -p 'require("node:fs").realpathSync(process.argv[1])' "$launcher")" || fail 'missing installed lane launcher'
+        case "$launcher" in "$root"/*) fail 'cannot load the lane launcher from the feature worktree' ;; esac
+        [ -f "$launcher" ] && grep -Fxq '// dev-flow lane lease protocol v3' "$launcher" ||
+            fail 'the installed orchestrate skill cannot verify lane leases'
+        exec node "$launcher" run "$lease_id" -- bash -c 'source "$1" "${@:2}"' _ "$asset_dir/push-fix-round.sh" "${owner_args[@]}"
+    fi
+fi
+monitor="$asset_dir/../../orchestrate/assets/dev-flow-monitor.sh"
 cd "$root"
 [ "$(git symbolic-ref --quiet --short HEAD)" = "$branch" ] || fail 'branch mismatch'
 [ -z "$(git status --porcelain --untracked-files=all)" ] || fail 'commit changes before pushing'

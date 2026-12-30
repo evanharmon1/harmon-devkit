@@ -73,7 +73,15 @@ record_admin_dir() {
         backlink="$(cat "$admin_candidate/gitdir" 2>/dev/null)" || continue
         case "$backlink" in
         /*) ;;
-        *) backlink="$(realpath -m "$admin_candidate/$backlink" 2>/dev/null)" || continue ;;
+        *)
+            # Git writes relative paths from the admin directory. Resolve
+            # even a missing target without depending on GNU realpath -m.
+            backlink="$admin_candidate/$backlink"
+            while [[ "$backlink" == */../* ]]; do
+                parent="${backlink%%/../*}"
+                backlink="${parent%/*}/${backlink#*/../}"
+            done
+            ;;
         esac
         if [ "$backlink" = "$1/.git" ]; then
             printf '%s\n' "$admin_candidate"
@@ -434,11 +442,17 @@ fi
 # Keep the descriptor open through Git removal and scoped lease cleanup.
 lease_admin=""
 if [ "$tree_is_registered" -eq 1 ]; then
-    lease_admin="$(record_admin_dir "$tree" || true)"
-    if [ -n "$lease_admin" ] && command -v flock >/dev/null; then
-        exec 8<"$lease_admin" || die "cannot open worktree record for locking"
-        flock -n 8 || die "lane is provisioning or running a command — retry removal later"
+    if [ -f "$tree/.git" ]; then
+        lease_admin="$(git -C "$tree" rev-parse --absolute-git-dir)" || die "cannot locate worktree record"
+    else
+        lease_admin="$(record_admin_dir "$tree")" || die "cannot locate worktree record"
     fi
+    exec 8<"$lease_admin" || die "cannot open worktree record for locking"
+    if command -v flock >/dev/null; then
+        flock -n 8
+    else
+        perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or exit 1' <&8
+    fi || die "lane is provisioning or running a command, or locking unavailable — retry removal later"
 fi
 
 if [ "$tree_exists" -eq 0 ]; then
@@ -897,12 +911,12 @@ fi
 
 # Only compatible helpers may release. A foreign or older installation can
 # leave this to reclamation at the next allocation in the original pool.
-if [ -n "$lease_admin" ] && command -v node >/dev/null && command -v flock >/dev/null; then
+if [ -n "$lease_admin" ] && command -v node >/dev/null; then
     for marker in "${lease_admin%/worktrees/*}"/dev-flow-lease-*.json; do
         [ -f "$marker" ] || continue
         for skills in .agents/skills .claude/skills ai/skills/universal; do
             helper="$main_root/$skills/orchestrate/assets/provision-lane.mjs"
-            [ -f "$helper" ] && grep -Fxq '// dev-flow lane lease protocol v2' "$helper" || continue
+            [ -f "$helper" ] && grep -Fxq '// dev-flow lane lease protocol v3' "$helper" || continue
             node "$helper" release "$lease_admin" || echo "worktree:rm: removed checkout; lane lease cleanup deferred" >&2
             break
         done
