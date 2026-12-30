@@ -701,15 +701,34 @@ export function adjudicationSources(entry) {
   return entry.sources ?? [entry];
 }
 
-// Compare membership independent of receipt order. Per-source identity,
-// priority and pass coverage are checked separately by each consumer.
+// A decision can join whole automatic groups, never split one. Only the
+// orchestrator can attest that different reports describe the same defect.
+// Always derive membership and the strongest report from the supplied passes.
 export function mismatchedGroup(entries, findings) {
-  const expected = new Map(confidenceFindingGroups(findings).map((group) => [group.finding_id, group]));
+  const reports = new Map(Array.from(findings, (finding) => [finding.id, finding]));
+  const automatic = new Map();
+  for (const group of confidenceFindingGroups(reports.values())) {
+    for (const source of adjudicationSources(group)) automatic.set(source.finding_id, group);
+  }
   return entries.find((entry) => {
-    const group = expected.get(entry.finding_id);
-    const ids = new Set(adjudicationSources(entry).map((source) => source.finding_id));
-    return !group || ids.size !== adjudicationSources(group).length ||
-      adjudicationSources(group).some((source) => !ids.has(source.finding_id));
+    const sources = adjudicationSources(entry);
+    const ids = new Set(sources.map((source) => source.finding_id));
+    if (ids.size !== sources.length || !ids.has(entry.finding_id)) return true;
+    const explained = entry.match_reason !== undefined;
+    if (explained && (!entry.sources || typeof entry.match_reason !== "string" || !entry.match_reason.trim())) return true;
+    const groups = new Set(sources.map((source) => automatic.get(source.finding_id)));
+    if (groups.has(undefined)) return true; // includes a rejected slot or missing pass
+    for (const group of groups) {
+      if (adjudicationSources(group).some((source) => !ids.has(source.finding_id))) return true;
+    }
+    const best = representativeSource([...groups]);
+    if (best.finding_id !== entry.finding_id || best.reviewer_priority !== entry.reviewer_priority) return true;
+    if (groups.size === 1) return false;
+    const anchor = reports.get(entry.finding_id);
+    if (!explained || !Number.isInteger(anchor.line)) return true;
+    const members = sources.map((source) => reports.get(source.finding_id));
+    return new Set(members.map((f) => f.finder)).size !== members.length ||
+      members.some((f) => f.path !== anchor.path || f.line !== anchor.line);
   });
 }
 
@@ -2354,14 +2373,16 @@ function verifyProvenance(finding, ledger, gitContext = null) {
   };
 }
 
-// `named` and every finding of an earlier round than `currentRound` that VERIFIED
-// repeat-of links join to it, in either direction: together they are one defect.
+// Follow verified repeat links in both directions, including all sources
+// of a shared decision validated against the accepted passes at assembly.
 function findingsOfOneDefect(named, currentRound, allByStageId) {
   const repeats = (a, b) => a.fingerprintStatus === "verified" && a.verifiedFingerprint === `repeat-of:${b.id}`;
   const members = new Set([named]);
   for (const member of members) {
     for (const f of allByStageId.values()) {
-      if (f.round < currentRound && (repeats(f, member) || repeats(member, f))) members.add(f);
+      if (!(f.round < currentRound) || f.stage !== member.stage) continue;
+      const shared = member.representative && member.round === f.round && member.representative === f.representative;
+      if (shared || repeats(f, member) || repeats(member, f)) members.add(f);
     }
   }
   return [...members];

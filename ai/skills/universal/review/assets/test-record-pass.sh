@@ -990,6 +990,10 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
           for (const [i, f] of peer.payload.findings.entries()) {
             const entry = decision.adjudications[i]
             f.id = f.id.replace(sFinder, finder)
+            if (roundNum === 3) {
+              f.evidence = 'The earlier edit shifted this line beyond the tracked span.'
+              entry.match_reason = 'Both reports trace the shifted issue to the same edit at line 1268.'
+            }
             entry.sources = [
               { finding_id: entry.finding_id, finder: sFinder, reviewer_priority: f.priority },
               { finding_id: f.id, finder, reviewer_priority: f.priority },
@@ -1044,6 +1048,13 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
     const recovered = JSON.parse(proof.stdout)
     assert.deepEqual(recovered.projection.findingAttributions.map((f) => f.id).sort(),
       [finding.id, 'review-r3-copilot-verification-1'])
+    const rationale = recovered.projection.adjudication.adjudications[0].match_reason
+    assert.match(rationale, /same edit at line 1268/)
+    const redacted = runProver(shared, null, shared.h3, ['--redact-narrative'])
+    assert.equal(redacted.status, 0, redacted.stderr)
+    assert.equal(JSON.parse(redacted.stdout).projection.adjudication.adjudications[0].match_reason, '[REDACTED]')
+    assert.ok(!redacted.stdout.includes(rationale))
+    assert.equal(read(join(shared.sDir, 'adjudications/review-r3.json')).adjudications[0].match_reason, rationale)
     console.log('PASS: retained recovery verifies both findings behind a shared decision')
   }
 

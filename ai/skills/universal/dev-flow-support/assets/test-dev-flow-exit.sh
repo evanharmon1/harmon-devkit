@@ -88,7 +88,7 @@ console.log("TOML parser smoke checks OK");
 echo "== #2300: resolved breadth, disclosed shortfalls and exhausted rounds =="
 node --input-type=module - <<'NODE'
 import assert from 'node:assert/strict';
-import { confidenceFinderPlan, confidenceFindingGroups, assembleLogicalRounds, computeVerdict, evalPredicate } from './ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs';
+import { confidenceFinderPlan, confidenceFindingGroups, assembleLogicalRounds, applyVerification, computeVerdict, evalPredicate } from './ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs';
 import { readBranchPolicy, resolvePolicy, stageRounds } from './ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs';
 
 const doc = readBranchPolicy('ai/schemas/fixtures/devflow-conformance/v3/base.toml');
@@ -129,6 +129,54 @@ const head = 'a'.repeat(40);
     const legacy = replay([finder], reports.flatMap((report) => decisions([report])));
     assert.deepEqual(legacy.findings.map((f) => f.finder), [finder]);
     assert.equal(evalPredicate('no_gating_findings', {}, { currentRound: legacy }), false);
+  }
+}
+// A and B share a decision. Round 2 fixes a verified repeat of B. Round 3
+// names A on the line that fix wrote, so the repeat must reach B's fix.
+for (const mode of ['automatic', 'confirmed', 'separate']) {
+  const passes = [], documents = [];
+  const addRound = (round, evidence, targets, together) => {
+    const reports = evidence.map((text, i) => {
+      const finder = ['a', 'b'][i];
+      return { ...finding(finder, 1, text), id: `review-r${round}-${finder}-1`, provenance: 'original',
+        priority: round === 1 ? 'P2' : 'P1', fingerprint: targets[i] ? `repeat-of:${targets[i]}` : 'new' };
+    });
+    for (const finder of ['a', 'b']) {
+      const payload = { stage: 'review', round, finder, findings: reports.filter((f) => f.finder === finder) };
+      passes.push({ envelope: { head, payload }, payload });
+    }
+    const sources = reports.map(({ id, finder, priority }) => ({ finding_id: id, finder, reviewer_priority: priority }));
+    const decisions = confidenceFindingGroups(reports);
+    if (together && decisions.length > 1) {
+      decisions.splice(1);
+      Object.assign(decisions[0], { sources, match_reason: 'Both reads dereference the same missing user before the guard.' });
+    }
+    const adjudications = decisions.map((entry) => ({ ...entry, adjudicated_priority: entry.reviewer_priority,
+      disposition: round === 1 ? 'defer' : 'fix' }));
+    documents.push({ doc: { stage: 'review', round, adjudications } });
+    return reports.map((f) => f.id);
+  };
+  const claim = 'Missing null check before user.name';
+  const [a, b] = addRound(1, [claim, mode === 'automatic' ? claim : mode === 'confirmed'
+    ? 'Reading user.name throws for a null user' : 'Incorrect name encoding'], [], mode !== 'separate');
+  addRound(2, ['Unchanged read'], [b], false);
+  addRound(3, ['Read after fix'], [a], false);
+  // A future decision must never connect otherwise separate earlier claims,
+  // even when its repeat links have already been verified on a prior replay.
+  addRound(4, ['later', 'later'], [a, b], true);
+  const plan = { finders: ['a', 'b'], finder_fallbacks: [] };
+  const rounds = assembleLogicalRounds('review', passes, documents, plan, {});
+  applyVerification(rounds, []);
+  assert.ok(rounds[3].findings.every((f) => f.fingerprintStatus === 'verified'));
+  applyVerification(rounds, [{ round: 2, path: 'x', added_lines: [1], deleted_lines: [1] }]);
+  assert.equal(rounds[1].findings[0].fingerprintStatus, 'verified');
+  const currentRound = rounds[2];
+  assert.equal(currentRound.findings[0].verifiedFingerprint, mode === 'separate' ? 'new' : `repeat-of:${a}`);
+  assert.equal(evalPredicate('repeat_after_fix', {}, { currentRound }), mode !== 'separate');
+  if (mode === 'confirmed') {
+    assert.throws(() => assembleLogicalRounds('review', passes, documents, { ...plan, finders: ['a'] }, {}), /sources.*accepted/);
+    delete documents[0].doc.adjudications[0].match_reason;
+    assert.throws(() => assembleLogicalRounds('review', passes, documents, plan, {}), /sources.*accepted/);
   }
 }
 for (const stage of ['challenge', 'review']) {

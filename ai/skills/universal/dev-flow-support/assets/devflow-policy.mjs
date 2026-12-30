@@ -3270,11 +3270,12 @@ export function resolveV3(doc, opts = {}) {
   // eligible fallbacks in the governing order, outside the breadth count.
   const stages = activity ? { integration: { expected_activity: activity } } : {};
   for (const stage of CONFIDENCE_STAGES) {
+    const selected = breadth[`${stage}_selected`]?.value;
     const chain = doc.stage?.[stage]?.finder_fallbacks;
-    if (!breadth[`${stage}_selected`] || !Array.isArray(chain)) continue;
+    if (!selected || !Array.isArray(chain)) continue;
     stages[stage] = {
-      finder_fallbacks: chain.filter((id) => typeof id === "string" && id.trim() &&
-        !rejected.get(stage)?.has(id) && Object.hasOwn(opts.finderEvidence.available, id)),
+      finder_fallbacks: [...new Set(chain)].filter((id) => typeof id === "string" && id.trim() &&
+        !selected.includes(id) && !rejected.get(stage)?.has(id) && Object.hasOwn(opts.finderEvidence.available, id)),
     };
   }
   const gates = resolveV3Gates(doc, gatesPick, opts.taskTargets, { warnings, indeterminate, errors: validation.errors });

@@ -1872,6 +1872,13 @@ console.log("  ✓ v3 warns across levels, selects from the governing policy and
   assert.deepEqual(projected.cross_validation.errors, []);
   assert.deepEqual(projected.stages.challenge.finder_fallbacks, ["backup-z", "backup-a"]);
   assert.deepEqual(projected.stages.review.finder_fallbacks, ["backup-r"]);
+  const repeated = copy(policy, (d) => {
+    d.stage.challenge.finder_fallbacks = ["codex-adversarial", "backup-z", "offline", "backup-a", "backup-z"];
+    d.stage.review.finder_fallbacks = ["backup-r", "codex-verification", "backup-r"];
+  });
+  const unique = resolvePolicy(repeated, options);
+  assert.deepEqual(unique.stages, projected.stages);
+  assert.deepEqual(unique.run.breadth, projected.run.breadth);
   assert.deepEqual(projected.run.breadth.challenge_selected.value, ["codex-adversarial"]);
   assert.deepEqual(projected.run.breadth.review_selected.value, ["codex-verification"]);
   assert.deepEqual(projected.exceptions.filter((e) => e.code === "finder-shortfall").map((e) => e.stage), ["challenge", "review"]);

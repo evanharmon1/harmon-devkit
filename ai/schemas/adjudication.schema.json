@@ -75,6 +75,9 @@
           }
         }
       },
+      "allOf": [
+        { "if": { "required": ["match_reason"] }, "then": { "required": ["sources"] } }
+      ],
       "required": [
         "finding_id",
         "reviewer_priority",
@@ -88,6 +91,11 @@
         "finding_id": {
           "type": "string",
           "pattern": "^(challenge|review|integration)-r[1-9][0-9]*-[a-z0-9-]+-[1-9][0-9]*$"
+        },
+        "match_reason": {
+          "description": "The orchestrator's evidence for joining complete groups of differently worded reports about one defect at the same path and line. Required for such a join. Only a shared confidence decision can carry it.",
+          "type": "string",
+          "pattern": "\\S"
         },
         "sources": {
           "description": "For a shared confidence finding, list all matching pass findings, including the representative. Each finder occurs once. The entry's finding_id and reviewer_priority identify the strongest source (ties by finding id). Use that id for settlements and splits. Omit sources for a single finding or a legacy entry.",

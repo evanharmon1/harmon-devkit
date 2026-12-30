@@ -2051,12 +2051,12 @@ function checkAdjudicationAgainstPass(document, passes, options, errors) {
     }
   }
 
-  // Previously published documents can have one decision per raw finding.
-  // For new receipts and any grouped document, require the exact partition
-  // derived from the immutable passes, including every agreeing finder.
+  // Legacy documents can have one decision per raw finding. New receipts
+  // and grouped documents must keep each automatic match intact, even when
+  // the orchestrator joins several matches with a documented rationale.
   if (!isIntegration && (options.receipt || document.adjudications.some((entry) => entry.sources))) {
     const mismatch = mismatchedGroup(document.adjudications, passFindings.values())
-    if (mismatch) errors.push(`$adjudication.adjudications: sources of ${mismatch.finding_id} do not match the round's findings by location and substance`)
+    if (mismatch) errors.push(`$adjudication.adjudications: sources of ${mismatch.finding_id} do not match the round's findings by location and substance. Keep automatic matches together and supply match_reason to join different wording at the same path and line.`)
   }
 
   const { run: referenceRun, payload: referencePayload } = reference.data

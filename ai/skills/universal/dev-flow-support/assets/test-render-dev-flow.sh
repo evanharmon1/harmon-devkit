@@ -657,6 +657,25 @@ assert_rc 0
 assert_contains "$out" 'Finder shortfall — 2 of 3 completed (codex-cli, other).'
 assert_contains "$out" '| challenge-r1-codex-cli-1, challenge-r1-other-1 | P1, P2 | P1 |'
 [[ "$out" != *'| challenge-r1-other-1 |'* ]] || fail 'duplicate adjudication row'
+echo "==> a confirmed paraphrase keeps both sources and renders the match rationale once"
+paraphrase="$test_tmp/grouped-paraphrase"
+cp -r "$grouped" "$paraphrase"
+jq '.payload.findings[0].evidence = "Concurrent publishes can both reserve the same entry before the API call."' \
+    "$grouped/passes/challenge-r1-other.json" >"$paraphrase/passes/challenge-r1-other.json"
+run adjudication-record --record "$paraphrase"
+assert_rc 1
+assert_contains "$err" "do not match the round's findings"
+jq '.adjudications[0].match_reason = "The two publishers race between reserve | publish."' \
+    "$grouped/adjudications/challenge-r1.json" >"$paraphrase/adjudications/challenge-r1.json"
+run adjudication-record --record "$paraphrase"
+assert_rc 0
+assert_contains "$out" '| challenge-r1-codex-cli-1, challenge-r1-other-1 | P1, P2 | P1 |'
+assert_contains "$out" '(match rationale — The two publishers race between reserve \| publish.)'
+assert_not_contains "$out" '| challenge-r1-other-1 |'
+rm "$paraphrase/passes/challenge-r1-codex-cli.json"
+run adjudication-record --record "$paraphrase"
+assert_rc 1
+assert_contains "$err" "do not match the round's findings"
 echo "==> optional group evidence is scoped to the adjudicated round"
 audit="$test_tmp/grouped-audit"
 cp -r "$grouped" "$audit"

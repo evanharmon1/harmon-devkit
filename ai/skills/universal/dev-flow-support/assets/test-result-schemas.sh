@@ -1706,6 +1706,41 @@ run_context_case "a new receipt cannot adjudicate agreeing finders separately" \
     adjudication "$legacy" "do not match" --pass "$pass_a" --pass "$pass_b" "${receipt_context[@]}"
 accept_context_case "a new grouped receipt binds both immutable passes" \
     adjudication "$grouped" --pass "$pass_a" --pass "$pass_b" "${receipt_context[@]}"
+# Different words can describe the same defect. The explanation belongs to
+# the decision, never to either finder's immutable pass.
+null_a="$test_tmp/null-a.pass.json"
+null_b="$test_tmp/null-b.pass.json"
+confirmed="$test_tmp/confirmed.json"
+jq '.payload.findings[0].evidence = "Missing null check before user.name"' "$pass_a" >"$null_a"
+jq '.payload.findings[0].evidence = "Reading user.name throws for a null user"' "$pass_b" >"$null_b"
+jq '.adjudications[0].match_reason = "Both reports trace the same unguarded name read when user is null."' "$grouped" >"$confirmed"
+accept_context_case "an explained paraphrase shares one receipt" \
+    adjudication "$confirmed" --pass "$null_b" --pass "$null_a" "${receipt_context[@]}"
+run_context_case "paraphrases require the orchestrator's match rationale" \
+    adjudication "$grouped" "match_reason" --pass "$null_a" --pass "$null_b"
+jq '.adjudications[0].match_reason = "  \t\n"' "$confirmed" >"$test_tmp/blank-match.json"
+run_context_case "a blank match rationale is rejected" adjudication "$test_tmp/blank-match.json" "match_reason"
+jq 'del(.adjudications[0].sources)' "$confirmed" >"$test_tmp/single-match.json"
+run_context_case "a single finding cannot carry a match rationale" adjudication "$test_tmp/single-match.json" "missing required property sources"
+for mutation in '.path = "other.md"' '.line += 1' '.line = null'; do
+    jq ".payload.findings[0] |= ($mutation)" "$null_b" >"$test_tmp/moved.pass.json"
+    run_context_case "a rationale cannot join different locations ($mutation)" \
+        adjudication "$confirmed" "do not match" --pass "$null_a" --pass "$test_tmp/moved.pass.json"
+done
+jq '.adjudications[0].sources[1] |= (.finder = "codex-cli" | .finding_id = "challenge-r1-codex-cli-2")' "$confirmed" >"$test_tmp/same-finder.json"
+run_context_case "a rationale cannot join two reports from one finder" adjudication "$test_tmp/same-finder.json" "repeats a source finder"
+# The third report matches A automatically. It must come along when A joins B.
+jq --slurpfile a "$null_a" '.payload.finder = "third" | .payload.findings[0] |=
+    (.id = "challenge-r1-third-1" | .evidence = $a[0].payload.findings[0].evidence)' "$null_b" >"$test_tmp/third.pass.json"
+three_passes=(--pass "$null_a" --pass "$null_b" --pass "$test_tmp/third.pass.json")
+jq '.adjudications[0].sources += [{finding_id:"challenge-r1-third-1", finder:"third", reviewer_priority:"P2"}]' \
+    "$confirmed" >"$test_tmp/whole-match.json"
+accept_context_case "an explicit decision joins complete automatic groups" \
+    adjudication "$test_tmp/whole-match.json" "${three_passes[@]}" "${receipt_context[@]}"
+jq '.adjudications += [.adjudications[0] | del(.sources, .match_reason) | .finding_id = "challenge-r1-third-1" |
+    .reviewer_priority = "P2" | .adjudicated_priority = "P2"]' "$confirmed" >"$test_tmp/split-match.json"
+run_context_case "an explanation cannot split an automatic match across decisions" \
+    adjudication "$test_tmp/split-match.json" "do not match" "${three_passes[@]}" "${receipt_context[@]}"
 jq '.adjudications[0] |= (.finding_id = .sources[1].finding_id | .reviewer_priority = "P2")' \
     "$grouped" >"$test_tmp/weaker-source.json"
 run_context_case "using a weaker representative cannot hide a downgrade" \

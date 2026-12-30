@@ -185,6 +185,7 @@ export function redactPassesNarrative(passes) {
 export function redactAdjudicationEntries(entries) {
   return entries.map((entry) => ({
     ...entry,
+    ...(entry.match_reason !== undefined && { match_reason: REDACTED_NARRATIVE_PLACEHOLDER }),
     reason: REDACTED_NARRATIVE_PLACEHOLDER,
     evidence: REDACTED_NARRATIVE_PLACEHOLDER,
     override: entry.override && typeof entry.override === 'object' && !Array.isArray(entry.override)

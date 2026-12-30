@@ -1519,9 +1519,10 @@ function tableRow(row) {
   const sources = adjudicationSources(entry)
   const ids = sources.map((source) => source.finding_id).join(', ')
   const priorities = sources.map((source) => source.reviewer_priority ?? 'n/a').join(', ')
+  const match = entry.match_reason ? ` (match rationale — ${escapeCell(entry.match_reason)})` : ''
   return `| ${ids} | ${priorities} | ${adjudicated} | ${classification(
     row
-  )} | ${escapeCell(summary(row))} | ${action} | ${provenance(row)} |`
+  )} | ${escapeCell(summary(row))}${match} | ${action} | ${provenance(row)} |`
 }
 
 // Unlike adjudication-record/blocker-comment (audit trails that still carry

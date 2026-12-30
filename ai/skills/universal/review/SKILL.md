@@ -624,16 +624,22 @@ Only an `action: adjudicate` projection authorizes the orchestrator
 to correct the finding facts and write one schema-valid
 `adjudications/<stage>-r<N>.json`, containing the schema-supported priority,
 disposition, classification, reason, and evidence for every finding, validated
-against every accepted pass. Use one decision per `adjudication_groups`
-entry in the verification projection. Same path, line and evidence across
-finders match after trimming whitespace, collapsing whitespace runs and
-removing a leading severity badge. Keep different assertions separate,
-including two from the same finder. For a match copy the entire `sources`
-array (each `finding_id`, `finder` and `reviewer_priority`) and the group's
-representative ID and priority. The strongest report represents the group,
-with ties broken by ID. Adjudicate and settle that ID once. Retain each
-source in its own pass for verification and recovery. A single source keeps
-the original entry shape. Cite any verified provenance/fingerprint
+against every accepted pass. Keep each automatic match in `adjudication_groups`
+intact. The same path, line and evidence across finders match after trimming
+whitespace, collapsing whitespace runs and removing a leading severity badge.
+The orchestrator may join whole groups when the original reports describe
+the same defect in different words at the same path and line number.
+Verify the defect against the code and record a nonblank `match_reason`
+on the decision explaining the common trigger and consequence. Keep
+different defects separate even on one line. Never combine two reports
+from one finder or rewrite the evidence in a pass.
+
+For a shared decision list every source once in `sources`, copying its
+`finding_id`, `finder` and `reviewer_priority` from the original reports.
+Use the strongest source's ID and priority for the decision, breaking ties
+by the lexicographically smallest ID. Adjudicate and settle that ID once.
+For a single finding omit both `sources` and `match_reason`.
+Cite any verified provenance/fingerprint
 correction in `evidence`; keep the machine values in the verification/exit
 projection rather than adding fields the adjudication schema rejects. Only
 after that write, run the exit command again with the same engine copy, repository
