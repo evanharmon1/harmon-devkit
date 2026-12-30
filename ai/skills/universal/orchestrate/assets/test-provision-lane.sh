@@ -34,6 +34,8 @@ import { dirname, join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 
 const [assets, temporary] = process.argv.slice(2)
+process.env.DEVFLOW_GATE_DIR = join(temporary, 'gate directory')
+mkdirSync(process.env.DEVFLOW_GATE_DIR)
 // Imported CLI guards expect argv[1] to name a real path, unlike stdin's '-'.
 process.argv[1] = temporary
 const support = resolve(assets, '../../dev-flow-support/assets')
@@ -231,6 +233,46 @@ function refusal(f, pattern, file = command, args = f.args(), name = 'refusal') 
   assert.deepEqual(snapshot(f.root), before, `${name}: refusal changed durable record tree`)
   assert.ok(f.token.length > 0, 'fixture owner token must be non-empty')
   assert.ok(!result.stdout.includes(f.token) && !result.stderr.includes(f.token), 'owner token leaked')
+}
+
+function laneEnvironment(result, tree) {
+  const admin = git(tree, 'rev-parse', '--absolute-git-dir')
+  assert.equal(dirname(result.env_file), admin)
+  const env = result.environment
+  const start = Number(env.DEVFLOW_PORT_START)
+  const end = Number(env.DEVFLOW_PORT_END)
+  assert.ok(Number.isInteger(start) && Number.isInteger(end) && 1024 <= start && start < end && end <= 65535)
+  assert.match(env.DEVFLOW_SANDBOX, /^[a-z][a-z0-9-]+$/)
+  const source = '. "$1" && node -p "JSON.stringify(process.env)"'
+  const exported = JSON.parse(execFileSync('bash', ['-c', source, '_', result.env_file], { cwd: tree, env: { PATH: process.env.PATH } }))
+  const brief = readFileSync(result.brief_path, 'utf8')
+  for (const key of ['DEVFLOW_PORT_START', 'DEVFLOW_PORT_END', 'DEVFLOW_SANDBOX']) {
+    assert.equal(exported[key], env[key])
+    assert.ok(brief.includes(`export ${key}=${env[key]}`))
+  }
+  return { start, end, sandbox: env.DEVFLOW_SANDBOX }
+}
+
+// Independent plan locks, identical lane/run/branch names, one machine.
+{
+  const pair = [fixture(), fixture()]
+  const launch = (f) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [command, ...f.args()], { cwd: f.repo })
+    let stdout = '', stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.on('close', status => status === 0 ? resolve(stdout) : reject(new Error(`provision exited ${status}: ${stdout} ${stderr}`)))
+  })
+  const results = (await Promise.all(pair.map(launch))).map(text => JSON.parse(text))
+  const [a, b] = results.map((result, index) => laneEnvironment(result, pair[index].repo))
+  assert.ok(a.end < b.start || b.end < a.start)
+  assert.notEqual(a.sandbox, b.sandbox)
+  rmSync(pair[0].repo, { recursive: true })
+  const replacement = fixture()
+  assert.deepEqual(laneEnvironment(JSON.parse(node(replacement.repo, command, replacement.args())), replacement.repo), a)
+  assert.deepEqual(laneEnvironment(results[1], pair[1].repo), b)
+  console.log('PASS: concurrent clones lease disjoint environments and reclaim only a vanished lane')
 }
 
 // Every capability refusal must leave both Git worktrees and run state untouched.
@@ -1466,11 +1508,21 @@ Object.assign(badPolicy.roles.challenger, { tier: 'frontier', profile_tier: 'fro
 writeFileSync(f.policyFile, JSON.stringify(badPolicy))
 refusal(f, /does not match the lane profile/, command, mismatched)
 f.facts.claim_handoff.branch = 'wrong-branch'; f.saveFacts()
+const pool = join(process.env.DEVFLOW_GATE_DIR, 'lanes')
+const leasesBeforeFailure = snapshot(pool)
 refusal(f, /rendered lane brief failed/)
+assert.deepEqual(snapshot(pool), leasesBeforeFailure, 'invalid brief leaked a lease')
+assert.ok(!readdirSync(join(f.repo, '.git')).some(name => name.startsWith('dev-flow-lane-')))
+const preparedEnv = node(f.repo, command, ['lease', f.repo])
+const heldBeforeFailure = snapshot(pool)
+refusal(f, /rendered lane brief failed/)
+assert.deepEqual(snapshot(pool), heldBeforeFailure, 'refused retry dropped an existing lease')
 f.facts.claim_handoff.branch = f.lane.branch; f.saveFacts()
 refusal(f, /owner token does not match/, command, f.args().map((v) => v === f.token ? 'wrong-token' : v))
 refusal(f, /candidate refused by.*run.*validation/, command, f.args().map((v) => v === at ? '2026-02-30T06:00:00Z' : v))
 const first = JSON.parse(node(f.repo, command, f.args()))
+assert.equal(first.env_file, preparedEnv)
+assert.deepEqual(snapshot(pool), heldBeforeFailure, 'provisioning duplicated the worktree lease')
 assert.equal(first.generation, 1)
 assert.equal(first.record_directory, join(f.root, 'runs/run-one'))
 assert.equal(first.brief_path, join(f.root, 'slates/s/orchestrator/run-one/a1/lane-brief.md'))
@@ -1801,6 +1853,7 @@ printf prepared > ".worktrees/$lane/prepared.fixture"
     assert.deepEqual(revised.lanes.filter((entry) => !entry.repo), conductorLanes)
   }
   const result = JSON.parse(node(f.repo, command, mapped ? [...args, '--repo-root', `owner/b=${clone}`] : args))
+  laneEnvironment(result, f.facts.worktree_path)
   assert.equal(git(f.facts.worktree_path, 'rev-parse', 'HEAD'), base)
   assert.equal(git(f.facts.worktree_path, 'branch', '--show-current'), lane.branch)
   assert.equal(upstreamMerge(f.facts.worktree_path, lane.branch), '', 'a provisioned lane branch must not track the default branch')
@@ -2226,14 +2279,14 @@ review_focus = ""
     // branch from the record, the issue from the slate's plan. So it is
     // refused in the conductor's checkout, on another branch, and in the
     // lane's worktree it counts the attempt and ends green.
-    const gateLine = provBrief.split('\n').find((line) => line.startsWith("node '"))
-    assert.match(gateLine ?? '', /^node '[^']+\/dev-flow-support\/assets\/gate-runner\.mjs' run verify --record '[^']+\/runs\/[^'/]+'$/)
+    const gateLine = provBrief.split('```sh\n').map(block => block.split('\n```')[0]).find(block => block.includes('gate-runner.mjs'))
+    assert.match(gateLine?.split('\n').at(-1) ?? '', /^node '[^']+\/dev-flow-support\/assets\/gate-runner\.mjs' run verify --record '[^']+\/runs\/[^'/]+'$/)
     assert.ok(!provBrief.includes('<support-dir>/gate-runner.mjs'), 'the command of the brief has no placeholder')
     if (spawnSync('flock', ['--version']).status === 0) {
       const gate = join(temporary, 'brief-gate')
       for (const [file, text] of [['machine/proc/meminfo', 'MemTotal:       268435456 kB\nMemFree:           1 kB\nMemAvailable:   209715200 kB\n'],
         ['machine/proc/loadavg', '0.00 0.00 0.00 1/100 1\n'], ['machine/sys/devices/system/cpu/online', '0-63\n'],
-        ['bin/task', '#!/bin/sh\necho "task $*" >>"$BRIEF_GATE_CALLS"\n']]) {
+        ['bin/task', '#!/bin/sh\necho "task $*" >>"$BRIEF_GATE_CALLS"\necho "$DEVFLOW_PORT_START $DEVFLOW_PORT_END $DEVFLOW_SANDBOX" >"$BRIEF_GATE_CALLS.env"\n']]) {
         mkdirSync(dirname(join(gate, file)), { recursive: true })
         writeFileSync(join(gate, file), text)
       }
@@ -2254,6 +2307,8 @@ review_focus = ""
       assert.equal(git(f.repo, 'status', '--porcelain', '--untracked-files=all'), '', 'the lane\'s worktree is clean before its gate')
       const ran = spawnSync('bash', ['-c', gateLine], { cwd: f.repo, encoding: 'utf8', env })
       assert.equal(ran.status, 0, ran.stdout + ran.stderr)
+      const { DEVFLOW_PORT_START, DEVFLOW_PORT_END, DEVFLOW_SANDBOX } = provResult.environment
+      assert.equal(readFileSync(join(gate, 'calls.env'), 'utf8'), `${DEVFLOW_PORT_START} ${DEVFLOW_PORT_END} ${DEVFLOW_SANDBOX}\n`)
       assert.equal(readFileSync(join(gate, 'calls'), 'utf8'), 'task verify\n')
       assert.match(ran.stderr, /gate-runner: attempt 1 of verify is green: exit 0 on [0-9a-f]{40}\n$/)
       assert.ok(existsSync(join(f.repo, '.git/dev-flow-v2/gate-attempts/owner/repo/1/1.result.json')), 'the attempt is counted for the issue the plan names')
