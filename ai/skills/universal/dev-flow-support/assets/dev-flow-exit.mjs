@@ -1004,6 +1004,15 @@ function assembleLogicalRounds(stage, validPasses, adjudications, resolvedStage,
       }
     }
 
+    // Schema validation sees every receipted pass. A v2 slot check can
+    // subsequently exclude a source, even the sole representative counted
+    // by gatingFindings. Recheck shared decisions against accepted evidence.
+    const grouped = adjudication?.adjudications?.filter((entry) => entry.sources);
+    if (grouped?.length) {
+      const mismatch = mismatchedGroup(grouped, findings);
+      if (mismatch) throw new ExitIndeterminate(`${stage} round ${roundNumber}: sources of ${mismatch.finding_id} do not match the accepted finder slots`);
+    }
+
     // Raw evidence for this round, carried on the round object purely for
     // an external caller's own projection (harmon-devkit#1001: the local-
     // record harvester consumes this instead of re-deriving round assembly

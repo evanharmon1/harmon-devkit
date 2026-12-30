@@ -832,12 +832,15 @@ function buildFindingIndex(record, options = {}) {
   const entries = []
   const seenFindingIds = new Map()
   for (const { file, doc } of record.adjudications) {
-    if (doc.adjudications.some((entry) => entry.sources) && record.passes.length) {
-      const findings = record.passes
-        .filter(({ envelope: { payload } }) => payload.stage === doc.stage && payload.round === doc.round)
-        .flatMap(({ envelope: { payload } }) => payload.findings.map((finding) => ({ ...finding, finder: payload.finder })))
-      const mismatch = mismatchedGroup(doc.adjudications, findings)
-      if (mismatch) fail(`${file}: sources of ${mismatch.finding_id} do not match the round's findings by location and substance`)
+    if (doc.adjudications.some((entry) => entry.sources)) {
+      const passes = record.passes.filter(({ envelope: { payload } }) => payload.stage === doc.stage && payload.round === doc.round)
+      // Audit records can omit an entire round's passes. Even an empty
+      // findings list is evidence once a pass for this round is supplied.
+      if (passes.length) {
+        const findings = passes.flatMap(({ envelope: { payload } }) => payload.findings.map((finding) => ({ ...finding, finder: payload.finder })))
+        const mismatch = mismatchedGroup(doc.adjudications, findings)
+        if (mismatch) fail(`${file}: sources of ${mismatch.finding_id} do not match the round's findings by location and substance`)
+      }
     }
     for (const { entry, source, secondary } of sourceEntries(doc, file)) {
       const idMatch = FINDING_ID.exec(entry.finding_id)

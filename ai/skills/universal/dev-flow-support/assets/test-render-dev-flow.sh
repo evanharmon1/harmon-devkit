@@ -657,6 +657,25 @@ assert_rc 0
 assert_contains "$out" 'Finder shortfall — 2 of 3 completed (codex-cli, other).'
 assert_contains "$out" '| challenge-r1-codex-cli-1, challenge-r1-other-1 | P1, P2 | P1 |'
 [[ "$out" != *'| challenge-r1-other-1 |'* ]] || fail 'duplicate adjudication row'
+echo "==> optional group evidence is scoped to the adjudicated round"
+audit="$test_tmp/grouped-audit"
+cp -r "$grouped" "$audit"
+rm "$audit/passes/challenge-r1-other.json"
+run adjudication-record --record "$audit"
+assert_rc 1
+assert_contains "$err" "do not match the round's findings by location and substance"
+rm "$audit/passes/challenge-r1-codex-cli.json"
+run adjudication-record --record "$audit"
+assert_rc 0
+assert_contains "$out" '| challenge-r1-codex-cli-1, challenge-r1-other-1 | P1, P2 | P1 | n/a |'
+assert_contains "$out" '| review-r1-codex-cli-1 | P1 | P2 (override:'
+# A deferred action still needs its own source pass even with other rounds present.
+jq '.adjudications[0] += {disposition:"defer", adjudicated_priority:"P2", override:{reason:"fixture downgrade"}}' \
+    "$audit/adjudications/challenge-r1.json" >"$test_tmp/optional-defer.json"
+mv "$test_tmp/optional-defer.json" "$audit/adjudications/challenge-r1.json"
+run deferred-findings --record "$audit"
+assert_rc 1
+assert_contains "$err" 'challenge-r1-codex-cli-1: no matching pass supplied'
 other="$grouped/passes/challenge-r1-other.json"
 node -e 'const p=require(process.argv[1]); p.payload.findings[0].priority="P3"; require("fs").writeFileSync(process.argv[1],JSON.stringify(p))' "$other"
 run adjudication-record --record "$grouped"

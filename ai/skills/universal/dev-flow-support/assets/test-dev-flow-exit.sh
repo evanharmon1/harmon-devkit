@@ -88,7 +88,7 @@ console.log("TOML parser smoke checks OK");
 echo "== #2300: resolved breadth, disclosed shortfalls and exhausted rounds =="
 node --input-type=module - <<'NODE'
 import assert from 'node:assert/strict';
-import { confidenceFinderPlan, confidenceFindingGroups, assembleLogicalRounds, computeVerdict } from './ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs';
+import { confidenceFinderPlan, confidenceFindingGroups, assembleLogicalRounds, computeVerdict, evalPredicate } from './ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs';
 import { readBranchPolicy, resolvePolicy, stageRounds } from './ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs';
 
 const doc = readBranchPolicy('ai/schemas/fixtures/devflow-conformance/v3/base.toml');
@@ -108,16 +108,43 @@ assert.equal(confidenceFindingGroups([inputs[3], inputs[2], ...inputs.slice(0, 2
 // fixture for the independent exit computation while v3 stage entry is gated.
 const { convergence } = resolvePolicy(readBranchPolicy('ai/schemas/fixtures/exit/multi-finder-round-codex-and-copilot/policy.toml'));
 const head = 'a'.repeat(40);
+// A v2 replay can filter a schema-valid pass after adjudication validation.
+// A shared P1 must never become clean because its representative disappeared.
+{
+  const reports = ['a', 'b'].map((finder) => ({ ...finding(finder, 1, 'same defect'), priority: 'P1' }));
+  const passes = reports.map(({ finder, ...report }) => {
+    const payload = { stage: 'review', round: 1, finder, findings: [report] };
+    return { envelope: { head, payload }, payload };
+  });
+  const decisions = (findings) => confidenceFindingGroups(findings).map((entry) => ({
+    ...entry, adjudicated_priority: 'P1', disposition: 'fix',
+  }));
+  const replay = (finders, adjudications) => assembleLogicalRounds('review', passes,
+    [{ doc: { stage: 'review', round: 1, adjudications } }], { finders, finder_fallbacks: [] }, {})[0];
+  const grouped = decisions(reports);
+  assert.equal(grouped[0].finding_id, reports[0].id);
+  assert.equal(evalPredicate('no_gating_findings', {}, { currentRound: replay(['a', 'b'], grouped) }), false);
+  for (const finder of ['a', 'b']) {
+    assert.throws(() => replay([finder], grouped), /sources of review-r1-a-1.*accepted/);
+    const legacy = replay([finder], reports.flatMap((report) => decisions([report])));
+    assert.deepEqual(legacy.findings.map((f) => f.finder), [finder]);
+    assert.equal(evalPredicate('no_gating_findings', {}, { currentRound: legacy }), false);
+  }
+}
 for (const stage of ['challenge', 'review']) {
   const [own, first, second] = doc.stage[stage].finders;
-  const resolve = (available) => resolvePolicy(doc, {
+  const policy = structuredClone(doc);
+  const backup = `backup-${stage}`;
+  policy.stage[stage].finder_fallbacks = [backup];
+  const resolve = (available) => resolvePolicy(policy, {
     acceptSchemaV3: true, rigor: 'deep', finderEvidence: {
-      implementer_family: 'gpt', available: { 'codex-verification': 'gpt', 'codex-adversarial': 'gpt', ...available },
+      implementer_family: 'gpt', available: { 'codex-verification': 'gpt', 'codex-adversarial': 'gpt', [backup]: 'other', ...available },
     },
   });
   const full = resolve({ [first]: 'gemini', [second]: 'claude' });
   const plan = confidenceFinderPlan(full, stage);
   assert.deepEqual(plan.finders, [first, second]);
+  assert.deepEqual(plan.finder_fallbacks, [backup]);
   const pass = (finder) => ({ envelope: { head }, payload: { stage, round: 1, finder, findings: [] } });
   const failure = (slot) => ({ stage, round: 1, slot, head, reason: 'finder_unavailable' });
   const verdict = (slots, failed, selected = plan) => {
@@ -128,13 +155,16 @@ for (const stage of ['challenge', 'review']) {
   const both = verdict([second, first], []);
   assert.equal(both.rounds_counted, 1);
   assert.equal(both.shortfalls, undefined);
-  const substitute = pass(own);
+  const substitute = pass(backup);
   Object.assign(substitute.payload, { slot: first, substitutes_for: first });
-  const [replaced] = assembleLogicalRounds(stage, [pass(second), substitute], [],
-    { ...plan, finder_fallbacks: [own] }, {});
+  const [replaced] = assembleLogicalRounds(stage, [pass(second), substitute], [], plan, {});
   assert.equal(replaced.status, 'complete');
-  assert.deepEqual(replaced.substitutions, [{ slot: first, ran: own, round: 1 }]);
+  assert.deepEqual(replaced.substitutions, [{ slot: first, ran: backup, round: 1 }]);
   assert.equal(replaced.shortfall, undefined);
+  assert.throws(() => verdict([first, second, backup], []), /outside the resolved/);
+  const unauthorized = pass(own);
+  Object.assign(unauthorized.payload, { slot: first, substitutes_for: first });
+  assert.throws(() => assembleLogicalRounds(stage, [pass(second), unauthorized], [], plan, {}), /still pending/);
   const narrow = resolve({});
   assert.deepEqual(confidenceFinderPlan(narrow, stage).finders, [own]);
   const one = verdict([own], [], confidenceFinderPlan(narrow, stage));

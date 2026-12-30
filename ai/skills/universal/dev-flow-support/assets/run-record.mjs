@@ -46,7 +46,7 @@
 //   run-record.mjs lane-init    --slate ID --session ID --lane ID --policy FILE [--at TS]
 //   run-record.mjs receipt      --slate ID --session ID --run-id ID --pass FILE
 //                               [--codex-state FILE --codex-repo-dir DIR]
-//   run-record.mjs slot-failure --slate ID --session ID --run-id ID --stage challenge|review --round N --slot SLUG --head SHA
+//   run-record.mjs slot-failure --slate ID --session ID --run-id ID --stage challenge|review --round N --slot SLUG[,SLUG...] --head SHA
 //   run-record.mjs adjudicate   --slate ID --session ID --run-id ID --file FILE
 //   run-record.mjs ledger       --slate ID --session ID --run-id ID --stage challenge|review
 //   run-record.mjs lock acquire --slate ID --session ID [--milestone N] [--issues N,owner/repo#N,...]
@@ -2793,8 +2793,8 @@ export function lanePolicyProjection(plan, lane, policyFile) {
 //   receipt    admits one challenger/reviewer pass (see admitPass), puts it at
 //              passes/<stage>-r<round>-<slot>.json (no-clobber), and appends
 //              its {kind:"pass"} receipt.
-//   slot-failure records an exhausted primary after retries and fallbacks.
-//              Supply --stage, --round, --slot and the shared --head.
+//   slot-failure records exhausted primaries after retries and fallbacks.
+//              Without a receipt, supply all slots together in --slot.
 //   adjudicate validates one round's adjudication document against that
 //              round's receipted passes, publishes it (no-clobber) under
 //              adjudications/, and re-validates run.json with it, removing it
@@ -3832,31 +3832,40 @@ const SIDE_EFFECTS = {
   // The owner records terminal unavailability after the retry and fallback
   // attempts. A pending finder or an invalid result is never a failed slot.
   'slot-failure'(record, args, { runDir }) {
-    const { stage, slot, head } = args
+    const { stage, head } = args
+    const failed = listFlag(args, 'slot')
     const round = Number(args.round)
-    if (!CONFIDENCE_STAGES.has(stage) || !Number.isSafeInteger(round) || round < 1 || !slot || !head) {
+    if (!CONFIDENCE_STAGES.has(stage) || !Number.isSafeInteger(round) || round < 1 || !failed || !head) {
       throw new UsageError('slot-failure requires --stage challenge|review, --round, --slot and --head')
     }
+    if (new Set(failed).size !== failed.length) throw new Refusal('duplicate slot in failure list')
     guardTimestamp(record, resolveAt(undefined))
     const failures = (record.slot_failures ?? []).filter((f) => f.stage === stage && f.round === round)
-    if (failures.some((f) => f.slot === slot && f.head === head && f.reason === 'finder_unavailable')) return null
+    if (failed.every((slot) => failures.some((f) => f.slot === slot && f.head === head && f.reason === 'finder_unavailable'))) return null
     if (record.stage_transitions.at(-1).stage !== stage || replayed(() => stageClosedBy(record, stage) || offRouteDirective(record, stage))) {
       throw new Refusal(`${stage} is not open for finder work`)
     }
     const slots = resolvedSlots(record, runDir, stage)
-    if (!slots.has(slot)) throw new Refusal(`slot ${slot} is not a configured ${stage} finder`)
     const { next } = nextConfidenceRound(record, stage, adjudicatedRounds(runDir, stage), [...slots])
-    if (round !== next || failures.some((f) => f.slot === slot)) throw new Refusal('slot is not pending in the next unadjudicated round')
     const prefix = `${stage}-r${round}-`
     const passes = receiptedPassNames(record).filter((name) => name.startsWith(prefix))
-    if (passes.includes(prefix + slot)) throw new Refusal(`slot ${slot} already has a receipted pass`)
+    for (const slot of failed) {
+      if (!slots.has(slot)) throw new Refusal(`slot ${slot} is not a configured ${stage} finder`)
+      if (round !== next || failures.some((f) => f.slot === slot)) throw new Refusal('slot is not pending in the next unadjudicated round')
+      if (passes.includes(prefix + slot)) throw new Refusal(`slot ${slot} already has a receipted pass`)
+    }
+    // Until a receipt fixes the head, a partial failure would pin a pending
+    // round to a branch tip that can move before the first pass arrives.
+    if (!passes.length && failed.length !== slots.size) {
+      throw new Refusal('without a receipted pass, record all configured slots as unavailable together or wait for a pass')
+    }
     if (branchHead(runDir).head !== head || failures.some((f) => f.head && f.head !== head) ||
         passes.some((name) => readJson(join(runDir, 'passes', `${name}.json`), 'receipted pass').head !== head)) {
       throw new Refusal('slot failure must name the current head shared by the round')
     }
     record.slot_failures ??= []
-    record.slot_failures.push({ stage, round, slot, head, reason: 'finder_unavailable' })
-    return { write: true, summary: `finder unavailable for ${prefix}${slot}` }
+    for (const slot of failed) record.slot_failures.push({ stage, round, slot, head, reason: 'finder_unavailable' })
+    return { write: true, summary: `finder unavailable for ${failed.map((slot) => prefix + slot).join(', ')}` }
   },
   receipt(record, args, { runDir, canonical: runPath }) {
     if (typeof args.pass !== 'string' || args.pass === '') throw new UsageError('--pass is required')

@@ -3266,6 +3266,17 @@ export function resolveV3(doc, opts = {}) {
   };
   const breadth = resolveV3Breadth(doc, breadthPick, breadthTable, roundsTable, opts.finderEvidence,
     { warnings, exceptions, indeterminate, rejected, validation, report: opts[V3_REPORT] });
+  // Only a resolved primary selection can use runtime substitutes. Keep
+  // eligible fallbacks in the governing order, outside the breadth count.
+  const stages = activity ? { integration: { expected_activity: activity } } : {};
+  for (const stage of CONFIDENCE_STAGES) {
+    const chain = doc.stage?.[stage]?.finder_fallbacks;
+    if (!breadth[`${stage}_selected`] || !Array.isArray(chain)) continue;
+    stages[stage] = {
+      finder_fallbacks: chain.filter((id) => typeof id === "string" && id.trim() &&
+        !rejected.get(stage)?.has(id) && Object.hasOwn(opts.finderEvidence.available, id)),
+    };
+  }
   const gates = resolveV3Gates(doc, gatesPick, opts.taskTargets, { warnings, indeterminate, errors: validation.errors });
   if (opts.maxAgentRuns !== undefined) {
     checkOrchestrationValue("max_agent_runs", opts.maxAgentRuns, "operator");
@@ -3297,7 +3308,7 @@ export function resolveV3(doc, opts = {}) {
     ...(governingInputs.size ? { governing_inputs: [...governingInputs] } : {}),
     orchestration: { ...orchestration, max_concurrent_full_gates: v3MaxConcurrentEntry },
     ...batchBlocks,
-    ...(activity && { stages: { integration: { expected_activity: activity } } }),
+    ...(Object.keys(stages).length && { stages }),
     session_defaults: v3TableEntries(sessionDefaults, "default"),
     run: {
       rigor,

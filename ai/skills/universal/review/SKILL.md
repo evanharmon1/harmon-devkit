@@ -241,10 +241,14 @@ slot. No finder can fill two slots. Persist one pass receipt in `passes/` per
 completed finder. A round with three finders writes three receipts and
 spends **one** unit of the stage's rounds cap.
 
-After exhausting a slot, the owner records it with
+After the first completed pass is receipted, the owner records exhausted slots with
 `run-record.mjs slot-failure --stage <stage> --round <N> --slot <primary> --head <sha>`
-and the same slate, session, owner token and run ID as for a receipt. Wait for
-every slot to settle. Silence and pending results prove no failure. Only
+and the same slate, session, owner token and run ID as for a receipt. If no
+finder completes, wait for every slot to exhaust its retries and fallbacks,
+then record all primaries atomically in one comma-separated `--slot` value.
+If the head moves before the first receipt, start collection again on the
+new head. Never mix heads. Silence and pending results prove no failure.
+Wait for every slot to settle before verification. Only
 resolved `on_shortfall = "disclose"` permits a round with failed slots to
 proceed, and only with at least one completed pass at the shared head.
 Report the verdict's `shortfalls` alongside the resolution exceptions.

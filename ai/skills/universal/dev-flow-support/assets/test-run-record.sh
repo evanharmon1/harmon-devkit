@@ -5554,16 +5554,40 @@ ROWS
     ' "$repo/ai/schemas/fixtures/result.challenger.schema/valid/empty-findings.json" >"$tmp/ov-pass.json"
     jq -n --arg id "$ov" --arg head "$head" \
         '{schema:2,run_id:$id,stage:"challenge",round:1,reviewed_head:$head,adjudications:[]}' >"$tmp/ov-adj.json"
-    ow receipt --pass "$tmp/ov-pass.json" >/dev/null
-    # Keep the real receipt and owner binding. Change only the resolved slots
-    # in this isolated fixture, then restore the original override scenario.
-    cp "$ov_run" "$tmp/ov-one-pass.json"
+    # Exercise the writer under a resolved two-slot policy in this isolated
+    # fixture, then restore the original override scenario.
     primary="$(jq -r '.payload.finder' "$tmp/ov-pass.json")"
     jq --arg primary "$primary" '.policy_schema_version = 3 | .run.breadth = {
         challenge_selected: {value: [$primary, "other"]}, challenge_finders: {value: 2},
         on_shortfall: {value: "disclose"}
     }' "$tmp/ov-policy.json" >"$ov_dir/policy.json"
     failed_slot=(slot-failure --stage challenge --round 1 --head "$head")
+    expect_refused 'duplicate failure cannot stand for both slots' 'duplicate slot' ow "${failed_slot[@]}" --slot other,other
+    expect_refused 'unknown slot in batch' 'not a configured challenge finder' ow "${failed_slot[@]}" --slot other,extra
+    cmp -s "$ov_run" "$tmp/override-open.json" || fail 'a refused failure batch left pending evidence'
+    ow "${failed_slot[@]}" --slot "$primary,other" >/dev/null
+    ow "${failed_slot[@]}" --slot "other,$primary" >/dev/null
+    jq -e --arg head "$head" --arg primary "$primary" '
+        (.slot_failures | map(.slot)) == [$primary, "other"] and
+        all(.slot_failures[]; .head == $head and .reason == "finder_unavailable")
+    ' "$ov_run" >/dev/null || fail 'all-unavailable round was not recorded exactly once'
+    expect_refused 'retry after all finders failed' 'exhausted' ow receipt --pass "$tmp/ov-pass.json"
+    cp "$tmp/override-open.json" "$ov_run"
+    # A failure before any receipt cannot pin a still-pending round to an old head.
+    moved="$(git -C "$repo" -c user.name=t -c user.email=t@t commit-tree "$head^{tree}" -p "$head" -m 'other finder head')"
+    moved_slot=(slot-failure --stage challenge --round 1 --head "$moved")
+    git -C "$repo" update-ref "refs/heads/fixture-$ov" "$moved" "$head"
+    expect_refused 'partial failure before any receipt' 'all configured slots' ow "${moved_slot[@]}" --slot other
+    cmp -s "$ov_run" "$tmp/override-open.json" || fail 'a partial failure pinned the round'
+    git -C "$repo" update-ref "refs/heads/fixture-$ov" "$head" "$moved"
+    expect_refused 'unavailable batch on stale head' 'current head' ow "${moved_slot[@]}" --slot "$primary,other"
+    ow receipt --pass "$tmp/ov-pass.json" >/dev/null
+    cp "$ov_run" "$tmp/ov-one-pass.json"
+    git -C "$repo" update-ref "refs/heads/fixture-$ov" "$moved" "$head"
+    expect_refused 'failure cannot mix heads with receipt' 'current head' ow "${moved_slot[@]}" --slot other
+    cmp -s "$ov_run" "$tmp/ov-one-pass.json" || fail 'a refused failure changed the receipted round'
+    git -C "$repo" update-ref "refs/heads/fixture-$ov" "$head" "$moved"
+    pass 'without receipts, failures are atomic and cannot strand a pending round after a head move'
     expect_refused 'pending finder' 'no slot_failures record' ow adjudicate --file "$tmp/ov-adj.json"
     expect_refused 'failure contradicts pass' 'already has a receipted pass' ow "${failed_slot[@]}" --slot "$primary"
     expect_refused 'unselected failure' 'not a configured challenge finder' ow "${failed_slot[@]}" --slot extra
