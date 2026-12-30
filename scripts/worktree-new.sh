@@ -149,6 +149,20 @@ branch_canon="$(git check-ref-format --branch "$branch" 2>/dev/null)" ||
 main_root="$(awk '/^worktree /{print substr($0, 10); exit}' < <(git worktree list --porcelain))"
 [ -n "$main_root" ] && [ -d "$main_root" ] || die "could not resolve the main worktree root"
 
+# Reject unsupported lane setup before creating a branch or running hooks.
+if [ "$lane" -eq 1 ]; then
+    command -v node >/dev/null && command -v flock >/dev/null || die "--lane requires node and flock"
+    helper=""
+    for skills in .agents/skills .claude/skills ai/skills/universal; do
+        candidate="$main_root/$skills/orchestrate/assets/provision-lane.mjs"
+        if [ -f "$candidate" ] && grep -Fxq '// dev-flow lane lease protocol v2' "$candidate"; then
+            helper="$candidate"
+            break
+        fi
+    done
+    [ -n "$helper" ] || die "--lane requires an orchestrate skill with lane lease support"
+fi
+
 # The default base is the MAIN worktree's HEAD, not the caller's. Running this
 # from inside a feature worktree is supported, and a bare `HEAD` there would
 # stack the new branch on the caller's commits — the new tree would look
@@ -1084,14 +1098,8 @@ if [ "$run_post_checkout" -eq 1 ] && [ -x "$hooks_dir/post-checkout" ]; then
 fi
 
 if [ "$lane" -eq 1 ]; then
-    # Resolve the allocator in the main checkout, never in the new branch.
-    for skills in .agents/skills .claude/skills ai/skills/universal; do
-        helper="$main_root/$skills/orchestrate/assets/provision-lane.mjs"
-        [ ! -f "$helper" ] || break
-    done
-    [ -f "$helper" ] || die "--lane requires the orchestrate skill"
-    lane_env="$(node "$helper" lease "$tree")" || die "could not lease lane resources"
-    printf 'Lane environment: . %s\n' "$(shell_quote "$lane_env")"
+    launcher="$(node "$helper" lease "$tree")" || die "could not lease lane resources"
+    printf 'Lane command prefix: %s\n' "$launcher"
 fi
 
 echo
