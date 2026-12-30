@@ -1117,6 +1117,14 @@ function listFlag(args, flag) {
   return items
 }
 
+// Slot coverage alone calls both cases exhausted. With a completed pass and
+// a disclosed finder shortfall, the round still awaits adjudication.
+function awaitsShortfallAdjudication(record, policy, stage, round) {
+  return policy?.policy_schema_version === 3 && policy.run.breadth.on_shortfall.value === 'disclose' &&
+    receiptedPassNames(record).some((name) => name.startsWith(`${stage}-r${round}-`)) &&
+    !record.slot_failures.some((f) => f.stage === stage && f.round === round && f.reason !== 'finder_unavailable')
+}
+
 // pendingRound — the round of a confidence stage the run has entered that is
 // still being collected (nextConfidenceRound's `pending`: started by a
 // receipted pass or a recorded slot failure, neither adjudicated nor
@@ -1127,15 +1135,11 @@ function pendingRound(record, runDir, stage, adjudicated) {
   const policy = existsSync(join(runDir, 'policy.json')) ? readJson(join(runDir, 'policy.json'), 'run policy projection') : null
   const slots = policy ? [...resolvedSlots(record, runDir, stage, policy)] : []
   const { pending, exhausted } = nextConfidenceRound(record, stage, adjudicated, slots)
-  const round = pending ?? exhausted
-  if (round === undefined) return null
-  const receipted = receiptedPassNames(record).some((name) => name.startsWith(`${stage}-r${round}-`))
-  // All slots settled, including a failed one. A disclosed shortfall still
-  // owes adjudication before a directive can move past the round.
-  if (exhausted !== undefined && (!receipted || policy?.policy_schema_version !== 3 ||
-      policy.run.breadth.on_shortfall.value !== 'disclose' ||
-      record.slot_failures.some((f) => f.stage === stage && f.round === round && f.reason !== 'finder_unavailable'))) return null
-  return { round, receipted }
+  if (exhausted !== undefined) {
+    return awaitsShortfallAdjudication(record, policy, stage, exhausted) ? { round: exhausted, receipted: true } : null
+  }
+  if (pending === undefined) return null
+  return { round: pending, receipted: receiptedPassNames(record).some((name) => name.startsWith(`${stage}-r${pending}-`)) }
 }
 
 function pendingRoundText({ round, receipted }) {
@@ -3589,11 +3593,6 @@ function admitPass(record, envelope, runDir) {
   }
   const active = record.stage_transitions.at(-1)
   if (active.stage !== stage) refuse(`the run's active stage is ${active.stage}`)
-  for (const failure of record.slot_failures ?? []) {
-    if (failure.stage !== stage || failure.round !== round) continue
-    if (failure.slot === slot) refuse('the slot is already recorded as failed')
-    if (failure.head && failure.head !== reviewed) refuse('a slot failure names a different head')
-  }
   if (!slots.has(slot)) refuse(`slot ${slot} is not a configured ${stage} finder (${[...slots].join(', ') || 'none'})`)
   // The shape the exit engine counts. Whether a substitute is a configured
   // fallback depends on the governing policy, which record-pass.sh checks.
@@ -3602,8 +3601,16 @@ function admitPass(record, envelope, runDir) {
     refuse(`finder ${finder}${substituted ? ` substituting for ${substituted}` : ''} does not fill slot ${slot}; only the slot's own finder does, or another one that names the slot in substitutes_for`)
   }
   const { next, exhausted } = nextConfidenceRound(record, stage, adjudicatedRounds(runDir, stage), [...slots])
-  if (next === null) refuse(exhaustedRefusal(stage, exhausted))
-  if (round !== next) refuse(`the next unadjudicated ${stage} round is ${next}`)
+  if (next !== null && round !== next) refuse(`the next unadjudicated ${stage} round is ${next}`)
+  const failures = (record.slot_failures ?? []).filter((f) => f.stage === stage && f.round === round)
+  const failedSlot = failures.some((f) => f.slot === slot)
+  // A terminal round takes precedence over its individual slot failures.
+  // Only a late receipt for a disclosed shortfall gets the slot refusal.
+  if (next === null && !(round === exhausted && failedSlot && awaitsShortfallAdjudication(record, resolution, stage, round))) {
+    refuse(exhaustedRefusal(stage, exhausted))
+  }
+  if (failedSlot) refuse('the slot is already recorded as failed')
+  if (failures.some((f) => f.head && f.head !== reviewed)) refuse('a slot failure names a different head')
   // A round's head is fixed from its first receipt to its adjudication; a
   // round whose head moved is invalidated and re-run, never mixed
   // (harmon-devkit#1445 owns that invalidation).
