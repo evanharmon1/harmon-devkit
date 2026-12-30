@@ -1751,6 +1751,26 @@ accept_context_case "an explained paraphrase shares one receipt" \
     adjudication "$confirmed" --pass "$null_b" --pass "$null_a" "${receipt_context[@]}"
 run_context_case "paraphrases require the orchestrator's match rationale" \
     adjudication "$grouped" "match_reason" --pass "$null_a" --pass "$null_b"
+# File-level findings share an anchor only when both passes explicitly
+# supply null for the same path. The pass schemas validate each coordinate.
+file_a="$test_tmp/file-a.pass.json"
+file_b="$test_tmp/file-b.pass.json"
+jq '.payload.findings[0].line = null' "$null_a" >"$file_a"
+jq '.payload.findings[0].line = null' "$null_b" >"$file_b"
+accept_context_case "an explained file-level paraphrase shares one receipt" \
+    adjudication "$confirmed" --pass "$file_a" --pass "$file_b" "${receipt_context[@]}"
+run_context_case "file-level paraphrases still need a reason" \
+    adjudication "$grouped" "match_reason" --pass "$file_a" --pass "$file_b" "${receipt_context[@]}"
+for mutation in '.line = 1' '.path = "other.md"'; do
+    jq ".payload.findings[0] |= ($mutation)" "$file_b" >"$test_tmp/moved-file.pass.json"
+    run_context_case "a file-level anchor must match exactly ($mutation)" \
+        adjudication "$confirmed" "do not match" --pass "$file_a" --pass "$test_tmp/moved-file.pass.json" "${receipt_context[@]}"
+done
+for mutation in 'del(.line)' '.line = 0' '.line = 1.5' '.line = "null"' 'del(.path)' '.path = ""'; do
+    jq ".payload.findings[0] |= ($mutation)" "$file_b" >"$test_tmp/invalid-anchor.pass.json"
+    run_context_case "a match rationale cannot excuse an invalid pass coordinate ($mutation)" \
+        adjudication "$confirmed" "invalid-anchor.pass.json is invalid" --pass "$file_a" --pass "$test_tmp/invalid-anchor.pass.json" "${receipt_context[@]}"
+done
 jq '.adjudications[0].match_reason = "  \t\n"' "$confirmed" >"$test_tmp/blank-match.json"
 run_context_case "a blank match rationale is rejected" adjudication "$test_tmp/blank-match.json" "match_reason"
 jq '.adjudications[0].match_reason = "Not a confidence decision."' \

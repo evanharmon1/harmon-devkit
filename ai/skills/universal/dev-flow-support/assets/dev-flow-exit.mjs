@@ -735,8 +735,10 @@ export function mismatchedGroup(entries, findings) {
     if ((changed || entry.match_reason !== undefined) &&
         (typeof entry.match_reason !== "string" || !entry.match_reason.trim())) return entry;
     if (changed && members.length > 1) {
+      // Pass schemas require a positive line number or explicit null.
+      // Two file-level reports share a location only on the same path.
       const anchor = members[0];
-      if (!Number.isInteger(anchor.line) || new Set(members.map((f) => f.finder)).size !== members.length ||
+      if (new Set(members.map((f) => f.finder)).size !== members.length ||
           members.some((f) => f.path !== anchor.path || f.line !== anchor.line)) return entry;
     }
   }

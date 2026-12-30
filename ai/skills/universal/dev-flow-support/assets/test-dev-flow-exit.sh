@@ -88,7 +88,7 @@ console.log("TOML parser smoke checks OK");
 echo "== #2300: resolved breadth, disclosed shortfalls and exhausted rounds =="
 node --input-type=module - <<'NODE'
 import assert from 'node:assert/strict';
-import { confidenceFinderPlan, confidenceFindingGroups, assembleLogicalRounds, applyVerification, computeVerdict, evalPredicate } from './ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs';
+import { confidenceFinderPlan, confidenceFindingGroups, mismatchedGroup, assembleLogicalRounds, applyVerification, computeVerdict, evalPredicate } from './ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs';
 import { readBranchPolicy, resolvePolicy, stageRounds } from './ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs';
 
 const doc = readBranchPolicy('ai/schemas/fixtures/devflow-conformance/v3/base.toml');
@@ -108,6 +108,26 @@ const quoted = confidenceFindingGroups([finding('a', 1, 'Parser rejects "a b"'),
   finding('b', 1, 'Parser rejects "a  b"'), finding('c', 1, 'P2: Parser rejects "a  b"')]);
 assert.equal(quoted.length, 2);
 assert.deepEqual(quoted[1].sources.map((source) => source.finder), ['b', 'c']);
+// At file scope, three identical reports can describe two distinct defects.
+{
+  const reports = ['a', 'b', 'c'].map((finder) => ({
+    ...finding(finder, 1, 'The client has no request policy'), line: null,
+  }));
+  const [suggestion] = confidenceFindingGroups(reports);
+  assert.equal(suggestion.sources.length, 3);
+  const pair = { ...suggestion, sources: suggestion.sources.slice(0, 2),
+    match_reason: 'Both attacks show that a stalled request has no deadline.' };
+  const [single] = confidenceFindingGroups(reports.slice(2));
+  const separate = { ...single, match_reason: 'The third attack duplicates a write on retry.' };
+  assert.equal(mismatchedGroup([pair, separate], reports), undefined);
+  assert.equal(mismatchedGroup([pair, single], reports), single);
+  const unexplained = { ...pair, match_reason: '  ' };
+  assert.equal(mismatchedGroup([unexplained, separate], reports), unexplained);
+  const repeated = { ...reports[1], finder: 'a', id: 'review-r1-a-2' };
+  const duplicate = { ...pair, sources: [pair.sources[0],
+    { finding_id: repeated.id, finder: repeated.finder, reviewer_priority: repeated.priority }] };
+  assert.equal(mismatchedGroup([duplicate], [reports[0], repeated]), duplicate);
+}
 // The v3 reader supplies breadth and caps. Use an existing resolved predicate
 // fixture for the independent exit computation while v3 stage entry is gated.
 const { convergence } = resolvePolicy(readBranchPolicy('ai/schemas/fixtures/exit/multi-finder-round-codex-and-copilot/policy.toml'));

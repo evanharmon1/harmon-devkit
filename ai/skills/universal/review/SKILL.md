@@ -632,8 +632,9 @@ whitespace can change code or quoted inputs. Never rewrite pass evidence.
 Use the suggested membership or give a nonblank `match_reason` on **each**
 decision that differs, including each separated singleton. Verify the defect
 against the code. Combine reports only from distinct finders at the same
-location. To join reports across suggestions, check that their path and line
-number match exactly and explain the shared trigger and consequence.
+path. All reports in a decision must give the same positive line number
+or all must explicitly set `line: null` for a file-level finding. Explain
+the shared trigger and consequence when joining reports across suggestions.
 Separate distinct defects even when two `attack_scenarios` quote the same
 statement. For example, a missing timeout and an unsafe retry on one call
 need independent decisions. Explain the distinct failure in each decision.
