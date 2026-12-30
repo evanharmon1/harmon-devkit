@@ -343,13 +343,21 @@ echo "==> only lane worktrees take leases and only completed removal returns the
     helper="$fixture/.agents/skills/orchestrate/assets/provision-lane.mjs"
     older="$test_tmp/old-orchestrate"
     mkdir -p "$older/assets"
-    printf 'require("fs").writeFileSync("%s", "called")\n' "$test_tmp/called" >"$older/assets/provision-lane.mjs"
+    export OLD_HELPER_CALLED="$test_tmp/called"
+    printf '%s\n' 'import { writeFileSync } from "node:fs"; writeFileSync(process.env.OLD_HELPER_CALLED, "called")' >"$older/assets/provision-lane.mjs"
+    node "$older/assets/provision-lane.mjs"
+    [ -f "$OLD_HELPER_CALLED" ] || fail "legacy helper sentinel did not fire"
+    unlink "$OLD_HELPER_CALLED"
     ln -s "$older" "$fixture/.agents/skills/orchestrate"
     if new unsupported --lane >"$test_tmp/preflight" 2>&1; then fail "older helper accepted --lane"; fi
     if grep -q 'Preparing worktree' "$test_tmp/preflight"; then fail "checked prerequisites after checkout"; fi
     refute_exists "$test_tmp/called" "called an older helper with a lease command"
     unlink "$fixture/.agents/skills/orchestrate"
     ln -s "$repo/ai/skills/universal/orchestrate" "$fixture/.agents/skills/orchestrate"
+    for bad_pool in relative "$test_tmp/missing-pool" "$older/assets/provision-lane.mjs"; do
+        if DEVFLOW_GATE_DIR="$bad_pool" new invalid --lane >"$test_tmp/preflight" 2>&1; then fail "accepted invalid lane pool"; fi
+        if grep -q 'Preparing worktree' "$test_tmp/preflight"; then fail "checked gate directory after checkout"; fi
+    done
     lease_count() { find "$DEVFLOW_GATE_DIR" -name 'lane-*.json' | wc -l; }
     new ordinary >/dev/null
     [ "$(lease_count)" -eq 0 ] || fail "an ordinary worktree claimed a lease"
@@ -357,7 +365,7 @@ echo "==> only lane worktrees take leases and only completed removal returns the
     tree="$fixture/.worktrees/leased"
     admin="$(record_admin_dir_probe "$fixture" "$tree")"
     launcher="$(node "$helper" lease "$tree")"
-    case "$output" in *"$launcher"*) : ;; *) fail "worktree:new did not hand off the launcher" ;; esac
+    case "$output" in *"&& $launcher task check") : ;; *) fail "next command lacks the lease launcher" ;; esac
     [ -z "$(git -C "$tree" status --porcelain)" ] || fail "lease dirtied checkout"
     [ "$(lease_count)" -eq 1 ] || fail "reprovisioning took a second lease"
     rm_wt ordinary >/dev/null
@@ -369,11 +377,11 @@ echo "==> only lane worktrees take leases and only completed removal returns the
     # removal. A launched command must hold that same lock until it exits.
     (
         exec 7<"$admin"
-        flock -n 7 || fail "could not model lease publication"
+        perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or die $!' <&7 || fail "could not model lease publication"
         if rm_wt leased --force >/dev/null 2>&1; then fail "teardown raced publication"; fi
     )
     result=0
-    (cd "$tree" && bash -c "$launcher"' flock -n -E 42 "$1" true' _ "$admin") || result=$?
+    (cd "$tree" && bash -c "$launcher"' perl -e "$1" "$2"' _ 'open(my $fd, "<", $ARGV[0]) or die $!; exit(flock($fd, 6) ? 0 : 42)' "$admin") || result=$?
     [ "$result" -eq 42 ] || fail "launcher lost the lifecycle lock or command status"
     [ -d "$tree" ] && [ "$(lease_count)" -eq 1 ] || fail "contended teardown released the lease"
 
@@ -421,13 +429,31 @@ echo "==> only lane worktrees take leases and only completed removal returns the
         # A minimal PATH supplies the removal tools without a Node runtime.
         tools="$test_tmp/no-node"
         mkdir "$tools"
-        for tool in bash git ps awk sed head grep id flock hostname cat dirname rm mkdir tr date find rmdir cksum; do
+        for tool in bash git ps awk sed head grep id perl hostname cat dirname rm mkdir tr date find rmdir cksum; do
             ln -s "$(command -v "$tool")" "$tools/$tool"
         done
+        node_bin="$(command -v node)"
         PATH="$tools"
         if command -v node >/dev/null; then fail "node is still on the masked PATH"; fi
+        # Exercise both ends of the descriptor protocol without flock(1).
+        prefix="$("$node_bin" "$helper" lease "$fixture/.worktrees/no-node")"
+        prefix="${prefix% --}"
+        if (cd "$fixture/.worktrees/no-node" && "$node_bin" "$helper" run "${prefix##* }" -- bash scripts/worktree-rm.sh no-node --force) >"$test_tmp/held" 2>&1; then
+            fail "removal without flock ignored an active command"
+        fi
+        grep -q 'lane is provisioning' "$test_tmp/held" || fail "fallback lock check failed: $(cat "$test_tmp/held")"
         rm_wt no-node >/dev/null
     )
+    git -C "$fixture" worktree add -q "$fixture/.worktrees/no-node" no-node
+    node "$helper" lease "$fixture/.worktrees/no-node" >/dev/null
+    [ "$(lease_count)" -eq 1 ] || fail "same-name replacement retained its predecessor's slot"
+    other_pool="$test_tmp/other-pool"
+    mkdir "$other_pool"
+    DEVFLOW_GATE_DIR="$other_pool" rm_wt no-node >"$test_tmp/mismatch" 2>&1
+    grep -qi 'lease.*deferred' "$test_tmp/mismatch" || fail "wrong pool went unreported"
+    [ "$(lease_count)" -eq 1 ] || fail "wrong pool released original slot"
+    (cd "$fixture" && node "$helper" release "$fixture/.git/worktrees/no-node")
+    [ "$(lease_count)" -eq 0 ] || fail "wrong pool discarded release evidence"
     new legacy --lane >/dev/null
     [ "$(lease_count)" -eq 1 ] || fail "a removal without Node permanently stranded a slot"
     unlink "$fixture/.agents/skills/orchestrate"

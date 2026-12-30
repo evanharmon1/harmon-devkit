@@ -151,16 +151,17 @@ main_root="$(awk '/^worktree /{print substr($0, 10); exit}' < <(git worktree lis
 
 # Reject unsupported lane setup before creating a branch or running hooks.
 if [ "$lane" -eq 1 ]; then
-    command -v node >/dev/null && command -v flock >/dev/null || die "--lane requires node and flock"
+    command -v node >/dev/null || die "--lane requires node"
     helper=""
     for skills in .agents/skills .claude/skills ai/skills/universal; do
         candidate="$main_root/$skills/orchestrate/assets/provision-lane.mjs"
-        if [ -f "$candidate" ] && grep -Fxq '// dev-flow lane lease protocol v2' "$candidate"; then
+        if [ -f "$candidate" ] && grep -Fxq '// dev-flow lane lease protocol v3' "$candidate"; then
             helper="$candidate"
             break
         fi
     done
     [ -n "$helper" ] || die "--lane requires an orchestrate skill with lane lease support"
+    node "$helper" check-pool || die "--lane requires an available gate directory and file locking"
 fi
 
 # The default base is the MAIN worktree's HEAD, not the caller's. Running this
@@ -1099,10 +1100,13 @@ fi
 
 if [ "$lane" -eq 1 ]; then
     launcher="$(node "$helper" lease "$tree")" || die "could not lease lane resources"
-    printf 'Lane command prefix: %s\n' "$launcher"
 fi
 
 echo
 echo "Worktree ready: $tree"
 echo "Branch:         $branch"
-echo "Next:           cd $tree && task check"
+if [ "$lane" -eq 1 ]; then
+    printf 'Next:           cd %q && %s task check\n' "$tree" "$launcher"
+else
+    echo "Next:           cd $tree && task check"
+fi

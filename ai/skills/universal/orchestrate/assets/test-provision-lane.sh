@@ -303,6 +303,7 @@ function laneEnvironment(result, tree) {
   const leaseFor = tree => node(tree, command, ['lease', tree])
   const run = () => spawnSync('bash', ['-c', result.launcher + ' echo ran'], { cwd: f.repo, encoding: 'utf8' })
   git(f.repo, 'switch', '-qc', 'next-branch')
+  writeFileSync(join(f.repo, '.git', 'metadata-update'), 'changed')
   const count = slots().length
   assert.equal(leaseFor(f.repo), result.launcher)
   assert.equal(slots().length, count)
@@ -325,6 +326,29 @@ function laneEnvironment(result, tree) {
   console.log('PASS: branch-independent checkout, namespace isolation and verified reattachment')
 }
 
+// An ordinary retry in the wrong pool cannot erase the only proof of
+// ownership. Explicit recovery requires the lost ID and invalidates it.
+{
+  const f = fixture()
+  const launcher = node(f.repo, command, ['lease', f.repo])
+  const id = launcher.split(' ').at(-2)
+  const name = slots().find(file => JSON.parse(readFileSync(join(pool, file))).id === id)
+  const changed = join(temporary, 'changed-pool')
+  mkdirSync(changed)
+  const retry = (...args) => spawnSync(process.execPath, [command, ...args], {
+    cwd: f.repo, encoding: 'utf8', env: { ...process.env, DEVFLOW_GATE_DIR: changed },
+  })
+  assert.notEqual(retry('lease', '.').status, 0)
+  assert.equal(node(f.repo, command, ['lease', f.repo]), launcher)
+  rmSync(join(pool, name))
+  assert.notEqual(retry('recover', '.', 'wrong').status, 0)
+  const recovered = retry('recover', '.', id)
+  assert.equal(recovered.status, 0, recovered.stderr)
+  assert.notEqual(retry('run', id, '--', 'true').status, 0)
+  assert.equal(retry('run', recovered.stdout.trim().split(' ').at(-2), '--', 'true').status, 0)
+  console.log('PASS: changed pools retain the existing grant until ID-bound recovery')
+}
+
 // Race the real teardown against publication, then repeat after the
 // provisioner exits. Neither process relies on a cooperating PID stamp.
 {
@@ -341,7 +365,37 @@ function laneEnvironment(result, tree) {
   const attempted = JSON.parse(readFileSync(evidence))
   assert.equal(attempted.status, 1)
   assert.match(attempted.stderr, /lane is provisioning/)
-  laneEnvironment(JSON.parse(child.stdout), tree)
+  const result = JSON.parse(child.stdout)
+  laneEnvironment(result, tree)
+  const pkg = join(tree, 'package')
+  mkdirSync(pkg)
+  assert.equal(execFileSync('bash', ['-c', result.launcher + ' pwd -P'], { cwd: pkg, encoding: 'utf8' }).trim(), pkg)
+  // A stop sent only to the wrapper must reach the running child. Keep
+  // the child alive through cleanup and prove the wrapper waits for it.
+  const ready = join(temporary, 'running')
+  const stopped = join(temporary, 'stopped')
+  const task = spawn('bash', ['-c', 'exec ' + result.launcher + ' node -e "$1" "$2" "$3"', '_', `
+    const fs = require('node:fs')
+    process.on('SIGTERM', () => setTimeout(() => {
+      fs.writeFileSync(process.argv[2], 'done')
+      process.kill(process.pid, 'SIGINT')
+    }, 100))
+    fs.writeFileSync(process.argv[1], 'ready')
+    setTimeout(() => process.exit(99), 10000)
+  `, ready, stopped], { cwd: pkg, stdio: 'inherit' })
+  const done = new Promise(resolve => task.once('exit', (code, signal) => resolve({ code, signal })))
+  for (let i = 0; i < 250 && !existsSync(ready); i++) await new Promise(resolve => setTimeout(resolve, 20))
+  assert.ok(existsSync(ready))
+  const lookup = spawnSync(process.execPath, [command, 'lease', tree], { cwd: pkg, timeout: 3000, encoding: 'utf8' })
+  assert.equal(lookup.stdout.trim(), result.launcher, 'lookup blocked behind a running command')
+  assert.notEqual(spawnSync('bash', [join(temporary, 'worktree-rm.sh'), 'race', '--force'], { cwd: f.repo }).status, 0)
+  task.kill('SIGTERM')
+  assert.deepEqual(await done, { code: null, signal: 'SIGINT' })
+  assert.ok(existsSync(stopped))
+  // A detached descendant must not keep the lifecycle lock after exit.
+  execFileSync('bash', ['-c', result.launcher + ' sh -c "$1"', '_',
+    'sleep 5 </dev/null >/dev/null 2>&1 &'], { cwd: tree })
+  rmSync(pkg, { recursive: true })
   execFileSync('bash', [join(temporary, 'worktree-rm.sh'), 'race'], { cwd: f.repo })
   assert.ok(!existsSync(tree))
   console.log('PASS: teardown cannot remove a checkout during publication')
@@ -2099,7 +2153,7 @@ function reactivatedLane(name) {
   for (const name of ['DEVFLOW_GATE_SLOT', 'DEVFLOW_GATE_KEEP_FREE']) delete env[name]
   Object.assign(env, { DEVFLOW_GATE_PROBE_ROOT: machine, FIXTURE_LEASE_LOG: join(temporary, 'broker-lease.log') })
   for (const key of Object.keys(result.environment)) delete env[key]
-  const pushed = spawnSync('bash', ['-c', result.launcher + ' bash "$@"', '_',
+  const pushed = spawnSync('bash', [
     resolve(assets, '../../review/assets/push-fix-round.sh'), '--fix-test', 'test:lane', '--run-id', 'run-one-a2',
     '--active-state', result.active_state_path, '--generation', '1', '--event', 'catch-up-1', '--remote', 'origin',
     '--branch', f.lane.branch, '--host', 'github.com', '--repo', 'owner/repo', '--against', 'refs/remotes/origin/main',
