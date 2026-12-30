@@ -77,10 +77,52 @@ const remove = (file) => { try { unlinkSync(file); } catch { /* gone, or another
 const readText = (file) => { try { return readFileSync(file, "utf8"); } catch { return null; } };
 const readJson = (file) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } };
 
+// Read one snapshot per admission. Never look in the checkout for host settings.
+// Parse each assignment separately so even a syntax error names its key.
+function machineSettings() {
+  const file = join(homedir(), ".config", "dev-flow", "machine.toml");
+  const settings = Object.create(null);
+  let text;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return settings;
+    throw new Refusal(`cannot read ${file}: ${error.message}`);
+  }
+  for (const [index, line] of text.split("\n").entries()) {
+    if (/^\s*(?:#|$)/.test(line)) continue;
+    const key = line.trim().split(/[\s=]/, 1)[0];
+    const refuse = (why) => { throw new Refusal(`${file}:${index + 1}: ${key} ${why}`); };
+    if (Object.hasOwn(settings, key)) refuse("is repeated");
+    let entry;
+    try { entry = parseToml(line); } catch { refuse("has invalid TOML syntax"); }
+    if (!Object.hasOwn(entry, key) || Object.keys(entry).length !== 1) refuse("needs one assignment per line");
+    const value = entry[key];
+    switch (key) {
+      case "gate_dir":
+        if (typeof value !== "string" || !isAbsolute(value) || /\p{Cc}/u.test(value)) refuse("must be an absolute directory path");
+        break;
+      case "cores":
+      case "memory_mb":
+        if (!Number.isSafeInteger(value) || value < 1) refuse("must be a positive integer");
+        break;
+      case "keep_free":
+        if (typeof value !== "number" || !(value >= 0 && value < 1)) refuse("must be a share from 0 up to but not including 1");
+        break;
+      case "cost_runs":
+        if (!Number.isInteger(value) || value < 1 || value > 32) refuse("must be an integer from 1 to 32");
+        break;
+      default: refuse("is not a machine setting");
+    }
+    settings[key] = value;
+  }
+  return settings;
+}
+
 // A refused share is never replaced by the default.
-function keepFree() {
+function keepFree(settings) {
   const raw = process.env.DEVFLOW_GATE_KEEP_FREE;
-  if (raw === undefined) return 0.25;
+  if (raw === undefined) return settings.keep_free ?? 0.25;
   if (!/^(?:0(?:\.\d+)?|\.\d+)$/.test(raw)) {
     throw new Refusal(`DEVFLOW_GATE_KEEP_FREE = ${JSON.stringify(raw)} is not a share from 0 up to but not including 1`);
   }
@@ -96,7 +138,7 @@ function keepFree() {
 //   against the machine's processors, never against a quota.
 // - Cores, the ledger's capacity: the processors of this control group,
 //   lowered by its CPU quota.
-function readMachine(share) {
+function readMachine(settings, share) {
   const text = (path) => readText(join(process.env.DEVFLOW_GATE_PROBE_ROOT || "/", path)) ?? "";
   const number = (path, pattern = /^(\d+)\n?$/) => { const found = pattern.exec(text(path)); return found ? Number(found[1]) : null; };
   const cpus = (path) => { // a list such as 0-3,8-11
@@ -128,7 +170,10 @@ function readMachine(share) {
     memory_available_mb: mb(available),
     keep_free: share,
     keep_mb: keepMb,
-    capacity: { cores, memory_mb: total === null ? null : mb(total) - keepMb },
+    capacity: {
+      cores: cores === null ? null : Math.min(cores, settings.cores ?? Infinity),
+      memory_mb: total === null ? null : Math.min(mb(total) - keepMb, settings.memory_mb ?? Infinity),
+    },
     unread: [total === null ? "memory" : null, load === null ? "load" : null, processors === null ? "processors" : null].filter(Boolean),
   };
 }
@@ -164,8 +209,8 @@ function costClass(gate) {
 }
 
 const userGates = () => join(homedir(), ".local", "state", "dev-flow", "gates");
-function costRuns() {
-  const raw = process.env.DEVFLOW_GATE_COST_RUNS ?? "5";
+function costRuns(settings) {
+  const raw = process.env.DEVFLOW_GATE_COST_RUNS ?? String(settings.cost_runs ?? 5);
   if (!/^(?:[1-9]|[12]\d|3[0-2])$/.test(raw)) throw new Refusal("DEVFLOW_GATE_COST_RUNS must be an integer from 1 to 32");
   return Number(raw);
 }
@@ -336,8 +381,8 @@ function unusable(dir, make) {
 // operator named, and that works, is reserved mode. Otherwise slots are still
 // taken, in a directory of this user, so clones in one container cannot race.
 // An unread reading means no slots: the ledger has nothing to count against.
-function ledgerDirectory(machine) {
-  const named = process.env.DEVFLOW_GATE_DIR;
+function ledgerDirectory(machine, settings) {
+  const named = process.env.DEVFLOW_GATE_DIR ?? settings.gate_dir;
   const result = { mode: "best-effort", path: null, named: named !== undefined, reason: null };
   if (machine.unread.length > 0) {
     return { ...result, reason: `${machine.unread.join(" and ")} cannot be read here, so no slots are taken` };
@@ -444,8 +489,10 @@ function refusal(need, machine, ledger, first) {
   // that already uses what it reserved is counted twice then, on the safe side.
   const { memory_available_mb: available, keep_mb: keep, load1: load, processors } = machine;
   const ask = (key, size) => Math.min(need[key], size / 2);
-  if (available !== null && available - held("memory_mb") - ask("memory_mb", capacity.memory_mb) < keep) {
-    return ["memory", `${available} MB are available, held slots reserve ${held("memory_mb")} MB, the gate asks for ${ask("memory_mb", capacity.memory_mb)} MB and ${keep} MB stay free`];
+  // A smaller slot budget must never relax the live memory check.
+  const usable = machine.memory_total_mb - keep;
+  if (available !== null && available - held("memory_mb") - ask("memory_mb", usable) < keep) {
+    return ["memory", `${available} MB are available, held slots reserve ${held("memory_mb")} MB, the gate asks for ${ask("memory_mb", usable)} MB and ${keep} MB stay free`];
   }
   if (load !== null && processors !== null && Math.floor(load) + held("cores") + ask("cores", processors) > processors) {
     return ["load", `the load is ${load} on ${processors} processor(s), held slots reserve ${held("cores")} core(s) and the gate asks for ${ask("cores", processors)}`];
@@ -614,8 +661,9 @@ function runGate(gate, args, slot, env, finish = null, costs = null, callerLimit
 async function run(opts) {
   const { gate } = opts;
   if (gate === undefined || !GATE_RE.test(gate)) throw new Refusal(`${JSON.stringify(gate)} is not a Taskfile target\n${USAGE}`);
-  const share = keepFree();
-  const threshold = costRuns();
+  const settings = machineSettings();
+  const share = keepFree(settings);
+  const threshold = costRuns(settings);
   for (const signal of STOP_SIGNALS) process.on(signal, () => onStop(signal));
   const count = counted(opts);
   if (count !== null && count.gate !== gate) throw new Refusal(`--record counts the full gate of its run only (${count.gate}), not ${gate}`);
@@ -638,8 +686,8 @@ async function run(opts) {
   }
   const cost = count === null ? costClass(gate) : { class: "heavy", source: "the run's record: its full gate" };
   const estimate = CLASSES[cost.class];
-  const first = readMachine(share);
-  const dir = ledgerDirectory(first);
+  const first = readMachine(settings, share);
+  const dir = ledgerDirectory(first, settings);
   // An outer gate admitted where no slots are taken says `none`. It counts only
   // where this runner takes none either, or a left-over process could skip admission.
   if (dir.path === null && process.env.DEVFLOW_GATE_SLOT === "none") {
@@ -695,7 +743,7 @@ async function run(opts) {
     if (count !== null && JSON.stringify(checkout()) !== JSON.stringify(here)) {
       throw new Refusal(`the checkout changed while ${gate} waited: a counted gate checks the one clean commit it was called on (${here.commit}), and nothing was spent`);
     }
-    const machine = readMachine(share);
+    const machine = readMachine(settings, share);
     const decide = () => {
       // While it waits it only looks whether its attempt is still free.
       if (count?.ledger.taken(ask.attempt)) throw lost();
@@ -749,9 +797,10 @@ function issueStatus(opts) {
 }
 
 function status(opts) {
-  costRuns();
-  const machine = readMachine(keepFree());
-  const dir = ledgerDirectory(machine);
+  const settings = machineSettings();
+  costRuns(settings);
+  const machine = readMachine(settings, keepFree(settings));
+  const dir = ledgerDirectory(machine, settings);
   // null when another runner is deciding at this moment.
   const slots = dir.path === null ? { held: [], blocked: [] } : underAdmissionLock(dir.path, null, () => scan(dir.path));
   const report = { format: FORMAT, mode: dir.mode, reason: dir.reason, directory: { path: dir.path, named: dir.named }, machine, classes: CLASSES, slots };

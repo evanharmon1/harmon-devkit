@@ -442,6 +442,55 @@ workers_are() {
     [ "$(<"$STUB_DIR/workers")" = "$(printf '%s\n' "$@")" ] ||
         fail "expected workers for $*, got $(<"$STUB_DIR/workers")"
 }
+# Only the fixture HOME supplies machine settings. A checkout cannot set them.
+fresh
+machine 30000 0 32768 8
+settings="$HOME/.config/dev-flow/machine.toml"
+mkdir -p "$(dirname "$settings")"
+printf 'cores = 1\n' >"$work/machine.toml"
+baseline="$(status_json)"
+jq -e '.directory.named == false and .machine.capacity == {cores:8,memory_mb:24576}' <<<"$baseline" >/dev/null ||
+    fail "detection without host settings"
+rm "$work/machine.toml"
+cat >"$settings" <<EOF
+gate_dir = "$gates"
+cores = 2
+memory_mb = 4096
+keep_free = 0.125
+cost_runs = 3
+EOF
+status_json | jq -e --arg dir "$gates" '.mode == "reserved" and .directory.path == $dir and
+    .machine.keep_mb == 4096 and .machine.capacity == {cores:2,memory_mb:4096}' >/dev/null ||
+    fail "host settings missing from status"
+expect 0 run verify --wait-max 0
+said err "reserved mode in $gates" || fail "run ignored machine directory"
+TASK_CONCURRENCY=1 expect 0 run verify --wait-max 0
+workers_are "verify 2 2" "verify 1 1"
+machine 9000 0 32768 8
+expect 124 run verify --wait-max 0
+said err "gate asks for 8192 MB" || fail "smaller slot budget relaxed live memory check"
+mkdir "$tmp/other-gates"
+DEVFLOW_GATE_DIR="$tmp/other-gates" DEVFLOW_GATE_KEEP_FREE=0.5 status_json |
+    jq -e --arg dir "$tmp/other-gates" '.directory.path == $dir and .machine.keep_free == 0.5' >/dev/null ||
+    fail "environment did not override machine file"
+printf 'cores = 32\nmemory_mb = 65536\n' >"$settings"
+printf '100000 100000\n' >"$machine_root/sys/fs/cgroup/cpu.max"
+status_json | jq -e '.machine.capacity == {cores:1,memory_mb:24576}' >/dev/null ||
+    fail "machine file raised detected limits"
+pass "host settings apply to status and run within detected and operator limits"
+
+fresh
+for bad in 'cores = 0' 'cores = 1.5' 'cores =' 'memory_mb = "4"' 'keep_free = 1' 'cost_runs = 33' 'gate_dir = "relative"' 'max_concurrent_full_gates = 9' $'cores = 1\ncores = 2'; do
+    printf '%s\n' "$bad" >"$settings"
+    expect 125 status --json
+    said err "${bad%% *}" || fail "missing key for $bad"
+    expect 125 run check --wait-max 0
+    said err "${bad%% *}" || fail "run omitted key for $bad"
+done
+[ ! -e "$STUB_DIR/ran" ] || fail "malformed settings started a gate"
+rm "$settings"
+pass "malformed machine settings name the key before starting a gate"
+
 fresh
 machine 30000 0 32768 8
 DEVFLOW_GATE_DIR="$gates" expect 0 run check
@@ -1763,6 +1812,10 @@ for i in 1 2 3 4; do seed_cost 3751; done
 seed_cost 20 false
 cost_boundary 8192
 said measured.err "class estimate: 4 of 5 green runs" || fail "a red run counted as green"
+printf 'cost_runs = 4\n' >"$settings"
+cost_boundary 4502
+DEVFLOW_GATE_COST_RUNS=5 cost_boundary 8192
+rm "$settings"
 DEVFLOW_GATE_COST_RUNS=4 cost_boundary 4502
 seed_cost 100
 echo broken >"$history/8000000000003-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json"
