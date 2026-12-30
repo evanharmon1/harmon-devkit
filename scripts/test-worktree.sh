@@ -196,6 +196,8 @@ export PATH
 
 # ── Fixture repository ───────────────────────────────────────────────
 fixture="$test_tmp/fixture"
+export DEVFLOW_GATE_DIR="$test_tmp/gate directory"
+mkdir -p "$DEVFLOW_GATE_DIR"
 mkdir -p "$fixture/scripts"
 cp "$repo/scripts/worktree-new.sh" "$repo/scripts/worktree-rm.sh" "$repo/scripts/worktree-lock.sh" "$fixture/scripts/"
 chmod +x "$fixture/scripts/worktree-new.sh" "$fixture/scripts/worktree-rm.sh"
@@ -334,6 +336,44 @@ refute_exists "$fixture/.worktrees/scratch" "worktree-rm.sh left the directory b
 if grep -qxF "worktree $fixture/.worktrees/scratch" < <(git -C "$fixture" worktree list --porcelain); then
     fail "worktree-rm.sh left a stale registry record"
 fi
+
+echo "==> only lane worktrees take leases and only completed removal returns them"
+(
+    mkdir -p "$fixture/.agents/skills"
+    ln -s "$repo/ai/skills/universal/orchestrate" "$fixture/.agents/skills/orchestrate"
+    new ordinary >/dev/null
+    refute_exists "$DEVFLOW_GATE_DIR/lanes" "an ordinary worktree claimed a lease"
+    output="$(new leased --lane)"
+    tree="$fixture/.worktrees/leased"
+    admin="$(record_admin_dir_probe "$fixture" "$tree")"
+    helper="$fixture/.agents/skills/orchestrate/assets/provision-lane.mjs"
+    env_file="$(node "$helper" lease "$tree")"
+    case "$output" in *"$env_file"*) : ;; *) fail "worktree:new did not hand off the environment" ;; esac
+    [ -f "$env_file" ] && [ "${env_file%/*}" = "$admin" ] || fail "lane environment missing from worktree metadata"
+    [ -z "$(git -C "$tree" status --porcelain)" ] || fail "lease dirtied checkout"
+    lease_count() { find "$DEVFLOW_GATE_DIR/lanes" -name '*.json' | wc -l; }
+    [ "$(lease_count)" -eq 1 ] || fail "reprovisioning took a second lease"
+    rm_wt ordinary >/dev/null
+    printf 'keep\n' >"$tree/notes"
+    if rm_wt leased >/dev/null 2>&1; then fail "removed dirty lane"; fi
+    [ "$(lease_count)" -eq 1 ] && [ -f "$env_file" ] || fail "refusal or unrelated removal dropped a lease"
+    new neighbor --lane >/dev/null
+    neighbor="$fixture/.worktrees/neighbor"
+    neighbor_env="$(node "$helper" lease "$neighbor")"
+    [ "$(lease_count)" -eq 2 ] || fail "second lane did not take a separate lease"
+    rm_wt leased --force >/dev/null
+    [ "$(lease_count)" -eq 1 ] && [ -f "$neighbor_env" ] || fail "teardown did not release exactly one lane"
+    refute_exists "$env_file" "teardown leaked the lane environment"
+    # Losing a checkout can leave its Git administrative directory intact.
+    rm -rf "$neighbor"
+    new successor --lane >/dev/null
+    [ "$(lease_count)" -eq 1 ] || fail "a stale Git record held a lease"
+    rm_wt neighbor >/dev/null
+    [ "$(lease_count)" -eq 1 ] || fail "late stale cleanup took the new owner's lease"
+    rm_wt successor >/dev/null
+    [ "$(lease_count)" -eq 0 ] || fail "teardown leaked the lease"
+    unlink "$fixture/.agents/skills/orchestrate"
+)
 
 # ── dirty-tree refusal ───────────────────────────────────────────────
 echo "==> worktree:rm refuses a dirty tree, and --force overrides"
