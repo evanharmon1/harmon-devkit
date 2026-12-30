@@ -1452,6 +1452,7 @@ function renderMarkdown(report) {
   l.push(`- Skills pin: \`${safe(report.skills.pin)}\``)
   if (report.skills.warning) l.push(safe(report.skills.warning))
   l.push(`- Issue: #${t.issue ?? '—'} · PR: ${t.pr ? `#${t.pr.number}` : '—'}`)
+  if (t.escape) l.push(`- Escaped defect from PR #${safe(t.escape.introducing_pr)} · missed stage: ${safe(t.escape.missed_stage)} · finder: ${safe(t.escape.finder)} · class: ${safe(t.escape.class)}`)
   l.push(`- Initiated by: \`${safe(t.initiated_by)}\` at ${safe(t.started_at)}`)
   l.push(`- Outcome: \`${safe(t.outcome ?? 'in-flight')}\``)
   l.push(

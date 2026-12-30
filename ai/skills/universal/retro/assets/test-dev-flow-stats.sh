@@ -386,6 +386,32 @@ function writeScenario(name, db) {
     commits: { "501": [] },
     meta: { runId, trustedActorIds: [TRUSTED_ORCHESTRATOR], issueNumber: 101, evCommentId: ev.id },
   });
+  // One defect per fix issue, even if a retry also reports the same escape.
+  const escapes = { issues: [], comments: {}, commits: { "501": [] } };
+  for (const [issue, stage, finder, defect] of [
+    [801, "review", "codex-cli", "stale-cache"],
+    [802, "challenge", "codex-cli", "stale-cache"],
+    [803, "review", "other-bot", "missing-test"],
+  ]) {
+    escapes.issues.push({ number: issue, pull_request: null });
+    escapes.comments[issue] = [];
+    for (const attempt of (issue === 801 ? [1, 2] : [1])) {
+      const id = "run-" + issue + "-" + attempt;
+      const body = { ...runBody, run_id: id, evidence_comments: [],
+        interventions: chain([{ kind: "other", at: "2026-09-01T00:02:00Z",
+          note: ["escaped-defect-v1", issue - 100, stage, finder, defect].join(" ") }]) };
+      const fix = runRecordComment(TRUSTED_ORCHESTRATOR, "orchestrator", id, body, body.started_at);
+      escapes.comments[issue].push(fix.index, fix.record);
+    }
+  }
+  writeScenario("escapes", escapes);
+  const missingStage = runRecordComment(TRUSTED_ORCHESTRATOR, "orchestrator", "run-804-incomplete",
+    { ...runBody, run_id: "run-804-incomplete", evidence_comments: [],
+      interventions: chain([{ kind: "other", note: "escaped-defect-v1 704 codex-cli stale-cache", at: runBody.started_at }]) }, runBody.started_at);
+  writeScenario("missing-stage", {
+    issues: [{ number: 804, pull_request: null }], comments: { "804": [missingStage.index, missingStage.record] }, commits: {},
+  });
+
   const promptsRunId = "run-answered-prompts-metric";
   const promptFixture = JSON.parse(readFileSync("ai/schemas/fixtures/run.schema/valid/interventions-answered-prompt.json", "utf8"));
   const promptBody = {...runBody, run_id: promptsRunId, evidence_comments: [],
@@ -2885,7 +2911,8 @@ function writeScenario(name, db) {
   const localRunDir = path.join("${tmp}", "local-records", runId);
   mkdirSync(path.join(localRunDir, "passes"), { recursive: true });
   mkdirSync(path.join(localRunDir, "adjudications"), { recursive: true });
-  writeFileSync(path.join(localRunDir, "run.json"), JSON.stringify({ ...runBody, ...deriveDefaultChains(runBody) }, null, 2));
+  writeFileSync(path.join(localRunDir, "run.json"), JSON.stringify({ ...runBody,
+    interventions: [{ kind: "other", at, note: "escaped-defect-v1 123 challenge bot stale-cache" }], ...deriveDefaultChains(runBody) }, null, 2));
   const localPass = pass("codex-verification", []);
   localPass.run.run_id = runId;
   localPass.payload.stage = "review";
@@ -4424,6 +4451,25 @@ out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --tru
 echo "$out" | jq -e '.cohort_size == 1 and .unattended_success_count == 1' >/dev/null || fail "happy: expected 1/1 unattended success"
 echo "$out" | jq -e '.per_issue[0].success == true' >/dev/null || fail "happy: per_issue success flag wrong"
 
+jq -e '.escapes.total == 0' <<<"$out" >/dev/null || fail "legacy run produced an escape"
+
+echo "== escaped defects count once per issue across retries, independent of passes =="
+export DFSTATS_DB="$tmp/scenarios/escapes.json"
+out="$(node "$stats" --repo o/r --trusted-actor-id 9001 --json)"
+jq -e '.escapes == {total:3, by_stage:{review:2,challenge:1}, by_finder:{"codex-cli":2,"other-bot":1},
+    recurring_classes:{"stale-cache":2}}' <<<"$out" >/dev/null || fail "escape aggregation: $out"
+out="$(node "$stats" --repo o/r --trusted-actor-id 9001)"
+grep -Fq 'recurring escape classes: stale-cache=2' <<<"$out" || fail "recurrence missing: $out"
+out="$(node "$stats" --repo o/r --trusted-actor-id 9001 --run run-802-1 --as-of 2026-09-01T00:01:00Z --json)"
+jq -e '.escape == null' <<<"$out" >/dev/null || fail "future attribution leaked into history"
+
+out="$(node "$stats" --repo o/r --trusted-actor-id 9001 --since 2026-09-01T00:03:00Z --json)"
+jq -e '.escapes.total == 0' <<<"$out" >/dev/null || fail "escape outside window counted"
+export DFSTATS_DB="$tmp/scenarios/missing-stage.json"
+out="$(node "$stats" --repo o/r --trusted-actor-id 9001 --json)"
+jq -e '.escapes.total == 0 and .indeterminate_count == 1' <<<"$out" >/dev/null ||
+    fail "a finder must never imply a missing stage: $out"
+
 echo "== answered prompts remain visible beside the unchanged success metric =="
 export DFSTATS_DB="$tmp/scenarios/answered-prompts-metric.json"
 out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --trusted-actor-id 9001 --json)"
@@ -4481,6 +4527,11 @@ out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --run
 # forged_comments (which is reserved for a genuinely untrusted actor).
 echo "$out" | jq -e --arg run "$run_id" --argjson wrong "$(meta evidence-grammar .meta.wrongDestinationId)" --argjson stage "$(meta evidence-grammar .meta.unvisitedStageId)" '.run_id == $run and .issue == 186 and .rounds == [{stage:"review",round:1,pass_count:1,blocked_passes:0,adjudication_count:1,finding_count:0,has_adjudication:true,provenance_measurement:"not-applicable"}] and .provenance_unavailable_rounds == [] and .unreceipted_pass_files == ["stale"] and ([.tampered_comments[].id] | index($wrong) != null and index($stage) != null) and ([.forged_comments[].id] | index($wrong) == null and index($stage) == null) and .legacy_also_present == true' >/dev/null ||
     fail "evidence grammar: expected the local run and its authenticated review round, got: $out"
+
+echo "== repository retro includes the retained fix once across current and legacy evidence =="
+out="$(node "$stats" --repo o/r --record-dir "$tmp/local-records" --trusted-actor-id 9002 --json)"
+jq -e '.escapes == {total:1, by_stage:{challenge:1}, by_finder:{bot:1}, recurring_classes:{}}' <<<"$out" >/dev/null ||
+    fail "retained escape missing or duplicated: $out"
 
 echo "== --as-of authenticates remote markers but discloses the local trajectory as current-state =="
 out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --run "$run_id" --record-dir "$tmp/local-records" --trusted-actor-id 9002 --as-of 2026-09-01T00:25:30Z --json)"
