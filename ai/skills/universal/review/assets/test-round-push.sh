@@ -439,6 +439,53 @@ push_gated() {
         --against "$merge_base" --closure-base "$merge_base_sha" "${policy_args[@]}" "${scan_args[@]}"
 }
 
+echo "  -> Node runs the physical reader and runner even through a directory link followed by .."
+root="$(new_fixture physical-entrypoints)"
+cd "$root/work"
+mark_base .
+assets=${policy_args[3]%/*}
+ln -s "$assets/lib" "$root/link"
+# The lexical paths point to different files. Only the physical paths lead
+# to the extracted base, for both the plan and every runner invocation.
+printf 'throw new Error("lexical runner")\n' >"$root/gate-runner.mjs"
+printf 'throw new Error("lexical reader")\n' >"$root/devflow-policy.mjs"
+code_sha="$(commit_on . "test: physical runner" code.sh "one")"
+cp "${scan_args[5]}" "$assets/other.mjs"
+scan_args[5]="$assets/other.mjs"
+push_gated "$root" "$code_sha" absent "$mark_base_tag" "$mark_base_sha"
+assert_rc 3
+[[ "$err" == *"--gate-runner-script"* ]] || fail "expected runner basename refusal: $err"
+scan_args[5]="$root/link/../gate-runner.mjs"
+push_gated "$root" "$code_sha" absent "$mark_base_tag" "$mark_base_sha"
+assert_rc 0
+policy_args[3]="$root/link/../devflow-policy.mjs"
+next_sha="$(commit_on . "test: physical reader" code.sh "two")"
+run plan --against "$mark_base_tag" --closure-base "$mark_base_sha" "${policy_args[@]}" --json
+assert_rc 0
+push_gated "$root" "$next_sha" "$code_sha" "$mark_base_tag" "$mark_base_sha"
+assert_rc 0
+
+echo "  -> a loose package nested below the policy still verifies every member against the source layout"
+root="$(new_fixture nested-loose)"
+cd "$root/work"
+mark_base .
+cp "${policy_args[1]}" "$root/.devflow.toml"
+policy_args[1]="$root/.devflow.toml"
+mkdir "$root/archive"
+cp -R "${policy_args[3]%/assets/*}" "$root/archive/dev-flow-support"
+assets="$root/archive/dev-flow-support/assets"
+policy_args[3]="$assets/devflow-policy.mjs"
+scan_args[5]="$assets/gate-runner.mjs"
+code_sha="$(commit_on . "test: nested loose package" code.sh "nested")"
+printf '\n// changed\n' >>"$assets/lib/gate-ledger.mjs"
+push_gated "$root" "$code_sha" absent "$mark_base_tag" "$mark_base_sha"
+assert_rc 3
+[[ "$err" == *"does not match ai/skills/universal/dev-flow-support/assets/lib/gate-ledger.mjs"* ]] ||
+    fail "loose package did not verify against the source installation: $err"
+git show "$mark_base_sha:ai/skills/universal/dev-flow-support/assets/lib/gate-ledger.mjs" >"$assets/lib/gate-ledger.mjs"
+push_gated "$root" "$code_sha" absent "$mark_base_tag" "$mark_base_sha"
+assert_rc 0
+
 echo "  -> a reader vendored under .gemini/skills authorizes a round from the extracted base"
 root="$(new_fixture custom-reader)"
 cd "${root}/work"

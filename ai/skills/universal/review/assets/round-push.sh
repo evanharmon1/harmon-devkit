@@ -208,7 +208,8 @@ push additionally requires:
     manifest. Direct callers can select any verified base installation
     with --devflow-policy-script relative to the directory of --policy.
     Separate extractions can name a historical layout by its path suffix.
-    Loose files without a destination use the historical base paths.
+    A named skills installation must exist at the base. Loose packages
+    without an installation use the historical base paths.
     The reader's transitive dependency lib/toml-lite.mjs (resolved the same
     way Node resolves it, relative to --devflow-policy-script's own
     directory, and checked against the matching directory at
@@ -807,48 +808,44 @@ same_as_base() {
     git_with_args show "${closure_base}:$1" 2>/dev/null | cmp -s - "$2"
 }
 
-physical_dir() {
-    CDPATH= cd -P -- "$1" && pwd -P
+# Node normalizes ".." lexically before loading an entrypoint. Resolve the
+# parent physically once, leaving the final component for the symlink check.
+physical_entrypoint() {
+    local dir
+    [ "${1##*/}" = "$2" ] || return 1
+    dir="$(CDPATH= cd -P -- "$(dirname -- "$1")" && pwd -P)" || return 1
+    printf '%s/%s\n' "$dir" "$2"
 }
 
 # A supplied install path selects exactly one base directory. The reader,
 # runner and both imports must all match that directory before use.
 resolve_policy_canonical() {
-    local root dir candidate supplied=
-    local historical=(ai/skills/universal/dev-flow-support/assets
-        .claude/skills/dev-flow-support/assets .agents/skills/dev-flow-support/assets)
-    root="$(physical_dir "$(dirname -- "$policy")")" ||
+    local root dir=${devflow_policy_script%/*} candidate
+    local source=ai/skills/universal/dev-flow-support/assets
+    local historical=("$source"
+        .claude/skills/dev-flow-support/assets .agents/skills/dev-flow-support/assets scripts)
+    root="$(CDPATH= cd -P -- "$(dirname -- "$policy")" && pwd -P)" ||
         refuse "cannot locate the closure root for --policy"
-    dir="$(physical_dir "$(dirname -- "$devflow_policy_script")")" ||
-        refuse "cannot locate the directory of --devflow-policy-script"
-    [ "${devflow_policy_script##*/}" = devflow-policy.mjs ] ||
-        refuse "--devflow-policy-script must name the devflow-policy.mjs imported by the gate runner"
-    # Prefer the exact tracked destination even if it ends in a historical
-    # name. A separate policy may sit beside or above an archive.
-    if [[ "$dir" == "$root"/*/dev-flow-support/assets ]]; then
-        supplied=${dir#"$root"/}
-    fi
-    if [ -z "$supplied" ] || ! git_with_args cat-file -e "$closure_base:$supplied/devflow-policy.mjs" 2>/dev/null; then
-        for candidate in "${historical[@]}"; do
-            if [[ "$dir" == */"$candidate" ]]; then
-                supplied=$candidate
-                break
-            fi
-        done
-    fi
-    # A generic scripts directory identifies a layout only on bases that
-    # track a reader there. Even a tracked symlink must face the mode check.
-    if [[ "$dir" == */scripts ]] && git_with_args cat-file -e "$closure_base:scripts/devflow-policy.mjs" 2>/dev/null; then
-        supplied=scripts
-    fi
-    if [ -n "$supplied" ]; then
-        devflow_policy_canonical="$supplied/devflow-policy.mjs"
-        return
+
+    # Try the archive-relative path first, then named historical suffixes
+    # for separately extracted policies. Bind even a tracked symlink so the
+    # mode check rejects it instead of silently choosing a different copy.
+    for candidate in "${dir#"$root"/}" "${historical[@]}"; do
+        [[ "$candidate" == */dev-flow-support/assets || "$candidate" == scripts ]] || continue
+        [[ "$dir" == */"$candidate" ]] || continue
+        if git_with_args cat-file -e "$closure_base:$candidate/devflow-policy.mjs" 2>/dev/null; then
+            devflow_policy_canonical="$candidate/devflow-policy.mjs"
+            return
+        fi
+    done
+    # An explicit skills installation cannot borrow another layout's bytes.
+    if [[ "$dir" == */skills/dev-flow-support/assets || "$dir" == */"$source" ]]; then
+        refuse "${dir#"$root"/}/devflow-policy.mjs is not a regular file at --closure-base (${closure_base})"
     fi
 
     # Older callers can materialize individual files with git show, losing
     # the install path. Only then probe the historical layouts in order.
-    for candidate in "${historical[@]}" scripts; do
+    for candidate in "${historical[@]}"; do
         if base_regular_file "$candidate/devflow-policy.mjs"; then
             devflow_policy_canonical="$candidate/devflow-policy.mjs"
             return
@@ -905,14 +902,12 @@ verify_scanner_closure() {
 # too: before any of them runs, and again before the runner's second look,
 # because a gate has run the branch's code in between.
 verify_runner_closure() {
-    local dir canonical
-    dir="$(dirname -- "$devflow_policy_script")"
-    canonical=${devflow_policy_canonical%/*}
+    local dir=${devflow_policy_script%/*} canonical=${devflow_policy_canonical%/*}
     verify_closure_member "$devflow_policy_script" "$devflow_policy_canonical"
     verify_closure_member "${dir}/lib/toml-lite.mjs" "${canonical}/lib/toml-lite.mjs"
     verify_closure_member "$gate_runner_script" "${canonical}/gate-runner.mjs"
     verify_closure_member "${dir}/lib/gate-ledger.mjs" "${canonical}/lib/gate-ledger.mjs"
-    [ "$(physical_dir "$(dirname -- "$gate_runner_script")")" = "$(physical_dir "$dir")" ] ||
+    [ "${gate_runner_script%/*}" = "$dir" ] ||
         refuse "--gate-runner-script is not beside --devflow-policy-script, so the reader it imports is not the verified one"
 }
 
@@ -1161,6 +1156,8 @@ if [ "$mode" = plan ]; then
     trap 'rm -f "$paths_file" "$patterns_file"' EXIT
     changed_paths "$target" >"$paths_file"
 
+    devflow_policy_script="$(physical_entrypoint "$devflow_policy_script" devflow-policy.mjs)" ||
+        refuse "cannot resolve --devflow-policy-script as devflow-policy.mjs"
     resolve_policy
     jq -r '.gates.docs_only_paths[]' <<<"$resolved_json" >"$patterns_file"
     diff_class="$(classify_diff "$patterns_file" "$paths_file")"
@@ -1282,6 +1279,10 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/round-push.XXXXXX")"
 trap 'rm -rf "$work" || true' EXIT # a cleanup that fails is no failed push
 verify_scanner_closure
 verify_closure_member "$policy" ".devflow.toml"
+devflow_policy_script="$(physical_entrypoint "$devflow_policy_script" devflow-policy.mjs)" ||
+    refuse "cannot resolve --devflow-policy-script as devflow-policy.mjs"
+gate_runner_script="$(physical_entrypoint "$gate_runner_script" gate-runner.mjs)" ||
+    refuse "cannot resolve --gate-runner-script as gate-runner.mjs"
 resolve_policy_canonical
 verify_runner_closure
 [ -z "$registry" ] || verify_closure_member "$registry" "agent-registry.json"
