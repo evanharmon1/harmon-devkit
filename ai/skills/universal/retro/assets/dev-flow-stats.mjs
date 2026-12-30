@@ -23,7 +23,7 @@ import { spawnSync } from "node:child_process";
 import { authorizedCeiling } from "../../dev-flow-support/assets/lib/cap-authorizations.mjs";
 import { isAutomaticCapture } from "../../dev-flow-support/assets/lib/integrator-review-authority.mjs";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync, realpathSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1550,6 +1550,20 @@ function verifyProjections(body, chains) {
   }
 }
 
+// Legacy comment records do not pass through the local run schema validator.
+function recordedEscape(interventions) {
+  let escape = null;
+  for (const { kind, at, note } of interventions) {
+    if (!/^escaped-defect-v1( |$)/.test(note)) continue;
+    const match = /^escaped-defect-v1 ([1-9][0-9]*) ([a-z-]+) ([a-z0-9][a-z0-9-]*) ([a-z0-9][a-z0-9-]*)$/.exec(note);
+    if (kind !== "other" || !match || !RUN_STAGES.includes(match[2]) || !Number.isSafeInteger(Number(match[1]))) {
+      throw new EvidenceError("invalid escaped defect attribution");
+    }
+    escape = { introducing_pr: Number(match[1]), missed_stage: match[2], finder: match[3], class: match[4], at };
+  }
+  return escape;
+}
+
 // `--as-of` reconstruction: validate the COMPLETE chain first (a break
 // after the cutoff still means nothing before it can be trusted, since the
 // break could be a rewrite of earlier history too — ai/schemas/README.md),
@@ -1617,6 +1631,7 @@ function reconstructAsOf(body, cutoffIso, recordCreatedAt) {
     run_id: body.run_id,
     initiated_by: body.initiated_by,
     started_at: recordCreatedAt,
+    escape: recordedEscape(filtered.interventions),
     stage_transitions: filtered.stage_transitions,
     interventions: filtered.interventions,
     settlements: filtered.settlements,
@@ -2947,8 +2962,7 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
   }
 }
 
-function harvestRunsForIssue(repo, issueNumber, { trustedActorIds, asOf, recordDir = null, requestedRunId = null, repoRoot = process.cwd(), exitScriptPath = DEFAULT_EXIT_SCRIPT }) {
-  const issueComments = fetchIssueComments(repo, issueNumber);
+function harvestRunsForIssue(repo, issueNumber, { trustedActorIds, asOf, recordDir = null, requestedRunId = null, repoRoot = process.cwd(), exitScriptPath = DEFAULT_EXIT_SCRIPT }, issueComments = fetchIssueComments(repo, issueNumber)) {
   const cutoffEpoch = asOf ? Date.parse(asOf) : Infinity;
   const withinCutoff = (comment) => Date.parse(comment.created_at) <= cutoffEpoch;
 
@@ -3025,12 +3039,31 @@ function harvestRunsForIssue(repo, issueNumber, { trustedActorIds, asOf, recordD
   );
 }
 
-function discoverAllRuns(repo, options) {
+function discoverAllRuns(repo, options, retained = null) {
   const issues = fetchIssueList(repo);
   const runs = [];
   for (const issue of issues) {
-    for (const run of harvestRunsForIssue(repo, issue.number, options)) {
-      runs.push(run);
+    const comments = fetchIssueComments(repo, issue.number);
+    runs.push(...harvestRunsForIssue(repo, issue.number, options, comments));
+    if (!retained) continue;
+    // Only trusted issue markers select retained records. Reuse the full
+    // single-run verifier and keep current local state out of cohort scoring.
+    const ids = new Set();
+    for (const comment of comments) {
+      const marker = parseEvidenceSummaryMarker(comment.body);
+      if (marker?.dest !== "issue" || !options.trustedActorIds.has(commentActorId(comment)) ||
+          Date.parse(comment.created_at) > Date.parse(options.asOf)) continue;
+      const issueId = issueNumberFromRunId(marker.runId);
+      if (issueId === null || issueId === issue.number) ids.add(marker.runId);
+    }
+    for (const requestedRunId of ids) {
+      const selected = harvestRunsForIssue(repo, issue.number, { ...options, requestedRunId }, comments)
+        .find((run) => run.runId === requestedRunId);
+      if (selected?.status !== "ok" || !selected.state.escape) continue;
+      if (retained.has(requestedRunId)) {
+        throw new EvidenceError(`escaped defect run ${JSON.stringify(requestedRunId)} has multiple issue bindings`);
+      }
+      retained.set(requestedRunId, selected);
     }
   }
   return runs;
@@ -3258,6 +3291,25 @@ function firstKickoffEpoch(issueRuns) {
   return started.length > 0 ? Math.min(...started) : null;
 }
 
+// The fix issue identifies the defect across retries, passes and evidence
+// formats. A later explicit attribution supersedes the earlier one.
+function summarizeEscapes(runs, since, asOf) {
+  const byIssue = new Map();
+  for (const run of runs) {
+    const entry = run.state?.escape;
+    if (!entry || Date.parse(entry.at) > Date.parse(asOf) || (since && Date.parse(entry.at) < Date.parse(since))) continue;
+    const previous = byIssue.get(run.issueNumber);
+    if (!previous || Date.parse(entry.at) >= Date.parse(previous.at)) byIssue.set(run.issueNumber, entry);
+  }
+  const escapes = [...byIssue.values()];
+  function counts(field, minimum = 1) {
+    const totals = new Map();
+    for (const entry of escapes) totals.set(entry[field], (totals.get(entry[field]) ?? 0) + 1);
+    return Object.fromEntries([...totals].filter(([, n]) => n >= minimum).sort(([a], [b]) => a.localeCompare(b)));
+  }
+  return { total: escapes.length, by_stage: counts("missed_stage"), by_finder: counts("finder"), recurring_classes: counts("class", 2) };
+}
+
 function computeClosedCohortMetric(repo, runsByIssue, { staleAfterDays, asOf, since }) {
   const asOfEpoch = asOf ? Date.parse(asOf) : Date.now();
   // Membership is fixed by first kickoff INSIDE the reporting window
@@ -3454,6 +3506,7 @@ function renderTrajectory(run) {
   return {
     run_id: run.runId,
     issue: run.issueNumber,
+    escape: run.state.escape,
     initiated_by: run.state.initiated_by,
     started_at: run.state.started_at,
     outcome: run.state.outcome,
@@ -3553,6 +3606,10 @@ function renderTrajectoryTable(trajectory) {
     lines.push(`Takeover: promoted by orchestrator ${recovery.actor} (${recovery.slate}/${recovery.session}) at ${recovery.at}, head ${recovery.head}; original lane outcome: ${trajectory.outcome}; blocker: ${recovery.reason}`);
   }
   lines.push(`initiated_by=${trajectory.initiated_by} started_at=${trajectory.started_at}`);
+  if (trajectory.escape) {
+    const e = trajectory.escape;
+    lines.push(`escaped defect from PR #${e.introducing_pr} · missed stage: ${e.missed_stage} · finder: ${e.finder} · class: ${e.class}`);
+  }
   if (trajectory.pr) lines.push(`pr: #${trajectory.pr.number}`);
   lines.push("");
   lines.push("stage_transitions:");
@@ -4144,15 +4201,22 @@ function cliMetrics(args) {
   // --as-of already provides. An explicit --as-of is untouched; this only
   // fills in the otherwise-implicit default, once, before either call.
   const effectiveAsOf = asOf ?? new Date().toISOString();
+  const retained = new Map();
+  if (args["record-dir"] !== undefined && (typeof args["record-dir"] !== "string" || !statSync(args["record-dir"], { throwIfNoEntry: false })?.isDirectory())) {
+    console.error("dev-flow-stats: --record-dir requires an existing directory");
+    return 2;
+  }
   let runs;
   try {
-    runs = discoverAllRuns(args.repo, { trustedActorIds, asOf: effectiveAsOf });
+    runs = discoverAllRuns(args.repo, { trustedActorIds, asOf: effectiveAsOf,
+      recordDir: args["record-dir"], repoRoot: args["repo-root"] || defaultRepoRoot() }, args["record-dir"] ? retained : null);
   } catch (err) {
     console.error(`dev-flow-stats: ${err.message}`);
     return err instanceof EvidenceError ? 3 : 2;
   }
   const metric = computeClosedCohortMetric(args.repo, groupRunsByIssue(runs), { staleAfterDays, asOf: effectiveAsOf, since });
 
+  metric.escapes = summarizeEscapes([...runs, ...retained.values()], since, effectiveAsOf);
   if (args.json) {
     console.log(JSON.stringify(metric, null, 2));
   } else {
@@ -4160,6 +4224,11 @@ function cliMetrics(args) {
     console.log(`unattended-success: ${metric.unattended_success_count}/${metric.cohort_size} (${pct})`);
     console.log(`answered-prompts: ${metric.answered_prompts_count} (reported separately; excluded from success metric)`);
     console.log(`asked: ${metric.asked_count}`);
+    const formatCounts = (counts) => Object.entries(counts).map(([key, n]) => `${key}=${n}`).join(", ") || "none";
+    console.log(`recorded escapes: ${metric.escapes.total}`);
+    console.log(`escapes by missed stage: ${formatCounts(metric.escapes.by_stage)}`);
+    console.log(`escapes by finder: ${formatCounts(metric.escapes.by_finder)}`);
+    console.log(`recurring escape classes: ${formatCounts(metric.escapes.recurring_classes)}`);
     console.log(`post-ready human fixes: ${metric.post_ready_fix_count}`);
     // shepherd round 3, Codex-confirmed (P2): computeClosedCohortMetric
     // explicitly preserves post-ready-fix uncertainty as its own count
@@ -4355,7 +4424,7 @@ function main() {
   if (!args) return 2;
   if (!args.repo || typeof args.repo !== "string") {
     console.error(
-      "usage: dev-flow-stats.mjs --repo <owner/repo> --trusted-actor-id <id> [--since <iso8601>] [--as-of <iso8601>] [--json]\n" +
+      "usage: dev-flow-stats.mjs --repo <owner/repo> --trusted-actor-id <id> [--record-dir <path>] [--since <iso8601>] [--as-of <iso8601>] [--json]\n" +
         "       dev-flow-stats.mjs --repo <owner/repo> --run <run_id> --trusted-actor-id <id> [--record-dir <path>] [--as-of <iso8601>] [--json]\n" +
         "       dev-flow-stats.mjs --repo <owner/repo> --replay --policy <file> --trusted-actor-id <id> [--exit-script <path>] [--json]",
     );

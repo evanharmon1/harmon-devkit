@@ -384,6 +384,18 @@
           "command": { "type": "string", "minLength": 1 },
           "answered_by": { "enum": ["orchestrator", "human"] }
         },
+        "allOf": [
+          {
+            "description": "An escaped defect ruling on a fix run uses the existing intervention writer. After escaped-defect-v1 give the introducing PR number in this repository, missed stage, finder slug and defect class slug. The intervention timestamp dates the attribution.",
+            "if": { "properties": { "note": { "pattern": "^escaped-defect-v1( |$)" } } },
+            "then": {
+              "properties": {
+                "kind": { "const": "other" },
+                "note": { "pattern": "^escaped-defect-v1 [1-9][0-9]* (kickoff|claim|explore|plan|implement|verify|challenge|review|security|integration) [a-z0-9][a-z0-9-]* [a-z0-9][a-z0-9-]*$" }
+              }
+            }
+          }
+        ],
         "if": { "properties": { "kind": { "const": "prompt" } } },
         "then": { "required": ["decision", "command"] },
         "else": {

@@ -831,6 +831,37 @@ the issue is dispatchable. Form-specific evidence such as steps, environment,
 or proposed solution belongs within `Problem` or `Current violation`. A direct
 Markdown/CLI draft uses the canonical level-two skeleton exactly.
 
+### Escaped defects
+
+For a bug that reached the default branch, record the introducing PR and
+evidence in the fix issue's **Provenance**. Identify the stage that should
+have caught it and the finder that missed it independently. Never infer the
+stage from a reviewer. Reuse a specific defect class such as `stale-cache`
+across issues. Leave ordinary runs unannotated.
+
+When a human supplies that ruling, the slate owner records it on the fix run
+through the locked writer. Use the same-repository introducing PR number,
+missed stage, finder slug (or `unknown`), and class slug in that order.
+For example, with the owner's existing lock and the support assets directory
+in `$support`, run
+
+```sh
+node "$support/run-record.mjs" intervention --slate "$slate" --session "$session" \
+  --run-id "$run_id" --kind other \
+  --note 'escaped-defect-v1 123 challenge bot stale-cache'
+```
+
+This records a human intervention. Never fabricate one for an automated
+observation. The run schema validates the note. Retro projects it as
+`escape` with `introducing_pr`, `missed_stage`, `finder`, `class` and the
+intervention time `at`. Never hand-edit a live record.
+
+Use `dev-flow-stats.mjs --repo "$repo" --trusted-actor-id "$actor" --record-dir "$runs"`
+with the parent of the retained run directories. Retro counts the latest
+attribution per fix issue within the reporting window. For each recurring
+class, search for an existing deterministic check issue and follow §3 to
+file or update it with examples and a regression test proposal.
+
 ### Human tasks go to a collector, not a criterion
 
 A criterion only a human can satisfy — set a secret, change a GitHub or vendor
