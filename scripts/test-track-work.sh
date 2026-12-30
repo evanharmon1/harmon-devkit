@@ -4386,27 +4386,25 @@ slate_name="slate-1936"
 build_slate "$slate_repo" "$slate_name"
 slate_token="$built_token"
 
-echo "==> track-work: record a human escape attribution through the locked run writer"
+echo "==> track-work: the documented escape command works with explicit fixture lock ownership"
 escape_dir="$slate_repo/.git/dev-flow-v2/runs/run-1"
 mkdir -p "$escape_dir"
 jq '.run_id = "run-1" | .receipts = []' ai/schemas/fixtures/run.schema/valid/fresh-kickoff.json >"$escape_dir/run.json"
-example="$(sed -n "s/^ *--note '\(escaped-defect-v1 [^']*\)'$/\1/p" ai/skills/universal/track-work/SKILL.md)"
-[ "$example" = 'escaped-defect-v1 123 challenge bot stale-cache' ] || fail "missing escape recording example"
-(cd "$slate_repo" && RUN_RECORD_OWNER_TOKEN="$slate_token" node "$support_assets/run-record.mjs" intervention \
-    --slate "$slate_name" --session "$slate_session" --run-id run-1 --kind other --note "$example" \
-    --at 2026-09-01T00:00:00Z) || fail "escape recording failed"
-jq -e --arg example "$example" '.interventions == [{kind:"other", note:$example, at:"2026-09-01T00:00:00Z"}]' \
+# Compare the literal example to the invocation below. Never execute Markdown.
+example="$(sed -n '/^node "\$support\/run-record.mjs" escaped-defect /,+2p' ai/skills/universal/track-work/SKILL.md)"
+[ "$example" = 'node "$support/run-record.mjs" escaped-defect --slate "$slate" --session "$session" \
+  --owner-token "$owner_token" --run-id "$run_id" --introducing-pr 123 \
+  --missed-stage challenge --finder bot --class stale-cache' ] || fail "escape recording example drifted"
+(
+    cd "$slate_repo"
+    unset RUN_RECORD_OWNER_TOKEN
+    node "$support_assets/run-record.mjs" escaped-defect --slate "$slate_name" --session "$slate_session" \
+        --owner-token "$slate_token" --run-id run-1 --introducing-pr 123 \
+        --missed-stage challenge --finder bot --class stale-cache
+) || fail "escape recording failed"
+jq -e '.interventions == [] and (.escaped_defects[0] | del(.at)) ==
+    {introducing_pr:123,missed_stage:"challenge",finder:"bot",class:"stale-cache"}' \
     "$escape_dir/run.json" >/dev/null || fail "escape recording changed the documented evidence"
-
-for invalid in '0 challenge bot stale-cache' '123 bot stale-cache' '123 invalid bot stale-cache' '123 challenge bot'; do
-    if (cd "$slate_repo" && RUN_RECORD_OWNER_TOKEN="$slate_token" node "$support_assets/run-record.mjs" intervention \
-        --slate "$slate_name" --session "$slate_session" --run-id run-1 --kind other --note "escaped-defect-v1 $invalid" \
-        --at 2026-09-01T00:01:00Z) >"$tmp/escape-error" 2>&1; then
-        fail "writer accepted an invalid escape: $invalid"
-    fi
-    grep -Fq 'does not match ^escaped-defect-v1' "$tmp/escape-error" || fail "unexpected writer refusal: $(cat "$tmp/escape-error")"
-done
-jq -e '.interventions | length == 1' "$escape_dir/run.json" >/dev/null || fail "invalid escape changed the record"
 
 # Further fixtures, one slate each.
 queue_repo="$tmp/slate-repo-queue"

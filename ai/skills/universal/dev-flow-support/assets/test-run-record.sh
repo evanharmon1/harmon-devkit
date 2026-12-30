@@ -703,6 +703,24 @@ expect_refused "tampered plan on a run write" "failed \`plan\` validation" \
 rm "$state/slates/s8/plan.json"
 pass "a plan whose digest chain is tampered is refused before any lock or ownership is recorded"
 
+# Escape metadata can come from the issue before kickoff. It is independent
+# of any genuine intervention already on this run.
+escape_args=(escaped-defect --run-id run-a --introducing-pr 123 --missed-stage challenge --finder bot --class stale-cache)
+jq '.interventions' "$run" >"$tmp/before-escape"
+rr alice "${escape_args[@]}" --at 2026-01-01T00:03:41Z >/dev/null
+rr alice "${escape_args[@]}" --at 2026-01-01T00:03:42Z >/dev/null
+jq -e --slurpfile before "$tmp/before-escape" '.interventions == $before[0] and .escaped_defects == [{
+    introducing_pr:123,missed_stage:"challenge",finder:"bot",class:"stale-cache",at:"2026-01-01T00:03:41Z"}]' "$run" >/dev/null ||
+    fail "escape retry duplicated metadata or changed interventions"
+rr alice "${escape_args[@]:0:9}" --class cache-race --at 2026-01-01T00:03:43Z >/dev/null
+expect_refused "backdated correction" "later" rr alice "${escape_args[@]}" --at 2026-01-01T00:03:42Z
+expect_usage "invalid date" "calendar" rr alice "${escape_args[@]}" --at 2026-02-30T00:03:43Z
+expect_usage "unsafe PR" "introducing-pr" rr alice escaped-defect --run-id run-a --introducing-pr 9007199254740992 \
+    --missed-stage review --finder bot --class test
+jq -e '.escaped_defects | length == 2 and .[1].class == "cache-race"' "$run" >/dev/null ||
+    fail "correction history lost or invalid write persisted"
+pass "escaped defect metadata is idempotent, chronological and independent of interventions"
+
 # -- interventions and ruling digests -------------------------------------
 mkdir -p "$state/slates/s1/orchestrator/run-a/a1"
 ruling="$state/slates/s1/orchestrator/run-a/a1/ruling-1.md"
