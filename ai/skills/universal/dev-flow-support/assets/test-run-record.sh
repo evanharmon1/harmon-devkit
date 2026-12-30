@@ -5555,6 +5555,37 @@ ROWS
     jq -n --arg id "$ov" --arg head "$head" \
         '{schema:2,run_id:$id,stage:"challenge",round:1,reviewed_head:$head,adjudications:[]}' >"$tmp/ov-adj.json"
     ow receipt --pass "$tmp/ov-pass.json" >/dev/null
+    # Keep the real receipt and owner binding. Change only the resolved slots
+    # in this isolated fixture, then restore the original override scenario.
+    cp "$ov_run" "$tmp/ov-one-pass.json"
+    primary="$(jq -r '.payload.finder' "$tmp/ov-pass.json")"
+    jq --arg primary "$primary" '.policy_schema_version = 3 | .run.breadth = {
+        challenge_selected: {value: [$primary, "other"]}, challenge_finders: {value: 2},
+        on_shortfall: {value: "disclose"}
+    }' "$tmp/ov-policy.json" >"$ov_dir/policy.json"
+    failed_slot=(slot-failure --stage challenge --round 1 --head "$head")
+    expect_refused 'pending finder' 'no slot_failures record' ow adjudicate --file "$tmp/ov-adj.json"
+    expect_refused 'failure contradicts pass' 'already has a receipted pass' ow "${failed_slot[@]}" --slot "$primary"
+    expect_refused 'unselected failure' 'not a configured challenge finder' ow "${failed_slot[@]}" --slot extra
+    expect_refused 'stale slot failure' 'current head' ow slot-failure --stage challenge --round 1 --slot other --head "$(printf '%040d' 1)"
+    ow "${failed_slot[@]}" --slot other >/dev/null
+    ow "${failed_slot[@]}" --slot other >/dev/null
+    jq -e --arg head "$head" '.slot_failures == [{stage:"challenge",round:1,slot:"other",reason:"finder_unavailable",head:$head}]' "$ov_run" >/dev/null ||
+        fail 'terminal failure was dropped or recorded twice'
+    jq '.payload.finder = "other" | .payload.slot = "other"' "$tmp/ov-pass.json" >"$tmp/ov-late.json"
+    expect_refused 'late contradictory pass' 'already recorded as failed' ow receipt --pass "$tmp/ov-late.json"
+    expect_refused "disclosed shortfall still owes adjudication" "receipted but not adjudicated" \
+        ow directive --kind stop-stage --to-stage review --actor maintainer --source fixture --instruction "stop challenge" --head "$head"
+    cp "$ov_dir/policy.json" "$tmp/ov-disclose.json"
+    jq '.run.breadth.on_shortfall.value = "refuse"' "$tmp/ov-disclose.json" >"$ov_dir/policy.json"
+    expect_refused 'refused shortfall' 'finder_unavailable' ow adjudicate --file "$tmp/ov-adj.json"
+    cp "$tmp/ov-disclose.json" "$ov_dir/policy.json"
+    ow adjudicate --file "$tmp/ov-adj.json" >/dev/null
+    cmp -s "$ov_dir/adjudications/challenge-r1.json" "$tmp/ov-adj.json" || fail 'disclosed shortfall did not adjudicate'
+    pass 'only a disclosed terminal failure with a completed pass permits a short round'
+    rm "$ov_dir/adjudications/challenge-r1.json"
+    cp "$tmp/ov-one-pass.json" "$ov_run"
+    cp "$tmp/ov-policy.json" "$ov_dir/policy.json"
     ow adjudicate --file "$tmp/ov-adj.json" >/dev/null
     # Weaken only divergence detection. The retained round caps still match.
     sed '/^\[convergence\]$/,/^\[/s/count_rising", increases = 2/count_rising", increases = 9/' \

@@ -624,6 +624,49 @@ assert_contains "$(cat "${golden_dir}/adjudication-record.txt")" '| correctness 
 assert_contains "$(cat "${golden_dir}/adjudication-record.txt")" '| hardening |'
 assert_contains "$(cat "${golden_dir}/adjudication-record.txt")" '| n/a |'
 
+echo "==> shared findings render once with both source IDs and the priorities each reported"
+grouped="$test_tmp/grouped"
+cp -r "$record_dir" "$grouped"
+node - "$grouped" <<'JS'
+const fs = require('node:fs')
+const root = process.argv[2]
+const verdict = require(root + '/verdict.json')
+verdict.stage = 'challenge'
+verdict.shortfalls = [{ code: 'finder-shortfall', stage: 'challenge', round: 1, requested: 3,
+  selected: ['codex-cli', 'other', 'missing'], completed: ['codex-cli', 'other'], unavailable: ['missing'] }]
+fs.writeFileSync(root + '/verdict.json', JSON.stringify(verdict))
+const pass = require(root + '/passes/challenge-r1-codex-cli.json')
+const path = root + '/adjudications/challenge-r1.json'
+const doc = require(path)
+const entry = doc.adjudications[0]
+const id = 'challenge-r1-other-1'
+entry.sources = [
+  { finding_id: entry.finding_id, finder: 'codex-cli', reviewer_priority: 'P1' },
+  { finding_id: id, finder: 'other', reviewer_priority: 'P2' },
+]
+const { payload } = pass
+payload.finder = 'other'
+payload.findings = [{ ...payload.findings[0], id, priority: 'P2' }]
+payload.counts.P1 = 0
+payload.attack_scenarios = [{ ...payload.attack_scenarios[0], finding_id: id }]
+fs.writeFileSync(root + '/passes/challenge-r1-other.json', JSON.stringify(pass))
+fs.writeFileSync(path, JSON.stringify(doc))
+JS
+run adjudication-record --record "$grouped"
+assert_rc 0
+assert_contains "$out" 'Finder shortfall — 2 of 3 completed (codex-cli, other).'
+assert_contains "$out" '| challenge-r1-codex-cli-1, challenge-r1-other-1 | P1, P2 | P1 |'
+[[ "$out" != *'| challenge-r1-other-1 |'* ]] || fail 'duplicate adjudication row'
+other="$grouped/passes/challenge-r1-other.json"
+node -e 'const p=require(process.argv[1]); p.payload.findings[0].priority="P3"; require("fs").writeFileSync(process.argv[1],JSON.stringify(p))' "$other"
+run adjudication-record --record "$grouped"
+assert_rc 1
+assert_contains "$err" "challenge-r1-other-1: its adjudication copies reviewer_priority"
+node -e 'const p=require(process.argv[1]); p.payload.findings[0].line++; require("fs").writeFileSync(process.argv[1],JSON.stringify(p))' "$other"
+run adjudication-record --record "$grouped"
+assert_rc 1
+assert_contains "$err" "do not match the round's findings by location and substance"
+
 echo "==> cross-document consistency: a pass finding with no adjudication is rejected, not silently invisible"
 unadjudicated_pass="${test_tmp}/unadjudicated-pass-finding"
 mkdir -p "$unadjudicated_pass"

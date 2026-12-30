@@ -1683,6 +1683,62 @@ accept_context_case \
     --pass "$two_finder_dir/two-finder-a.pass.json" \
     --pass "$two_finder_dir/two-finder-b.pass.json"
 
+# #2300: two immutable sources, including a different priority, one decision.
+pass_a="$two_finder_dir/two-finder-a.pass.json"
+pass_b="$test_tmp/matching.pass.json"
+grouped="$test_tmp/grouped.json"
+jq --slurpfile a "$pass_a" '
+    .payload.findings[0] |= (.path = $a[0].payload.findings[0].path |
+      .line = $a[0].payload.findings[0].line |
+      .evidence = ("P2  " + $a[0].payload.findings[0].evidence + "  "))' \
+    "$two_finder_dir/two-finder-b.pass.json" >"$pass_b"
+jq '.adjudications |= [.[0] + {sources: [ .[] | {finding_id, reviewer_priority,
+    finder: (.finding_id | sub("^challenge-r1-"; "") | sub("-1$"; ""))} ]}]' \
+    "$two_finder_dir/two-finder-union-adjudication.json" >"$grouped"
+accept_context_case "a shared decision covers both original findings in either pass order" \
+    adjudication "$grouped" --pass "$pass_b" --pass "$pass_a"
+legacy="$two_finder_dir/two-finder-union-adjudication.json"
+accept_context_case "retained decisions predating grouped sources still validate" \
+    adjudication "$legacy" --pass "$pass_a" --pass "$pass_b"
+printf '[]\n' >"$test_tmp/no-prior.json"
+receipt_context=(--receipt --run-id run-3010-two-finder --initiated-by human --known-adjudicated "$test_tmp/no-prior.json")
+run_context_case "a new receipt cannot adjudicate agreeing finders separately" \
+    adjudication "$legacy" "do not match" --pass "$pass_a" --pass "$pass_b" "${receipt_context[@]}"
+accept_context_case "a new grouped receipt binds both immutable passes" \
+    adjudication "$grouped" --pass "$pass_a" --pass "$pass_b" "${receipt_context[@]}"
+jq '.adjudications[0] |= (.finding_id = .sources[1].finding_id | .reviewer_priority = "P2")' \
+    "$grouped" >"$test_tmp/weaker-source.json"
+run_context_case "using a weaker representative cannot hide a downgrade" \
+    adjudication "$test_tmp/weaker-source.json" "strongest source"
+# Generate invalid variants from the same valid grouped document. Feed the
+# validator's actual path-specific diagnostics into the coverage check below.
+for mutation in 'del(.finding_id)' 'del(.finder)' 'del(.reviewer_priority)' '.reviewer_priority = "P9"'; do
+    jq ".adjudications[0].sources[1] |= ($mutation)" "$grouped" >"$test_tmp/invalid-source.json"
+    if node "$validator" adjudication "$test_tmp/invalid-source.json" 2>>"$test_tmp/invalid-source.reason"; then
+        fail "accepted invalid source ($mutation)"
+    fi
+done
+run_context_case "a grouped source must exist in the supplied passes" \
+    adjudication "$grouped" "absent from every --pass" --pass "$pass_a"
+for mutation in '.evidence = "another defect"' '.line += 1' '.path = "other.md"'; do
+    jq ".payload.findings[0] |= ($mutation)" "$pass_b" >"$test_tmp/distinct.pass.json"
+    run_context_case "a different location or substance cannot be grouped ($mutation)" \
+        adjudication "$grouped" "do not match" --pass "$pass_a" --pass "$test_tmp/distinct.pass.json"
+done
+jq '.adjudications[0].sources[1].reviewer_priority = "P3"' "$grouped" >"$test_tmp/drift.json"
+run_context_case "every source retains its own priority" adjudication "$test_tmp/drift.json" \
+    "does not match the pass finding" --pass "$pass_a" --pass "$pass_b"
+jq '.adjudications[0].sources[1].finder = "other"' "$grouped" >"$test_tmp/foreign.json"
+run_context_case "a fabricated source finder is rejected" adjudication "$test_tmp/foreign.json" "finder segment"
+jq '.adjudications[0].sources[1].finding_id |= sub("r1"; "r2")' "$grouped" >"$test_tmp/later.json"
+run_context_case "a source belongs to the same round" adjudication "$test_tmp/later.json" "names round 2"
+jq '.adjudications += [.adjudications[0] | del(.sources) | .finding_id = "challenge-r1-coderabbit-1"]' \
+    "$grouped" >"$test_tmp/double.json"
+run_context_case "a secondary source cannot be adjudicated twice" adjudication "$test_tmp/double.json" "duplicate finding_id"
+jq '[.adjudications[0].sources[1].finding_id]' "$grouped" >"$test_tmp/known-source.json"
+run_context_case "earlier adjudications include secondary sources" adjudication "$grouped" \
+    "already adjudicated" --known-adjudicated "$test_tmp/known-source.json"
+
 # #635 challenge round 2: a challenge-stage round can now legitimately mix a
 # pre-#635 reviewer pass with a #635 challenger one ACROSS DIFFERENT rounds
 # (each stays internally single-role), but never WITHIN one round's own
@@ -2485,12 +2541,12 @@ run_context_case \
 # matched against the actual "$loc: missing required property X" / "$loc:
 # must be one of" text the validator prints — i.e. this checks that the
 # .reason corpus quotes an error at THIS path, not merely that the words
-# appear somewhere in the corpus.
-node --input-type=module - "$schemas_dir" "$fixtures_dir" <<'NODE'
+# appear somewhere in the corpus. Include the generated source mutations.
+node --input-type=module - "$schemas_dir" "$fixtures_dir" "$test_tmp/invalid-source.reason" <<'NODE'
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
 import path from 'node:path'
 
-const [schemasDir, fixturesDir] = process.argv.slice(2)
+const [schemasDir, fixturesDir, sourceReasons] = process.argv.slice(2)
 
 const DIR_TO_SCHEMA = {
   'result.envelope.schema': ['result.envelope.schema.json', '$result'],
@@ -2592,7 +2648,7 @@ function reasonsTextFor(dir) {
   if (dir === 'result.challenger.schema' || dir === 'result.reviewer.schema') {
     sourceDirs.push('result.envelope.schema')
   }
-  let reasons = ''
+  let reasons = dir === 'adjudication.schema' ? readFileSync(sourceReasons, 'utf8') : ''
   for (const sourceDir of sourceDirs) {
     const invalidDir = path.join(fixturesDir, sourceDir, 'invalid')
     if (existsSync(invalidDir)) {

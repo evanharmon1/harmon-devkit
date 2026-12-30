@@ -85,6 +85,86 @@ assert.deepEqual(Object.keys(evil), ["__proto__"], "__proto__ must parse as an o
 console.log("TOML parser smoke checks OK");
 '
 
+echo "== #2300: resolved breadth, disclosed shortfalls and exhausted rounds =="
+node --input-type=module - <<'NODE'
+import assert from 'node:assert/strict';
+import { confidenceFinderPlan, confidenceFindingGroups, assembleLogicalRounds, computeVerdict } from './ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs';
+import { readBranchPolicy, resolvePolicy, stageRounds } from './ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs';
+
+const doc = readBranchPolicy('ai/schemas/fixtures/devflow-conformance/v3/base.toml');
+assert.throws(() => resolvePolicy(doc, { acceptSchemaV3: true, rigor: 'deep',
+  finderEvidence: { implementer_family: 'gpt', available: {} } }), /finder unavailable/);
+const finding = (finder, n, evidence) => ({
+  id: `review-r1-${finder}-${n}`, finder, path: 'x', line: 1, priority: 'P2', evidence,
+});
+const inputs = [finding('z', 1, 'same defect'), finding('z', 2, 'same defect'),
+  finding('b', 1, '[P2] same   defect'), finding('a', 1, 'same defect')];
+const [shared, separate] = confidenceFindingGroups(inputs);
+assert.equal(shared.finding_id, 'review-r1-a-1');
+assert.deepEqual(shared.sources.map((source) => source.finder), ['z', 'b', 'a']);
+assert.deepEqual(separate, { finding_id: 'review-r1-z-2', reviewer_priority: 'P2' });
+assert.equal(confidenceFindingGroups([inputs[3], inputs[2], ...inputs.slice(0, 2)])[0].finding_id, shared.finding_id);
+// The v3 reader supplies breadth and caps. Use an existing resolved predicate
+// fixture for the independent exit computation while v3 stage entry is gated.
+const { convergence } = resolvePolicy(readBranchPolicy('ai/schemas/fixtures/exit/multi-finder-round-codex-and-copilot/policy.toml'));
+const head = 'a'.repeat(40);
+for (const stage of ['challenge', 'review']) {
+  const [own, first, second] = doc.stage[stage].finders;
+  const resolve = (available) => resolvePolicy(doc, {
+    acceptSchemaV3: true, rigor: 'deep', finderEvidence: {
+      implementer_family: 'gpt', available: { 'codex-verification': 'gpt', 'codex-adversarial': 'gpt', ...available },
+    },
+  });
+  const full = resolve({ [first]: 'gemini', [second]: 'claude' });
+  const plan = confidenceFinderPlan(full, stage);
+  assert.deepEqual(plan.finders, [first, second]);
+  const pass = (finder) => ({ envelope: { head }, payload: { stage, round: 1, finder, findings: [] } });
+  const failure = (slot) => ({ stage, round: 1, slot, head, reason: 'finder_unavailable' });
+  const verdict = (slots, failed, selected = plan) => {
+    const rounds = assembleLogicalRounds(stage, slots.map(pass), [], selected, { slot_failures: failed.map(failure) });
+    return computeVerdict({ stage, rounds, convergence, cap: stageRounds(full)[stage],
+      minRounds: 1, currentHead: head, ancestryOpts: {} });
+  };
+  const both = verdict([second, first], []);
+  assert.equal(both.rounds_counted, 1);
+  assert.equal(both.shortfalls, undefined);
+  const substitute = pass(own);
+  Object.assign(substitute.payload, { slot: first, substitutes_for: first });
+  const [replaced] = assembleLogicalRounds(stage, [pass(second), substitute], [],
+    { ...plan, finder_fallbacks: [own] }, {});
+  assert.equal(replaced.status, 'complete');
+  assert.deepEqual(replaced.substitutions, [{ slot: first, ran: own, round: 1 }]);
+  assert.equal(replaced.shortfall, undefined);
+  const narrow = resolve({});
+  assert.deepEqual(confidenceFinderPlan(narrow, stage).finders, [own]);
+  const one = verdict([own], [], confidenceFinderPlan(narrow, stage));
+  assert.equal(one.rounds_counted, 1);
+  assert.deepEqual(one.shortfalls[0].completed, [own]);
+  assert.equal(one.shortfalls[0].requested, 2);
+  assert.throws(() => confidenceFinderPlan({ ...narrow, exceptions: [] }, stage), /undisclosed/);
+  const partial = verdict([second], [first]);
+  assert.deepEqual([partial.action, partial.rounds_counted], ['advance', 1]);
+  assert.deepEqual(partial.shortfalls, [{ code: 'finder-shortfall', stage, round: 1, requested: 2,
+    selected: [first, second], completed: [second], unavailable: [first] }]);
+  for (const stopped of [verdict([], [first, second]), verdict([second], [first], { ...plan, on_shortfall: 'refuse' })]) {
+    assert.deepEqual([stopped.reason, stopped.action, stopped.rounds_counted], ['finder_unavailable', 'escalate', 0]);
+  }
+  assert.throws(() => verdict([first], []), /still pending/);
+  assert.throws(() => verdict([], [first]), /still pending/);
+  assert.throws(() => verdict([first, second], [own]), /outside the resolved/);
+  assert.throws(() => assembleLogicalRounds(stage, [pass(first)], [], plan, {
+    slot_failures: [{ ...failure(second), head: undefined }],
+  }), /omits it/);
+  assert.throws(() => verdict([first, second, own], []), /outside the resolved/);
+  assert.throws(() => verdict([first, second], [first]), /contradict/);
+  assert.throws(() => assembleLogicalRounds(stage, [pass(first)], [], plan, {
+    slot_failures: [{ ...failure(second), head: 'b'.repeat(40) }],
+  }), /different head/);
+  const pending = resolvePolicy(doc, { acceptSchemaV3: true, rigor: 'deep' });
+  assert.throws(() => confidenceFinderPlan(pending, stage), /missing or invalid/);
+}
+NODE
+
 echo "== repeat fingerprint evidence =="
 node --input-type=module <<'NODE'
 import assert from "node:assert/strict";

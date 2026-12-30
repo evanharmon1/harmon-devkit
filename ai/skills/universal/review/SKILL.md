@@ -224,19 +224,37 @@ envelope mode (below) takes no such input yet — carrying them across rounds is
 harmon-devkit#955 — so its findings assert `original`/`new` and the
 verification pass below is what corrects provenance and fingerprints.
 
-For `challenge`, dispatch every primary finder in `[stage.challenge].finders`
-to the `challenger` role. For `review`, do the same for
-`[stage.review].finders` using the `reviewer` role. Retry an unavailable primary
-once as that same primary; only after that retry fails may the ordered
-`finder_fallbacks` chain be consumed. Do not silently reduce coverage.
+After the governing stage preflight, read the round's slots with
+`assets/record-pass.sh --plan <stage> --policy <record>/policy.json`.
+This read-only plan cannot authorize dispatch or clear an indeterminate
+policy. In v2 it lists every effective primary in `[stage.challenge].finders`
+or `[stage.review].finders`. With resolved v3 breadth, dispatch only the
+reader's `challenge_selected` or `review_selected` list, in order. The
+reader already applies the stage count, eligibility and family preferences.
+Announce any `finder-shortfall` with the requested count and actual finders
+and retain it in the exceptions report. A refused shortfall stops the run.
 
-**Every configured finder runs in the same logical round, and the round is
-what the cap counts.** Each finder fills one slot and returns one pass, and
-each accepted pass is persisted as its own receipt in `passes/` — a round with
-three finders writes three receipts and spends **one** unit of the stage's
-rounds cap, never three. The round is complete only when every configured slot
-has produced exactly one pass at the same `reviewed_head`; an incomplete one is
-`capped`/`finder_unavailable` and has no adjudication target. Which product
+Dispatch one `challenger` per challenge slot or one `reviewer` per review
+slot for the same round and head. Retry an unavailable primary once, then
+try the ordered `finder_fallbacks`. A substitute fills only its primary's
+slot. No finder can fill two slots. Persist one pass receipt in `passes/` per
+completed finder. A round with three finders writes three receipts and
+spends **one** unit of the stage's rounds cap.
+
+After exhausting a slot, the owner records it with
+`run-record.mjs slot-failure --stage <stage> --round <N> --slot <primary> --head <sha>`
+and the same slate, session, owner token and run ID as for a receipt. Wait for
+every slot to settle. Silence and pending results prove no failure. Only
+resolved `on_shortfall = "disclose"` permits a round with failed slots to
+proceed, and only with at least one completed pass at the shared head.
+Report the verdict's `shortfalls` alongside the resolution exceptions.
+V2 still requires all slots. If the last slot failed, replay an accepted pass
+to request verification. If none completed, invoke the verification-only
+exit directly with the recorded failures. Stop as `capped`/`finder_unavailable`
+with zero rounds spent on that attempt and no adjudication. Never fabricate
+a pass to start verification.
+
+Which product
 produced a pass is carried only in its `finder`/`slot` fields and in its
 finding ids (`<stage>-r<round>-<finder>-<n>`); adjudication, the exit
 computation and the renderer read `findings[]` and never branch on it, so a
@@ -418,8 +436,8 @@ one you stopped waiting on — published after all; never delete or overwrite
 that file to make room. Receipt it as this slot's pass under the two rules
 above; the decision and the receipt are yours, not the runner's. A finder
 failure is retried by
-its configured fallback and the substitution is recorded; exhausted coverage
-is a blocker, never a smaller round disguised as complete.
+its configured fallback and the substitution is recorded. Apply the shortfall
+rule above to exhausted coverage.
 
 ## Record a local pass and prepare its checkout
 
@@ -447,7 +465,7 @@ assets/record-pass.sh --repo-root <trusted-repo> --slate <slate> \
 
 The command validates its input envelope, existing run, and supplied
 adjudication before the first write. It then chains the shared writer's
-`receipt` → wait for every configured stage/round slot in the run's
+`receipt` → wait for every selected stage/round slot in the run's
 `policy.json` to settle through either a pass receipt or a `slot_failures`
 record for that same stage and round → `ledger --stage` → verification-only
 exit. An incomplete round
@@ -602,7 +620,16 @@ Only an `action: adjudicate` projection authorizes the orchestrator
 to correct the finding facts and write one schema-valid
 `adjudications/<stage>-r<N>.json`, containing the schema-supported priority,
 disposition, classification, reason, and evidence for every finding, validated
-against every accepted pass. Cite any verified provenance/fingerprint
+against every accepted pass. Use one decision per `adjudication_groups`
+entry in the verification projection. Same path, line and evidence across
+finders match after trimming whitespace, collapsing whitespace runs and
+removing a leading severity badge. Keep different assertions separate,
+including two from the same finder. For a match copy the entire `sources`
+array (each `finding_id`, `finder` and `reviewer_priority`) and the group's
+representative ID and priority. The strongest report represents the group,
+with ties broken by ID. Adjudicate and settle that ID once. Retain each
+source in its own pass for verification and recovery. A single source keeps
+the original entry shape. Cite any verified provenance/fingerprint
 correction in `evidence`; keep the machine values in the verification/exit
 projection rather than adding fields the adjudication schema rejects. Only
 after that write, run the exit command again with the same engine copy, repository
