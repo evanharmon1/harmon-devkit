@@ -544,6 +544,7 @@ if [ -n "$focus" ]; then
 Additional focus from the invoker (weight it heavily): ${focus}"
 fi
 
+[ "$envelope_mode" = false ] || review_envelope_context
 instructions="${instructions}
 
 Authoritative changed-file manifest from git for this scope (status + path;
@@ -637,6 +638,7 @@ if [ "$diff_status" -ne 0 ]; then
     exit 1
 fi
 
+[ "$envelope_mode" = false ] || diff_text="$(review_envelope_data DIFF "$diff_text")"
 instructions="${instructions}
 
 The change itself:

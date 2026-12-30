@@ -2384,7 +2384,7 @@ record="${env_root}/record"
 reset_record() {
     rm -rf "$record"
     mkdir -p "$record"
-    printf '{"run_id":"run-941","initiated_by":"human","receipts":[{"kind":"transition","stage":"challenge"}]}\n' >"${record}/run.json"
+    printf '{"run_id":"run-941","initiated_by":"human","receipts":[{"kind":"transition","stage":"%s"}]}\n' "${1:-challenge}" >"${record}/run.json"
 }
 
 # payload FILE STAGE ROUND FINDER [JQ-FILTER] — a payload that binds the
@@ -2521,7 +2521,7 @@ STUB_PAYLOAD="${env_root}/p.json" envelope_run challenge >/dev/null 2>&1 || rc=$
 assert_nothing_published "null required key"
 
 echo "==> envelope: review mode publishes a result.reviewer pass"
-reset_record
+reset_record review
 payload "${env_root}/p.json" review 1 codex-verification
 STUB_PAYLOAD="${env_root}/p.json" envelope_run review >/dev/null 2>"${env_root}/err" ||
     fail "valid review envelope failed: $(cat "${env_root}/err")"
@@ -2785,6 +2785,79 @@ node "${repo}/ai/skills/universal/dev-flow-support/assets/validate-result-schema
     --run-id run-941 --initiated-by human --receipt >/dev/null ||
     fail "the adjudication does not validate against the runner's pass"
 
-echo "codex-review envelope mode OK (20 cases)"
+echo "==> envelope: a fix and ordinary stage re-entry retain the full, original pass (#955)"
+# Continue the adjudicated round above. The caller records the transitions
+# and receipt, and the runner may neither alter them nor relabel the old head.
+printf 'fixed\n' >>"$ewd/feature.txt"
+git_t -C "$ewd" commit -qam 'fix: remediate round one'
+env_head="$(git -C "$ewd" rev-parse HEAD)"
+jq '.receipts += [{kind:"transition",stage:"implement"}, {kind:"transition",stage:"verify"},
+        {kind:"transition",stage:"challenge"}]
+    | .stage_transitions = [{stage:"challenge",epoch:{number:1,round:1,invocations:0}},
+        {stage:"implement"}, {stage:"verify"}, {stage:"challenge",epoch:{number:1,round:2,invocations:1}}]' \
+    "$record/run.json" >"$env_root/run.json"
+cp "$env_root/run.json" "$record/run.json"
+payload "$env_root/r2.json" challenge 2 codex-adversarial \
+    '.findings[0] |= (.fingerprint = "repeat-of:challenge-r1-codex-adversarial-1" | .provenance = "round:1")'
+ENV_ROUND=2 STUB_PROMPT="$env_root/prompt" STUB_PAYLOAD="$env_root/r2.json" envelope_run challenge >"$env_root/out" 2>"$env_root/err" ||
+    fail "cross-head pass refused: $(cat "$env_root/err")"
+awk '/^----- BEGIN PRIOR FINDINGS / {getline; print}' "$env_root/prompt" |
+    jq -se --slurpfile original "$pass_file" '. == [[{file:"challenge-r1-codex-adversarial", envelope:$original[0]}]]' >/dev/null ||
+    fail "the second round did not see the exact round-one evidence"
+jq -e '.payload.findings[0] | .fingerprint == "repeat-of:challenge-r1-codex-adversarial-1" and .provenance == "round:1"' \
+    "$(cat "$env_root/out")" >/dev/null || fail "lost the recurrence or scaffolding claim"
+cmp "$env_root/run.json" "$record/run.json" || fail "the runner took receipt authority"
+
+echo "==> envelope: a stale answer cannot publish against changed earlier evidence"
+# A legitimate-looking replacement with the same ID still changes what the
+# finder saw. The gate holds the stub between prompt capture and publication.
+cp "$pass_file" "$env_root/first.json"
+payload "$env_root/r3.json" challenge 3 codex-adversarial
+gate="$env_root/history-gate"
+ENV_ROUND=3 STUB_GATE="$gate" STUB_PAYLOAD="$env_root/r3.json" envelope_run challenge >"$env_root/out" 2>"$env_root/err" &
+orig_pid=$!
+for _ in $(seq 1 300); do
+    [ -e "$gate.waiting" ] && break
+    sleep 0.1
+done
+[ -e "$gate.waiting" ] || fail "the third round never reached the stub: $(cat "$env_root/err")"
+jq '.payload.findings[0].evidence = "changed during dispatch"' "$env_root/first.json" >"$pass_file"
+: >"$gate"
+rc=0
+wait "$orig_pid" || rc=$?
+[ "$rc" -eq 1 ] && grep -Fq 'prior findings changed' "$env_root/err" &&
+    [ ! -e "$record/passes/challenge-r3-codex-adversarial.json" ] || fail "a stale answer was published"
+cp "$env_root/first.json" "$pass_file"
+
+echo "==> envelope: review receives only its own stage's findings, even on the same head"
+jq '.receipts += [{kind:"pass",file:"challenge-r2-codex-adversarial"}, {kind:"transition",stage:"review"}]
+    | .stage_transitions += [{stage:"review"}]' "$env_root/run.json" >"$record/run.json"
+payload "$env_root/review.json" review 1 codex-verification
+STUB_PROMPT="$env_root/prompt" STUB_PAYLOAD="$env_root/review.json" envelope_run review >"$env_root/out" 2>"$env_root/err" ||
+    fail "review after challenge refused: $(cat "$env_root/err")"
+[ "$(awk '/^----- BEGIN PRIOR FINDINGS / {getline; print}' "$env_root/prompt")" = '[]' ] ||
+    fail "challenge evidence leaked into review"
+review_pass="$(cat "$env_root/out")"
+jq '.receipts += [{kind:"pass",file:"review-r1-codex-verification"}]' "$record/run.json" >"$env_root/review-run.json"
+cp "$env_root/review-run.json" "$record/run.json"
+payload "$env_root/review.json" review 2 codex-verification
+ENV_ROUND=2 STUB_PROMPT="$env_root/prompt" STUB_PAYLOAD="$env_root/review.json" envelope_run review >/dev/null 2>"$env_root/err" ||
+    fail "review recurrence refused: $(cat "$env_root/err")"
+awk '/^----- BEGIN PRIOR FINDINGS / {getline; print}' "$env_root/prompt" |
+    jq -se --slurpfile original "$review_pass" '. == [[{file:"review-r1-codex-verification", envelope:$original[0]}]]' >/dev/null ||
+    fail "second review did not see precisely the first review"
+
+echo "==> envelope: a corrupted earlier pass stops dispatch, including after an interrupted publication"
+# Round two is still an orphan. Its bytes must never rescue a bad receipt.
+cp "$env_root/run.json" "$record/run.json"
+jq '.payload.counts.P1 = 1' "$pass_file" >"$env_root/bad.json"
+cp "$env_root/bad.json" "$pass_file"
+: >"$env_root/stub.log"
+rc=0
+ENV_ROUND=3 STUB_LOG="$env_root/stub.log" envelope_run challenge >"$env_root/out" 2>"$env_root/err" || rc=$?
+[ "$rc" -eq 1 ] && [ ! -s "$env_root/stub.log" ] && [ ! -s "$env_root/out" ] ||
+    fail "corrupt prior evidence reached Codex (rc $rc): $(cat "$env_root/err")"
+
+echo "codex-review envelope mode OK"
 
 echo "codex-review + codex-gate guards OK"
