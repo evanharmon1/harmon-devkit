@@ -624,22 +624,25 @@ Only an `action: adjudicate` projection authorizes the orchestrator
 to correct the finding facts and write one schema-valid
 `adjudications/<stage>-r<N>.json`, containing the schema-supported priority,
 disposition, classification, reason, and evidence for every finding, validated
-against every accepted pass. Keep each automatic match in `adjudication_groups`
-intact. Reports match automatically at the same path and line when their
-evidence is identical after trimming outer whitespace and removing a leading
-severity badge. Preserve internal whitespace, which can change code or
-quoted inputs. The orchestrator may join whole groups at the same path and
-line number when different wording or spacing describes the same defect.
-Verify the defect against the code and record a nonblank `match_reason`
-on the decision explaining the common trigger and consequence. Keep
-different defects separate even on one line. Never combine two reports
-from one finder or rewrite the evidence in a pass.
+against every accepted pass. Cover each finding exactly once. The engine
+suggests `adjudication_groups` from the same path, line and evidence after
+trimming outer whitespace and removing a leading severity badge. Internal
+whitespace can change code or quoted inputs. Never rewrite pass evidence.
+
+Use the suggested membership or give a nonblank `match_reason` on **each**
+decision that differs, including each separated singleton. Verify the defect
+against the code. Combine reports only from distinct finders at the same
+location. To join reports across suggestions, check that their path and line
+number match exactly and explain the shared trigger and consequence.
+Separate distinct defects even when two `attack_scenarios` quote the same
+statement. For example, a missing timeout and an unsafe retry on one call
+need independent decisions. Explain the distinct failure in each decision.
 
 For a shared decision list every source once in `sources`, copying its
 `finding_id`, `finder` and `reviewer_priority` from the original reports.
-Use the strongest source's ID and priority for the decision, breaking ties
+Use the strongest source in that decision for its ID and priority, breaking ties
 by the lexicographically smallest ID. Adjudicate and settle that ID once.
-For a single finding omit both `sources` and `match_reason`.
+For a single finding omit `sources`. Keep `match_reason` when separating it.
 Cite any verified provenance/fingerprint
 correction in `evidence`; keep the machine values in the verification/exit
 projection rather than adding fields the adjudication schema rejects. Only

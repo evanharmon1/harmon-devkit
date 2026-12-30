@@ -701,35 +701,46 @@ export function adjudicationSources(entry) {
   return entry.sources ?? [entry];
 }
 
-// A decision can join whole automatic groups, never split one. Only the
-// orchestrator can attest that different reports describe the same defect.
-// Always derive membership and the strongest report from the supplied passes.
+// Retained rounds predating grouping have one plain entry per finding.
+// A single explained separation also opts the whole round into validation.
+export function hasExplicitGrouping(entries) {
+  return entries.some((entry) => entry.sources || entry.match_reason !== undefined);
+}
+
+// Each decision uses its suggested membership or explains the difference.
+// Two attack scenarios can cite the same statement for distinct defects.
 export function mismatchedGroup(entries, findings) {
   const reports = new Map(Array.from(findings, (finding) => [finding.id, finding]));
-  const automatic = new Map();
+  const suggested = new Map();
   for (const group of confidenceFindingGroups(reports.values())) {
-    for (const source of adjudicationSources(group)) automatic.set(source.finding_id, group);
+    const ids = new Set(adjudicationSources(group).map((source) => source.finding_id));
+    for (const id of ids) suggested.set(id, ids);
   }
-  return entries.find((entry) => {
+  const covered = new Set();
+  for (const entry of entries) {
     const sources = adjudicationSources(entry);
-    const ids = new Set(sources.map((source) => source.finding_id));
-    if (ids.size !== sources.length || !ids.has(entry.finding_id)) return true;
-    const explained = entry.match_reason !== undefined;
-    if (explained && (!entry.sources || typeof entry.match_reason !== "string" || !entry.match_reason.trim())) return true;
-    const groups = new Set(sources.map((source) => automatic.get(source.finding_id)));
-    if (groups.has(undefined)) return true; // includes a rejected slot or missing pass
-    for (const group of groups) {
-      if (adjudicationSources(group).some((source) => !ids.has(source.finding_id))) return true;
+    const members = [];
+    for (const { finding_id, finder } of sources) {
+      const report = reports.get(finding_id);
+      if (!report || covered.has(finding_id) || (entry.sources && report.finder !== finder)) return entry;
+      covered.add(finding_id);
+      members.push(report);
     }
-    const best = representativeSource([...groups]);
-    if (best.finding_id !== entry.finding_id || best.reviewer_priority !== entry.reviewer_priority) return true;
-    if (groups.size === 1) return false;
-    const anchor = reports.get(entry.finding_id);
-    if (!explained || !Number.isInteger(anchor.line)) return true;
-    const members = sources.map((source) => reports.get(source.finding_id));
-    return new Set(members.map((f) => f.finder)).size !== members.length ||
-      members.some((f) => f.path !== anchor.path || f.line !== anchor.line);
-  });
+    // The strongest source of the suggestion might now belong to a
+    // different decision. Derive the representative from the actual passes.
+    const best = representativeSource(members.map((f) => ({ finding_id: f.id, reviewer_priority: f.priority })));
+    if (best.finding_id !== entry.finding_id || best.reviewer_priority !== entry.reviewer_priority) return entry;
+    const expected = suggested.get(entry.finding_id);
+    const changed = members.length !== expected.size || members.some((f) => !expected.has(f.id));
+    if ((changed || entry.match_reason !== undefined) &&
+        (typeof entry.match_reason !== "string" || !entry.match_reason.trim())) return entry;
+    if (changed && members.length > 1) {
+      const anchor = members[0];
+      if (!Number.isInteger(anchor.line) || new Set(members.map((f) => f.finder)).size !== members.length ||
+          members.some((f) => f.path !== anchor.path || f.line !== anchor.line)) return entry;
+    }
+  }
+  for (const id of reports.keys()) if (!covered.has(id)) return { finding_id: id };
 }
 
 // The policy reader owns eligibility and family ordering. In v3 the stage's
@@ -1024,11 +1035,10 @@ function assembleLogicalRounds(stage, validPasses, adjudications, resolvedStage,
     }
 
     // Schema validation sees every receipted pass. A v2 slot check can
-    // subsequently exclude a source, even the sole representative counted
-    // by gatingFindings. Recheck shared decisions against accepted evidence.
-    const grouped = adjudication?.adjudications?.filter((entry) => entry.sources);
-    if (grouped?.length) {
-      const mismatch = mismatchedGroup(grouped, findings);
+    // subsequently exclude a source. Recheck the entire partition, including
+    // explained singletons, against the accepted evidence.
+    if (adjudication && hasExplicitGrouping(adjudication.adjudications)) {
+      const mismatch = mismatchedGroup(adjudication.adjudications, findings);
       if (mismatch) throw new ExitIndeterminate(`${stage} round ${roundNumber}: sources of ${mismatch.finding_id} do not match the accepted finder slots`);
     }
 

@@ -15,7 +15,8 @@
         "items": {
           "properties": {
             "disposition": { "enum": ["fix", "restructure", "delete", "decline", "file", "defer"] },
-            "sources": { "maxItems": 0 }
+            "sources": { "maxItems": 0 },
+            "match_reason": { "maxLength": 0 }
           }
         }
       }
@@ -75,9 +76,6 @@
           }
         }
       },
-      "allOf": [
-        { "if": { "required": ["match_reason"] }, "then": { "required": ["sources"] } }
-      ],
       "required": [
         "finding_id",
         "reviewer_priority",
@@ -93,12 +91,12 @@
           "pattern": "^(challenge|review|integration)-r[1-9][0-9]*-[a-z0-9-]+-[1-9][0-9]*$"
         },
         "match_reason": {
-          "description": "The orchestrator's evidence for joining complete groups of differently worded reports about one defect at the same path and line. Required for such a join. Only a shared confidence decision can carry it.",
+          "description": "In challenge or review, explain any difference from the suggested group of findings. Required on each changed decision, including each singleton separated from a suggested match. Cite why the reports identify the same defect or distinct defects.",
           "type": "string",
           "pattern": "\\S"
         },
         "sources": {
-          "description": "For a shared confidence finding, list all matching pass findings, including the representative. Each finder occurs once. The entry's finding_id and reviewer_priority identify the strongest source (ties by finding id). Use that id for settlements and splits. Omit sources for a single finding or a legacy entry.",
+          "description": "For a shared confidence decision, list its actual pass findings at the same location, including the representative. Each finder occurs once. The entry's finding_id and reviewer_priority identify the strongest source in this decision (ties by finding id). Use that id for settlements and splits. Omit sources for a single finding or a legacy entry.",
           "type": "array",
           "minItems": 2,
           "uniqueItems": true,

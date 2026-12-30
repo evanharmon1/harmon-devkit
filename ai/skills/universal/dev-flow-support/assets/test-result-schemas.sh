@@ -1702,10 +1702,28 @@ accept_context_case "retained decisions predating grouped sources still validate
     adjudication "$legacy" --pass "$pass_a" --pass "$pass_b"
 printf '[]\n' >"$test_tmp/no-prior.json"
 receipt_context=(--receipt --run-id run-3010-two-finder --initiated-by human --known-adjudicated "$test_tmp/no-prior.json")
-run_context_case "a new receipt cannot adjudicate agreeing finders separately" \
+run_context_case "a new receipt cannot separate suggested matches without reasons" \
     adjudication "$legacy" "do not match" --pass "$pass_a" --pass "$pass_b" "${receipt_context[@]}"
 accept_context_case "a new grouped receipt binds both immutable passes" \
     adjudication "$grouped" --pass "$pass_a" --pass "$pass_b" "${receipt_context[@]}"
+separated="$test_tmp/separated.json"
+jq '.adjudications[0].match_reason = "A lost acknowledgement duplicates a completed write." |
+    .adjudications[1] += {disposition:"defer", match_reason:"A missing deadline can stall the first attempt."}' \
+    "$legacy" >"$separated"
+accept_context_case "each separated singleton explains the distinct defect" \
+    adjudication "$separated" --pass "$pass_b" --pass "$pass_a" "${receipt_context[@]}"
+for index in 0 1; do
+    jq "del(.adjudications[$index].match_reason)" "$separated" >"$test_tmp/one-reason.json"
+    run_context_case "missing reason on separated singleton $index fails receipt validation" \
+        adjudication "$test_tmp/one-reason.json" "match_reason" --pass "$pass_a" --pass "$pass_b" "${receipt_context[@]}"
+    run_context_case "replaying a partial explanation for singleton $index fails" \
+        adjudication "$test_tmp/one-reason.json" "match_reason" --pass "$pass_a" --pass "$pass_b"
+done
+jq '.adjudications[0].match_reason = "   "' "$separated" >"$test_tmp/blank-singleton.json"
+run_context_case "a separated singleton requires a nonblank reason" adjudication "$test_tmp/blank-singleton.json" "match_reason"
+jq 'del(.adjudications[0])' "$separated" >"$test_tmp/omitted-singleton.json"
+run_context_case "a separation cannot omit the strongest finding" \
+    adjudication "$test_tmp/omitted-singleton.json" "has no adjudication entry" --pass "$pass_a" --pass "$pass_b" "${receipt_context[@]}"
 # Internal whitespace can change the input itself. Only the orchestrator can
 # confirm that a spacing difference is purely presentational.
 quoted_a="$test_tmp/quoted-a.pass.json"
@@ -1735,8 +1753,9 @@ run_context_case "paraphrases require the orchestrator's match rationale" \
     adjudication "$grouped" "match_reason" --pass "$null_a" --pass "$null_b"
 jq '.adjudications[0].match_reason = "  \t\n"' "$confirmed" >"$test_tmp/blank-match.json"
 run_context_case "a blank match rationale is rejected" adjudication "$test_tmp/blank-match.json" "match_reason"
-jq 'del(.adjudications[0].sources)' "$confirmed" >"$test_tmp/single-match.json"
-run_context_case "a single finding cannot carry a match rationale" adjudication "$test_tmp/single-match.json" "missing required property sources"
+jq '.adjudications[0].match_reason = "Not a confidence decision."' \
+    "$two_finder_dir/integration-adjudication.json" >"$test_tmp/integration-match.json"
+run_context_case "integration decisions cannot carry match rationales" adjudication "$test_tmp/integration-match.json" "match_reason"
 for mutation in '.path = "other.md"' '.line += 1' '.line = null'; do
     jq ".payload.findings[0] |= ($mutation)" "$null_b" >"$test_tmp/moved.pass.json"
     run_context_case "a rationale cannot join different locations ($mutation)" \
@@ -1744,7 +1763,8 @@ for mutation in '.path = "other.md"' '.line += 1' '.line = null'; do
 done
 jq '.adjudications[0].sources[1] |= (.finder = "codex-cli" | .finding_id = "challenge-r1-codex-cli-2")' "$confirmed" >"$test_tmp/same-finder.json"
 run_context_case "a rationale cannot join two reports from one finder" adjudication "$test_tmp/same-finder.json" "repeats a source finder"
-# The third report matches A automatically. It must come along when A joins B.
+# The third report matches A automatically. Joining A to B changes the
+# membership of both decisions if the third report remains separate.
 jq --slurpfile a "$null_a" '.payload.finder = "third" | .payload.findings[0] |=
     (.id = "challenge-r1-third-1" | .evidence = $a[0].payload.findings[0].evidence)' "$null_b" >"$test_tmp/third.pass.json"
 three_passes=(--pass "$null_a" --pass "$null_b" --pass "$test_tmp/third.pass.json")
@@ -1754,8 +1774,24 @@ accept_context_case "an explicit decision joins complete automatic groups" \
     adjudication "$test_tmp/whole-match.json" "${three_passes[@]}" "${receipt_context[@]}"
 jq '.adjudications += [.adjudications[0] | del(.sources, .match_reason) | .finding_id = "challenge-r1-third-1" |
     .reviewer_priority = "P2" | .adjudicated_priority = "P2"]' "$confirmed" >"$test_tmp/split-match.json"
-run_context_case "an explanation cannot split an automatic match across decisions" \
-    adjudication "$test_tmp/split-match.json" "do not match" "${three_passes[@]}" "${receipt_context[@]}"
+run_context_case "explaining the join alone does not explain the separated third report" \
+    adjudication "$test_tmp/split-match.json" "match_reason" "${three_passes[@]}" "${receipt_context[@]}"
+jq '.adjudications[1].match_reason = "The third report concerns a separate read on the same line."' \
+    "$test_tmp/split-match.json" >"$test_tmp/explained-split.json"
+accept_context_case "explained decisions may both separate and join suggested matches" \
+    adjudication "$test_tmp/explained-split.json" "${three_passes[@]}" "${receipt_context[@]}"
+# Separate the P1 from a suggestion and combine only the two actual P2s.
+jq '.adjudications[0] as $all | .adjudications = [
+    ($all | del(.sources) | .match_reason = "The P1 concerns the first read on this line."),
+    ($all | .sources |= .[1:] | .finding_id = .sources[0].finding_id |
+        .reviewer_priority = "P2" | .adjudicated_priority = "P2" |
+        .match_reason = "Both P2s concern the second read on the same line.")]' \
+    "$test_tmp/whole-match.json" >"$test_tmp/regrouped.json"
+accept_context_case "a changed pair takes the strongest actual source with its own tie break" \
+    adjudication "$test_tmp/regrouped.json" "${three_passes[@]}" "${receipt_context[@]}"
+jq 'del(.adjudications[1].match_reason)' "$test_tmp/regrouped.json" >"$test_tmp/unexplained-pair.json"
+run_context_case "a changed pair needs its own explanation" \
+    adjudication "$test_tmp/unexplained-pair.json" "match_reason" "${three_passes[@]}" "${receipt_context[@]}"
 jq '.adjudications[0] |= (.finding_id = .sources[1].finding_id | .reviewer_priority = "P2")' \
     "$grouped" >"$test_tmp/weaker-source.json"
 run_context_case "using a weaker representative cannot hide a downgrade" \

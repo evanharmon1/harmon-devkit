@@ -151,7 +151,7 @@
 // violation (one per line) otherwise. A usage error (bad kind, missing
 // file, a paired flag given alone, or a --receipt-required flag missing)
 // exits 2.
-import { adjudicationSources, mismatchedGroup, representativeSource, isRunStage, isAllowedStageEdge } from './dev-flow-exit.mjs'
+import { adjudicationSources, hasExplicitGrouping, mismatchedGroup, representativeSource, isRunStage, isAllowedStageEdge } from './dev-flow-exit.mjs'
 import { pathMatches } from './lib/fence-match.mjs'
 import { SESSION_LIMITS } from './devflow-policy.mjs'
 import { sourcedLimits, planGraph, issueKey, itemRepository, repository } from './run-record.mjs'
@@ -2051,12 +2051,11 @@ function checkAdjudicationAgainstPass(document, passes, options, errors) {
     }
   }
 
-  // Legacy documents can have one decision per raw finding. New receipts
-  // and grouped documents must keep each automatic match intact, even when
-  // the orchestrator joins several matches with a documented rationale.
-  if (!isIntegration && (options.receipt || document.adjudications.some((entry) => entry.sources))) {
+  // New receipts must explain departures from the suggestions. Retained
+  // plain decisions may predate grouping and have no match rationale.
+  if (!isIntegration && (options.receipt || hasExplicitGrouping(document.adjudications))) {
     const mismatch = mismatchedGroup(document.adjudications, passFindings.values())
-    if (mismatch) errors.push(`$adjudication.adjudications: sources of ${mismatch.finding_id} do not match the round's findings by location and substance. Keep automatic matches together and supply match_reason to join different wording at the same path and line.`)
+    if (mismatch) errors.push(`$adjudication.adjudications: sources of ${mismatch.finding_id} do not match the round's findings by location and substance. Supply match_reason on every decision that changes suggested membership, including separated singletons. Combine only distinct finders at the same path and line.`)
   }
 
   const { run: referenceRun, payload: referencePayload } = reference.data

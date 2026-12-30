@@ -168,8 +168,16 @@ for (const finders of [['a', 'b'], ['b', 'a']]) {
   const grouped = decisions(reports);
   assert.equal(grouped[0].finding_id, reports[0].id);
   assert.equal(evalPredicate('no_gating_findings', {}, { currentRound: replay(['a', 'b'], grouped) }), false);
+  const separated = reports.flatMap((report) => decisions([report]));
+  separated[0].match_reason = 'A request with no deadline can hang on its first attempt.';
+  assert.throws(() => replay(['a', 'b'], separated), /sources of review-r1-b-1.*accepted/);
+  separated[1].match_reason = 'Retrying can duplicate the write after a lost response.';
+  const distinct = replay(['b', 'a'], separated);
+  assert.ok(distinct.findings.every((f) => f.representative === undefined));
+  assert.throws(() => replay(['a', 'b'], separated.slice(0, 1)), /sources of review-r1-b-1.*accepted/);
   for (const finder of ['a', 'b']) {
     assert.throws(() => replay([finder], grouped), /sources of review-r1-a-1.*accepted/);
+    assert.throws(() => replay([finder], separated), /sources of review-r1-.*accepted/);
     const legacy = replay([finder], reports.flatMap((report) => decisions([report])));
     assert.deepEqual(legacy.findings.map((f) => f.finder), [finder]);
     assert.equal(evalPredicate('no_gating_findings', {}, { currentRound: legacy }), false);

@@ -657,6 +657,38 @@ assert_rc 0
 assert_contains "$out" 'Finder shortfall — 2 of 3 completed (codex-cli, other).'
 assert_contains "$out" '| challenge-r1-codex-cli-1, challenge-r1-other-1 | P1, P2 | P1 |'
 [[ "$out" != *'| challenge-r1-other-1 |'* ]] || fail 'duplicate adjudication row'
+echo "==> separated findings render with independent explanations and require complete round evidence"
+separated="$test_tmp/separated"
+cp -r "$grouped" "$separated"
+jq '.adjudications[0] |= (del(.sources) | .match_reason = "Concurrent calls race before reservation.") |
+    .adjudications += [{finding_id:"challenge-r1-other-1", reviewer_priority:"P2", adjudicated_priority:"P2",
+        disposition:"defer", reason:"Track deadline handling.", evidence:"A stalled call holds the lock.",
+        override:null, match_reason:"A single stalled call holds the lock | no concurrency required."}]' \
+    "$grouped/adjudications/challenge-r1.json" >"$separated/adjudications/challenge-r1.json"
+run adjudication-record --record "$separated"
+assert_rc 0
+assert_contains "$out" '| challenge-r1-codex-cli-1 | P1 | P1 |'
+assert_contains "$out" '| challenge-r1-other-1 | P2 | P2 |'
+assert_contains "$out" '(match rationale — Concurrent calls race before reservation.)'
+assert_contains "$out" '(match rationale — A single stalled call holds the lock \| no concurrency required.)'
+run deferred-findings --record "$separated"
+assert_rc 0
+assert_contains "$out" 'challenge-r1-other-1'
+assert_not_contains "$out" 'challenge-r1-codex-cli-1'
+mv "$separated/adjudications/challenge-r1.json" "$test_tmp/both-reasons.json"
+jq 'del(.adjudications[-1].match_reason)' "$test_tmp/both-reasons.json" >"$separated/adjudications/challenge-r1.json"
+run adjudication-record --record "$separated"
+assert_rc 1
+assert_contains "$err" "sources of challenge-r1-other-1 do not match"
+cp "$test_tmp/both-reasons.json" "$separated/adjudications/challenge-r1.json"
+rm "$separated/passes/challenge-r1-other.json"
+run adjudication-record --record "$separated"
+assert_rc 1
+assert_contains "$err" "sources of challenge-r1-other-1 do not match"
+rm "$separated/passes/challenge-r1-codex-cli.json"
+run adjudication-record --record "$separated"
+assert_rc 0
+assert_contains "$out" '(match rationale — Concurrent calls race before reservation.)'
 echo "==> a confirmed paraphrase keeps both sources and renders the match rationale once"
 paraphrase="$test_tmp/grouped-paraphrase"
 cp -r "$grouped" "$paraphrase"

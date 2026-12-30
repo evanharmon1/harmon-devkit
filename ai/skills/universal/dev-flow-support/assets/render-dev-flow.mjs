@@ -138,7 +138,7 @@ import process from 'node:process'
 import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { adjudicationSources, mismatchedGroup, representativeSource } from './dev-flow-exit.mjs'
+import { adjudicationSources, hasExplicitGrouping, mismatchedGroup, representativeSource } from './dev-flow-exit.mjs'
 import { createSchemaValidator } from './lib/json-schema-subset.mjs'
 import { authorizedCeiling, isAuthorizedOverCap, integrationCycleAccounting, validateCapAuthorizations, contiguousRounds } from './lib/cap-authorizations.mjs'
 import { carriedFindings, carriedPriorityLabel, directiveLabel, exhaustedRounds, replayDirectives } from './lib/directives.mjs'
@@ -832,7 +832,7 @@ function buildFindingIndex(record, options = {}) {
   const entries = []
   const seenFindingIds = new Map()
   for (const { file, doc } of record.adjudications) {
-    if (doc.adjudications.some((entry) => entry.sources)) {
+    if (hasExplicitGrouping(doc.adjudications)) {
       const passes = record.passes.filter(({ envelope: { payload } }) => payload.stage === doc.stage && payload.round === doc.round)
       // Audit records can omit an entire round's passes. Even an empty
       // findings list is evidence once a pass for this round is supplied.

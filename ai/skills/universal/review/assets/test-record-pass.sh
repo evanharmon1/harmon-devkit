@@ -200,8 +200,41 @@ const multiArgs = [...argv.filter((a,i)=>a !== '--adjudication' && argv[i-1] !==
   assert.equal(invoke([...multiArgs,'--adjudication',adjFile]).status,0);
   assert.equal(hash(join(dir,'passes')),beforeReplay);
   rmSync(dir,{recursive:true}); cpSync(multiRun,dir,{recursive:true});
-  put(passFile,envelope('challenge')); put(adjFile,adjudication('challenge'));
   console.log('PASS: two immutable receipts yield one shared decision plus a distinct defect on the same line');
+
+  // Two attacks quote the exact same call but require independent remedies.
+  const timeout = finding(primary,1,'await client.send(request)');
+  const retry = finding(secondSlot,1,timeout.evidence,'P1');
+  const attack = (finder,report,description) => {
+    const pass = envelope('challenge',[report]);
+    Object.assign(pass.payload,{finder,slot:finder,counts:{P0:0,P1:0,P2:0,P3:0,[report.priority]:1},
+      attack_scenarios:[{id:'attack-1',description,outcome:'surfaced-finding',finding_id:report.id}]});
+    put(passFile,pass);
+    return invoke(multiArgs);
+  };
+  assert.equal(attack(primary,timeout,'The server never responds and the request has no deadline.').status,24);
+  const proposed = attack(secondSlot,retry,'A lost acknowledgement retries the same write twice.');
+  assert.equal(proposed.status,23,proposed.stderr);
+  assert.deepEqual(read(join(dir,'verification.challenge.json')).adjudication_groups,[groups[0]]);
+  const originalPasses = hash(join(dir,'passes'));
+  const separate = adjudication('challenge',[timeout,retry]);
+  Object.assign(separate.adjudications[1],{disposition:'fix',reason:'Prevent duplicate writes.',
+    match_reason:'The retry repeats a committed write after a lost acknowledgement.'});
+  put(adjFile,separate);
+  const submit = () => invoke([...multiArgs,'--adjudication',adjFile]);
+  refused('each separation needs its own rationale',submit);
+  Object.assign(separate.adjudications[0],{reason:'Track the timeout independently.',
+    match_reason:'An unresponsive server can hang a single attempt even with retries disabled.'});
+  put(adjFile,separate);
+  const separated = submit();
+  assert.equal(separated.status,0,separated.stdout+separated.stderr);
+  assert.deepEqual(JSON.parse(separated.stdout).split_candidate.finding_ids,[retry.id]);
+  assert.deepEqual(read(join(dir,'adjudications/challenge-r1.json')),separate);
+  assert.equal(submit().status,0);
+  assert.equal(hash(join(dir,'passes')),originalPasses);
+  rmSync(dir,{recursive:true}); cpSync(multiRun,dir,{recursive:true});
+  put(passFile,envelope('challenge')); put(adjFile,adjudication('challenge'));
+  console.log('PASS: distinct attack scenarios on identical evidence retain separate decisions and immutable passes');
 }
 const priorVerdict = '{"stage":"prior","reason":"retain byte for byte"}\n';
 writeFileSync(join(dir,'verdict.json'),priorVerdict);

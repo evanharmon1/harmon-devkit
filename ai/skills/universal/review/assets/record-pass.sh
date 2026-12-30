@@ -108,8 +108,8 @@ try {
     const target = join(adjudicationsDir, `${stage}-r${round}.json`);
     const retained = existsSync(target);
     if (retained && !readFileSync(target).equals(readFileSync(adjudicationPath))) fail('immutable adjudication already exists with different bytes');
-    // Always bind every pass. Only new receipts require grouping when a
-    // retained document predates multi-source adjudication.
+    // Bind every pass. New receipts must explain changed group membership.
+    // Plain retained decisions may predate grouping.
     validate('adjudication', adjudicationPath, ...[...roundPasses, envelopePath].flatMap((p) => ['--pass', p]),
       ...context, '--known-adjudicated', adjudicatedFile, ...(retained ? [] : ['--receipt']));
     // The writer's P2-filing rule, refused here before any receipt is written;
