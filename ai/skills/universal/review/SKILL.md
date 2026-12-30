@@ -217,12 +217,12 @@ follows the orchestrate skill's process-ending convention. Give every pass the
 run identity, policy, finder slot, producer identity, and the current time: a
 finder without a clock copies that time into `produced_at`.
 Include the complete
-validated finding records from every earlier round of this same stage, not
-merely their IDs, so the role can compare evidence before asserting
-`repeat-of` or `supersedes`; an empty list is explicit in round 1. A runner in
-envelope mode (below) takes no such input yet — carrying them across rounds is
-harmon-devkit#955 — so its findings assert `original`/`new` and the
-verification pass below is what corrects provenance and fingerprints.
+validated finding records from earlier rounds of this stage’s current epoch
+so the finder can compare evidence before asserting `repeat-of` or `supersedes`.
+In envelope mode, the runner validates receipted passes and includes findings
+from the current head and its ancestors, preserving each pass’s identity.
+The prompt delimits this history as untrusted data and shows an empty list
+when no findings qualify. Verification checks provenance and fingerprints.
 
 After the governing stage preflight, read the round's slots with
 `assets/record-pass.sh --plan <stage> --policy <record>/policy.json`.
