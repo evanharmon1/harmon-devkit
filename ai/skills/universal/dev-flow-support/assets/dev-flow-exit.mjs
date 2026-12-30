@@ -661,16 +661,16 @@ function validateReceipts(runRecord, passes, { validatorPath, tmpDir, receiptsPa
 // Logical round assembly
 // ---------------------------------------------------------------------------
 
-// Input is one round's accepted, finder-tagged findings. Keep paths and code
-// case-sensitive. A leading severity label and whitespace are presentation,
-// while a different assertion on the very same line is a different finding.
+// Input is one round's accepted, finder-tagged findings. Ignore only outer
+// whitespace and a leading severity badge. Case and internal whitespace can
+// change code or quoted inputs even at the same location.
 // Pair repeated occurrences by ordinal within each finder so no two findings
 // of the same pass can be collapsed into one decision.
 export function confidenceFindingGroups(findings) {
   const buckets = new Map();
   const groups = [];
   for (const { id, finder, priority, path, line, evidence } of findings) {
-    const substance = evidence.trim().replace(/^(?:P[0-3]|\[P[0-3]\]):?\s+/, "").replace(/\s+/g, " ");
+    const substance = evidence.trim().replace(/^(?:P[0-3]|\[P[0-3]\]):?\s+/, "");
     const key = substance ? JSON.stringify([path, line, substance]) : id;
     if (!buckets.has(key)) buckets.set(key, []);
     const bucket = buckets.get(key);
@@ -2590,10 +2590,18 @@ function predicate_no_gating_findings(currentRound) {
 
 function predicate_provenance_share(currentRound, params) {
   const excludeClasses = new Set(params.exclude_classes || []);
-  const gating = gatingFindings(currentRound).filter((f) => !excludeClasses.has(f.class) && f.provenanceStatus !== "unverified");
-  if (gating.length === 0) return false;
-  const roundProvenance = gating.filter((f) => f.verifiedProvenance.startsWith("round:")).length;
-  return roundProvenance / gating.length >= params.min;
+  // The strongest source represents the decision, but its class can be
+  // excluded. Check each source before counting the decision in either set.
+  const eligible = new Set();
+  const fromPriorRounds = new Set();
+  for (const f of currentRound.findings) {
+    if (f.adjudicated_priority !== "P0" && f.adjudicated_priority !== "P1") continue;
+    if (excludeClasses.has(f.class) || (f.provenanceStatus !== "verified" && f.provenanceStatus !== "corrected")) continue;
+    const decision = f.representative ?? f.id;
+    eligible.add(decision);
+    if (f.verifiedProvenance.startsWith("round:")) fromPriorRounds.add(decision);
+  }
+  return eligible.size > 0 && fromPriorRounds.size / eligible.size >= params.min;
 }
 
 function predicate_count_rising(retainedRoundsAsc, currentIndex, params) {

@@ -625,10 +625,11 @@ to correct the finding facts and write one schema-valid
 `adjudications/<stage>-r<N>.json`, containing the schema-supported priority,
 disposition, classification, reason, and evidence for every finding, validated
 against every accepted pass. Keep each automatic match in `adjudication_groups`
-intact. The same path, line and evidence across finders match after trimming
-whitespace, collapsing whitespace runs and removing a leading severity badge.
-The orchestrator may join whole groups when the original reports describe
-the same defect in different words at the same path and line number.
+intact. Reports match automatically at the same path and line when their
+evidence is identical after trimming outer whitespace and removing a leading
+severity badge. Preserve internal whitespace, which can change code or
+quoted inputs. The orchestrator may join whole groups at the same path and
+line number when different wording or spacing describes the same defect.
 Verify the defect against the code and record a nonblank `match_reason`
 on the decision explaining the common trigger and consequence. Keep
 different defects separate even on one line. Never combine two reports

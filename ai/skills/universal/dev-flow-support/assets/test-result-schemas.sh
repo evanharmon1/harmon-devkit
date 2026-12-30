@@ -1706,6 +1706,21 @@ run_context_case "a new receipt cannot adjudicate agreeing finders separately" \
     adjudication "$legacy" "do not match" --pass "$pass_a" --pass "$pass_b" "${receipt_context[@]}"
 accept_context_case "a new grouped receipt binds both immutable passes" \
     adjudication "$grouped" --pass "$pass_a" --pass "$pass_b" "${receipt_context[@]}"
+# Internal whitespace can change the input itself. Only the orchestrator can
+# confirm that a spacing difference is purely presentational.
+quoted_a="$test_tmp/quoted-a.pass.json"
+quoted_b="$test_tmp/quoted-b.pass.json"
+jq --arg text 'Parser rejects "a b"' '.payload.findings[0].evidence = $text' "$pass_a" >"$quoted_a"
+jq --arg text 'Parser rejects "a  b"' '.payload.findings[0].evidence = $text' "$pass_b" >"$quoted_b"
+accept_context_case "different quoted inputs can receive separate decisions" \
+    adjudication "$legacy" --pass "$quoted_a" --pass "$quoted_b" "${receipt_context[@]}"
+run_context_case "a receipt cannot automatically merge different quoted inputs" \
+    adjudication "$grouped" "match_reason" --pass "$quoted_a" --pass "$quoted_b" "${receipt_context[@]}"
+jq --arg text 'Parser  rejects "a b"' '.payload.findings[0].evidence = $text' "$pass_b" >"$test_tmp/spaced.pass.json"
+jq '.adjudications[0].match_reason = "The parser rejects the same input. Only the spacing outside the quotes differs."' \
+    "$grouped" >"$test_tmp/spaced.json"
+accept_context_case "a rationale can confirm a presentation difference" \
+    adjudication "$test_tmp/spaced.json" --pass "$quoted_a" --pass "$test_tmp/spaced.pass.json" "${receipt_context[@]}"
 # Different words can describe the same defect. The explanation belongs to
 # the decision, never to either finder's immutable pass.
 null_a="$test_tmp/null-a.pass.json"

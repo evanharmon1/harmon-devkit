@@ -98,16 +98,60 @@ const finding = (finder, n, evidence) => ({
   id: `review-r1-${finder}-${n}`, finder, path: 'x', line: 1, priority: 'P2', evidence,
 });
 const inputs = [finding('z', 1, 'same defect'), finding('z', 2, 'same defect'),
-  finding('b', 1, '[P2] same   defect'), finding('a', 1, 'same defect')];
+  finding('b', 1, '  [P2]   same defect  '), finding('a', 1, 'same defect')];
 const [shared, separate] = confidenceFindingGroups(inputs);
 assert.equal(shared.finding_id, 'review-r1-a-1');
 assert.deepEqual(shared.sources.map((source) => source.finder), ['z', 'b', 'a']);
 assert.deepEqual(separate, { finding_id: 'review-r1-z-2', reviewer_priority: 'P2' });
 assert.equal(confidenceFindingGroups([inputs[3], inputs[2], ...inputs.slice(0, 2)])[0].finding_id, shared.finding_id);
+const quoted = confidenceFindingGroups([finding('a', 1, 'Parser rejects "a b"'),
+  finding('b', 1, 'Parser rejects "a  b"'), finding('c', 1, 'P2: Parser rejects "a  b"')]);
+assert.equal(quoted.length, 2);
+assert.deepEqual(quoted[1].sources.map((source) => source.finder), ['b', 'c']);
 // The v3 reader supplies breadth and caps. Use an existing resolved predicate
 // fixture for the independent exit computation while v3 stage entry is gated.
 const { convergence } = resolvePolicy(readBranchPolicy('ai/schemas/fixtures/exit/multi-finder-round-codex-and-copilot/policy.toml'));
 const head = 'a'.repeat(40);
+// A design representative cannot hide a correctness report about an earlier
+// fix. Exercise both slot orders and both choices of strongest source.
+for (const finders of [['a', 'b'], ['b', 'a']]) {
+  for (const [a, b] of [['P1', 'P1'], ['P1', 'P2'], ['P2', 'P1']]) {
+    const reports = finders.map((finder) => ({
+      ...finding(finder, 1, 'same defect'), id: `review-r2-${finder}-1`, fingerprint: 'new',
+      priority: finder === 'a' ? a : b, class: finder === 'a' ? 'design' : 'correctness',
+      provenance: b === 'P1' ? 'round:1' : 'original',
+    }));
+    const passes = reports.map(({ finder, ...report }) => {
+      const payload = { stage: 'review', round: 2, finder, findings: [report] };
+      return { envelope: { head, payload }, payload };
+    });
+    const [group] = confidenceFindingGroups(reports);
+    assert.equal(group.finding_id, a === 'P1' ? 'review-r2-a-1' : 'review-r2-b-1');
+    const adjudications = [{ ...group, adjudicated_priority: 'P1', disposition: 'fix' }];
+    const rounds = assembleLogicalRounds('review', passes, [{ doc: { stage: 'review', round: 2, adjudications } }],
+      { finders, finder_fallbacks: [] }, {});
+    applyVerification(rounds, [{ round: 1, path: 'x', added_lines: [1], deleted_lines: [] }]);
+    const verdict = computeVerdict({ stage: 'review', rounds, convergence, cap: 5, minRounds: 1,
+      currentHead: head, ancestryOpts: {} });
+    assert.deepEqual([verdict.outcome, verdict.reason], ['diverging', 'provenance_share']);
+  }
+}
+{
+  const share = (findings, min) => evalPredicate('provenance_share', { min, exclude_classes: ['design'] },
+    { currentRound: { findings } });
+  const primary = { id: 'a', representative: 'a', adjudicated_priority: 'P1', class: 'correctness',
+    verifiedProvenance: 'round:1', provenanceStatus: 'verified' };
+  const secondary = { ...primary, id: 'b', provenanceStatus: 'corrected' };
+  const original = { id: 'c', adjudicated_priority: 'P0', class: 'correctness',
+    verifiedProvenance: 'original', provenanceStatus: 'verified' };
+  // One of two decisions comes from a fix, even with two eligible sources.
+  assert.equal(share([primary, secondary, original], 0.5), true);
+  assert.equal(share([primary, secondary, original], 0.6), false);
+  const unverified = { ...primary, provenanceStatus: 'unverified' };
+  assert.equal(share([unverified, secondary], 1), true);
+  assert.equal(share([unverified, { ...secondary, class: 'design' }], 0), false);
+  assert.equal(share([{ ...primary, class: 'design' }, { ...secondary, verifiedProvenance: 'original' }], 0.5), false);
+}
 // A v2 replay can filter a schema-valid pass after adjudication validation.
 // A shared P1 must never become clean because its representative disappeared.
 {
