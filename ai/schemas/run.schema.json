@@ -366,6 +366,25 @@
         }
       }
     },
+    "escaped_defects": {
+      "description": "Optional attribution history for the one defect fixed by this issue. The locked escaped-defect command appends corrections in time order. Each entry identifies the introducing PR in this repository and the stage and finder that missed the defect.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["introducing_pr", "missed_stage", "finder", "class", "at"],
+        "properties": {
+          "introducing_pr": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+          "missed_stage": { "enum": ["kickoff", "claim", "explore", "plan", "implement", "verify", "challenge", "review", "security", "integration"] },
+          "finder": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+          "class": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+          }
+        }
+      }
+    },
     "interventions": {
       "description": "Touchpoints between kickoff and gh pr ready: asked answers an implementer blocked_question; other records other human action; prompt records an answered harness approval prompt. The fields decision, command and answered_by are forbidden on asked and other entries. Answered prompts (kind prompt) never count against the success metric, which is unchanged; asked is reported separately — docs/glossary.md intervention.",
       "type": "array",
@@ -384,18 +403,6 @@
           "command": { "type": "string", "minLength": 1 },
           "answered_by": { "enum": ["orchestrator", "human"] }
         },
-        "allOf": [
-          {
-            "description": "An escaped defect ruling on a fix run uses the existing intervention writer. After escaped-defect-v1 give the introducing PR number in this repository, missed stage, finder slug and defect class slug. The intervention timestamp dates the attribution.",
-            "if": { "properties": { "note": { "pattern": "^escaped-defect-v1( |$)" } } },
-            "then": {
-              "properties": {
-                "kind": { "const": "other" },
-                "note": { "pattern": "^escaped-defect-v1 [1-9][0-9]* (kickoff|claim|explore|plan|implement|verify|challenge|review|security|integration) [a-z0-9][a-z0-9-]* [a-z0-9][a-z0-9-]*$" }
-              }
-            }
-          }
-        ],
         "if": { "properties": { "kind": { "const": "prompt" } } },
         "then": { "required": ["decision", "command"] },
         "else": {

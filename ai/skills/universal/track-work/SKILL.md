@@ -839,22 +839,21 @@ have caught it and the finder that missed it independently. Never infer the
 stage from a reviewer. Reuse a specific defect class such as `stale-cache`
 across issues. Leave ordinary runs unannotated.
 
-When a human supplies that ruling, the slate owner records it on the fix run
-through the locked writer. Use the same-repository introducing PR number,
-missed stage, finder slug (or `unknown`), and class slug in that order.
-For example, with the owner's existing lock and the support assets directory
-in `$support`, run
+The slate owner copies verified attribution from the issue into the open
+fix run using the locked writer. Use the same-repository PR number, missed
+stage, finder slug (or `unknown`), and class slug. Supply the owner token
+from lock acquisition explicitly on each call. Here `$support` names the
+support assets directory and `$owner_token` stands for the session's token.
 
 ```sh
-node "$support/run-record.mjs" intervention --slate "$slate" --session "$session" \
-  --run-id "$run_id" --kind other \
-  --note 'escaped-defect-v1 123 challenge bot stale-cache'
+node "$support/run-record.mjs" escaped-defect --slate "$slate" --session "$session" \
+  --owner-token "$owner_token" --run-id "$run_id" --introducing-pr 123 \
+  --missed-stage challenge --finder bot --class stale-cache
 ```
 
-This records a human intervention. Never fabricate one for an automated
-observation. The run schema validates the note. Retro projects it as
-`escape` with `introducing_pr`, `missed_stage`, `finder`, `class` and the
-intervention time `at`. Never hand-edit a live record.
+Attribution known before kickoff is metadata. Record any actual human
+intervention separately as usual. Repeating the same attribution is safe.
+A correction appends a later entry to `escaped_defects`, preserving history.
 
 Use `dev-flow-stats.mjs --repo "$repo" --trusted-actor-id "$actor" --record-dir "$runs"`
 with the parent of the retained run directories. Retro counts the latest
