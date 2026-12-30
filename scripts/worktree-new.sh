@@ -17,6 +17,8 @@
 #                     skips the live remote lookup for the branch name)
 #                     A new branch never inherits an upstream from the base.
 #   --no-install      skip the per-tree dependency install
+#   --lane            lease ports and a sandbox for a standalone lane
+#                     (orchestrated lanes get this at provision time)
 #
 # Exits non-zero with the fix in the message when a precondition is missing, and
 # rolls back a half-provisioned tree rather than leaving debris behind.
@@ -24,7 +26,7 @@ set -euo pipefail
 
 usage() {
     cat >&2 <<'EOF'
-Usage: task worktree:new -- <name> [--branch <branch>] [--base <ref>] [--no-install]
+Usage: task worktree:new -- <name> [--branch <branch>] [--base <ref>] [--no-install] [--lane]
 
 Creates .worktrees/<name> as a linked git worktree, installs this tree's
 dependencies, verifies git hooks fire inside it, and prints the ready path.
@@ -48,6 +50,7 @@ name=""
 branch=""
 base=""
 do_install=1
+lane=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -63,6 +66,10 @@ while [ "$#" -gt 0 ]; do
         [ "$#" -ge 2 ] || die "--base needs a value"
         base="$2"
         shift 2
+        ;;
+    --lane)
+        lane=1
+        shift
         ;;
     --no-install)
         do_install=0
@@ -1074,6 +1081,17 @@ if [ "$run_post_checkout" -eq 1 ] && [ -x "$hooks_dir/post-checkout" ]; then
     # stdin payload, so an immediate EOF loses nothing.
     (cd "$tree" && "$hooks_dir/post-checkout" "$null_oid" "$new_head" 1 </dev/null) ||
         die "the repository's post-checkout hook failed in $tree"
+fi
+
+if [ "$lane" -eq 1 ]; then
+    # Resolve the allocator in the main checkout, never in the new branch.
+    for skills in .agents/skills .claude/skills ai/skills/universal; do
+        helper="$main_root/$skills/orchestrate/assets/provision-lane.mjs"
+        [ ! -f "$helper" ] || break
+    done
+    [ -f "$helper" ] || die "--lane requires the orchestrate skill"
+    lane_env="$(node "$helper" lease "$tree")" || die "could not lease lane resources"
+    printf 'Lane environment: . %s\n' "$(shell_quote "$lane_env")"
 fi
 
 echo

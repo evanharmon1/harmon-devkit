@@ -424,6 +424,15 @@ if [ "$nested_found" -eq 1 ]; then
     die "remove those first (task worktree:rm -- <name> for each) — they are separate worktrees, not this one's contents, and --force does not override this"
 fi
 
+# Remember only whether this record carries a lane environment. Never source
+# it, and keep the lease through every refusal and failed removal.
+leased=0
+if [ "$tree_is_registered" -eq 1 ] && lease_admin="$(record_admin_dir "$tree")"; then
+    for marker in "$lease_admin"/dev-flow-lane-*.env; do
+        if [ -f "$marker" ]; then leased=1; fi
+    done
+fi
+
 if [ "$tree_exists" -eq 0 ]; then
     # A stale record is not automatically worthless. Its administrative
     # directory holds the HEAD the worktree was on, and when that HEAD is a
@@ -876,6 +885,17 @@ if [ -d "$tree" ]; then
     else
         die "$tree still holds files after removal — inspect it and delete it by hand"
     fi
+fi
+
+if [ "$leased" -eq 1 ]; then
+    # Older or foreign clones may lack the helper. The next allocation also
+    # reclaims absent worktrees in the original machine directory.
+    for skills in .agents/skills .claude/skills ai/skills/universal; do
+        helper="$main_root/$skills/orchestrate/assets/provision-lane.mjs"
+        [ -f "$helper" ] || continue
+        node "$helper" release "$lease_admin" || die "worktree removed but lease cleanup failed"
+        break
+    done
 fi
 
 # Empty leftovers are noise. A slash-delimited name like `feat/foo` leaves an
