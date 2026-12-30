@@ -2734,7 +2734,8 @@ const run = { schema: 2, run_id, initiated_by: 'human', started_at: at,
     ...(index < stages.length - 1 ? { exit: 'fixture transition' } : {}),
     ...(index === stages.length - 1 ? { remediation: { head: 'a'.repeat(40), findings: ['integration-r1-codex-cloud-1'] } } : {}) }))),
   receipts: [{ kind: "transition", stage: "integration" }, { kind: "pass", file: "integration-r1" }],
-  interventions: [], settlements: [], outcome: null, pr: { number: 634, url: "https://github.com/o/r/pull/634" }, promotion: null,
+  interventions: [{ kind: 'other', at, note: 'escaped-defect-v1 123 challenge codex-cli stale-cache' }],
+  settlements: [], outcome: null, pr: { number: 634, url: "https://github.com/o/r/pull/634" }, promotion: null,
   evidence_comments: [evidence], evidence_registrations: chain([{ id: evidence.id,
     author_actor_id: evidence.author_actor_id, login: evidence.login, payload_digest: evidence.digest,
     marker, registered_at: at }]), pr_bindings: chain([{ number: 634, url: "https://github.com/o/r/pull/634", bound_at: at }]), outcome_transitions: [] }
@@ -2750,6 +2751,10 @@ GH_ISSUES_JSON="$d/issues.json" GH_PR_JSON="$d/pr.json" GH_COMMENTS_DIR="$d/comm
 [ "$RC" -eq 0 ] && contains "$OUT" 'Remediation pushes: 1 / cap 4 (disclosed, unverified)' &&
     ok "real retained-record remediation count reaches the current-harvester report" ||
     bad "retained remediation count missing: $RC $ERR $OUT"
+
+contains "$OUT" 'Escaped defect from PR #123 · missed stage: challenge · finder: codex-cli · class: stale-cache' &&
+    ok "retained attribution reaches Markdown independently of the integration pass" ||
+    bad "escape attribution missing: $RC $ERR $OUT"
 
 echo "==> the real harvester rejects the trust-file entries this asset now rejects"
 d="$TMPROOT/trustagree"
