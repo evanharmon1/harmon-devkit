@@ -452,7 +452,21 @@ DEVFLOW_GATE_DIR="$gates" expect 0 run verify --wait-max 0
 status_json | jq -e '.machine.keep_free == 0.25' >/dev/null || fail "simulation read HOME"
 pass "simulated gates ignore the caller's memory reservation"
 
+fresh
+settings="$machine_root/.config/dev-flow/machine.toml"
+mkdir -p "$(dirname "$settings")"
+rm "$machine_root/sys/devices/system/cpu/online"
+printf 'cores = 2\n' >"$settings"
+status_json | jq -e '.machine.capacity.cores == null and .directory.path == null' >/dev/null ||
+    fail "a worker cap invented CPU capacity"
+expect 0 run verify --wait-max 0
+TASK_CONCURRENCY=1 expect 0 run verify --wait-max 0
+workers_are "verify 2 2" "verify 1 1"
+rm "$settings"
+pass "missing CPU probes leave slots unknown and preserve both worker limits"
+
 # Exercise ordinary home lookup without depending on real /proc or /sys.
+machine 204800 0 262144 64
 cat >"$tmp/host.mjs" <<'HOST'
 import fs from "node:fs";
 import os from "node:os";
@@ -474,12 +488,16 @@ NO_HOME_FIXTURE=1 host_runner status --json
 jq -e '.mode == "reserved" and .machine.keep_free == 0.25' "$tmp/out" >/dev/null || fail "reserved status needs HOME"
 NO_HOME_FIXTURE=1 host_runner run verify --wait-max 0
 rm "$home_settings"
+mkdir -p "$work/.config/dev-flow"
+printf 'cores = 1\n' >"$work/.config/dev-flow/machine.toml"
+relative_exit=0
+HOME=. host_runner status || relative_exit=$?
+[ "$relative_exit" -eq 125 ] && said err "absolute" || fail "relative HOME allowed checkout settings"
+rm "$work/.config/dev-flow/machine.toml"
 pass "ordinary hosts read HOME and reserved mode works without a home"
 
 fresh
 machine 30000 0 32768 8
-settings="$machine_root/.config/dev-flow/machine.toml"
-mkdir -p "$(dirname "$settings")"
 printf 'cores = 1\n' >"$work/machine.toml"
 baseline="$(status_json)"
 jq -e '.directory.named == false and .machine.capacity == {cores:8,memory_mb:24576}' <<<"$baseline" >/dev/null ||
@@ -532,6 +550,29 @@ said err "cannot read $settings" || fail "dangling machine link treated as absen
 expect 125 run check --wait-max 0
 rm "$settings"
 pass "malformed machine settings name the key before starting a gate"
+
+printf 'cores = 1\n' >"$tmp/valid-settings"
+ln -s "$tmp/valid-settings" "$settings"
+machine 30000 0 32768 8
+status_json | jq -e '.machine.capacity.cores == 1' >/dev/null || fail "regular symlink target ignored"
+rm "$settings"
+mkfifo "$settings"
+expect 125 status
+said err "regular file" || fail "machine FIFO not refused"
+mv "$settings" "$tmp/pipe"
+ln -s "$tmp/pipe" "$settings"
+expect 125 run check --wait-max 0
+said err "regular file" || fail "link to FIFO not refused"
+rm "$settings"
+for parent in "$machine_root/.config/dev-flow" "$machine_root/.config"; do
+    mv "$parent" "$tmp/config-target"
+    ln -s "$tmp/missing-target" "$parent"
+    expect 125 status
+    said err "cannot read $settings" || fail "broken settings directory link ignored"
+    rm "$parent"
+    mv "$tmp/config-target" "$parent"
+done
+pass "machine settings follow regular file links and refuse pipes and broken directory links"
 
 fresh
 machine 30000 0 32768 8
@@ -2073,13 +2114,22 @@ history="$(cost_history limited)"
 TASK_CONCURRENCY=1 measure_gate 0 run limited
 said err "limited peak " || fail "the caller-limited gate was not sampled"
 [ -d "$history" ] && [ -z "$(ls -A "$history")" ] || fail "caller-limited peak entered history"
+printf 'cores = 1\n' >"$settings"
+measure_gate 0 run limited
+said err "limited peak " || fail "configured worker cap prevented sampling"
+rm "$machine_root/sys/devices/system/cpu/online"
+measure_gate 0 run limited
+said err "1 worker(s)" || fail "configured cap lost with missing CPU probes"
+[ -z "$(ls -A "$history")" ] || fail "configured reduced-worker peak entered shared history"
+rm "$settings"
+machine 40000 0 65536 16
 TASK_CONCURRENCY=4 measure_gate 0 run limited
 jq -se 'length == 1 and .[0].green' "$history"/*.json >/dev/null || fail "full worker peak missing"
 machine 40000 0 65536 2
 TASK_CONCURRENCY=2 measure_gate 0 run limited
 jq -se 'length == 2' "$history"/*.json >/dev/null || fail "machine-limited peak missing"
 machine 40000 0 65536 16
-pass "only a caller limit below the class and machine suppresses a reading"
+pass "caller and machine file limits keep reduced-worker measurements out of shared history"
 # A real child dies after two observations. A kill without enough samples
 # leaves every prior file alone. A sampled exit 137 also contributes as red.
 history="$(cost_history killed)"

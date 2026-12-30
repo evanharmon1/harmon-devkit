@@ -89,12 +89,20 @@ function machineSettings() {
       if (error.code === "ERR_SYSTEM_ERROR" && error.info?.code === "ENOENT") return settings;
       throw error;
     }
+    if (!isAbsolute(home)) throw new Refusal("machine settings require an absolute home directory");
   }
-  const file = join(home, ".config", "dev-flow", "machine.toml");
+  const config = join(home, ".config");
+  const directory = join(config, "dev-flow");
+  const file = join(directory, "machine.toml");
   let text;
   try {
-    // A dangling link is present but unreadable. Only a missing entry is optional.
-    if (!lstatSync(file, { throwIfNoEntry: false })) return settings;
+    // A missing entry is optional. A link at any of these three entries must resolve.
+    for (const path of [config, directory, file]) {
+      const entry = lstatSync(path, { throwIfNoEntry: false });
+      if (!entry) return settings;
+      const target = entry.isSymbolicLink() ? statSync(path) : entry;
+      if (path === file && !target.isFile()) throw new Error("expected a regular file");
+    }
     text = readFileSync(file, "utf8");
   } catch (error) {
     throw new Refusal(`cannot read ${file}: ${error.message}`);
@@ -322,11 +330,11 @@ function gateCosts(gate, estimate, threshold) {
       if (samples >= 2) return { peak_kb, cpu_ms, samples };
     };
   }
-  function save(reading, exit, signal, end, callerLimited) {
+  function save(reading, exit, signal, end, workerLimited) {
     try {
       if (!reading || (signal && signal !== "SIGKILL") || stopSent || end?.outcome === "unknown") return;
       say(`${gate} peak ${reading.peak_kb} KiB, CPU ${reading.cpu_ms} ms over ${reading.samples} samples`);
-      if (callerLimited) return; // A smaller pool cannot predict the usual peak.
+      if (workerLimited) return; // A smaller pool cannot predict the usual peak.
       const time = Math.max(Date.now(), Number(basename(files()[0] ?? "0").slice(0, 13)) + 1);
       const file = join(dir, `${time}-${randomUUID()}.json`), temp = file + ".tmp";
       const fd = openSync(temp, "wx", 0o600);
@@ -641,12 +649,12 @@ function onStop(signal) {
 // `finish` writes a counted attempt's end down and reads the attempt back,
 // before the slot is given back. A counted run ends 0 only when that reads as
 // green, and its last line says how the attempt ended.
-function runGate(gate, args, slot, env, finish = null, costs = null, callerLimited = false) {
+function runGate(gate, args, slot, env, finish = null, costs = null, workerLimited = false) {
   const measured = args.length ? null : costs?.observe();
   child = spawn("task", args.length > 0 ? [gate, "--", ...args] : [gate], { stdio: "inherit", detached: true, env });
   const release = (exit, signal, reading) => {
     const end = finish === null ? null : finish(exit, signal, stopSent);
-    costs?.save(reading, exit, signal, end, callerLimited);
+    costs?.save(reading, exit, signal, end, workerLimited);
     if (slot !== null) {
       remove(slot.file);
       closeSync(slot.fd);
@@ -718,6 +726,7 @@ async function run(opts) {
   const costs = gateCosts(gate, estimate.memory_mb, threshold);
   const limit = process.env.TASK_CONCURRENCY;
   const caller = /^0*[1-9]\d*$/.test(limit) ? Number(limit) : Infinity;
+  const configured = settings.cores ?? Infinity;
   let workers, allotment;
   let announced;
   // The deadline is fixed here, on the monotonic clock, and nothing moves it.
@@ -763,7 +772,7 @@ async function run(opts) {
       const reading = costs?.reservation();
       const need = { ...estimate, memory_mb: reading?.memory_mb ?? estimate.memory_mb };
       allotment = Math.min(need.cores, machine.capacity.cores ?? need.cores);
-      workers = Math.min(allotment, caller);
+      workers = Math.min(allotment, configured, caller);
       let line = `${gate} is ${cost.class} (${cost.source}): ${need.cores} core(s), ${need.memory_mb} MB (${reading?.source ?? "class estimate"}), ${workers} worker(s)`;
       if (dir.path !== null && machine.unread.length === 0 &&
           (need.cores >= machine.capacity.cores || need.memory_mb >= machine.capacity.memory_mb))
@@ -796,8 +805,10 @@ async function run(opts) {
     await sleep(busy > 0 ? 200 : Math.max(0, Math.min(opts.poll * 1000, deadline - now)));
   }
   say(`admitted ${gate} after ${Math.round((performance.now() - started) / 1000)} s`);
+  // Older runners share history but do not know the machine file's worker cap.
+  const workerLimited = workers < allotment || configured < estimate.cores;
   return runGate(gate, opts.args, slot, { ...process.env, DEVFLOW_GATE_SLOT: slot === null ? "none" : slot.file,
-    TASK_CONCURRENCY: String(workers), DEVFLOW_GATE_WORKERS: String(workers) }, finish, costs, workers < allotment);
+    TASK_CONCURRENCY: String(workers), DEVFLOW_GATE_WORKERS: String(workers) }, finish, costs, workerLimited);
 }
 
 // The attempts of the issue of a run: how many, how the last one ended, an

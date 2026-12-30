@@ -85,11 +85,15 @@ still limits workers. Use the same effective directory for all lanes.
 until every participating runner supports the file. This includes the
 merge-base copy used by the round-push broker. Older copies would otherwise
 use a private directory and miss slots counted toward the slate ceiling.
+Wait until all copies support the file before relying on `cores` to limit
+workers. Older copies ignore that cap and share the same cost history.
 
 `run` and machine `status` read the file once per invocation and validate
 even overridden keys. An unknown, repeated or invalid setting stops the
 command with exit 125 and identifies the key and line. An unreadable file
-also stops the command, including a symlink with a missing target.
+also stops the command. The home path must be absolute. A file symlink
+must resolve to a regular file, and links at `.config` or `dev-flow` must
+resolve to directories.
 Use `status --json` to check `directory.path` and
 `machine.capacity` before starting a gate.
 
@@ -252,7 +256,9 @@ rereading history while waiting.
 
 At admission the runner sets `TASK_CONCURRENCY` and `DEVFLOW_GATE_WORKERS`
 for the gate and its children. Both get the smallest of the class's cores,
-the machine's known cores and the caller's positive whole `TASK_CONCURRENCY`.
+the machine's known cores, the configured `cores` limit and the caller's
+positive whole `TASK_CONCURRENCY`. If CPU detection fails, the configured
+limit still applies to workers and slot capacity remains unknown.
 An empty, zero or malformed value adds no limit. A caller can request serial
 execution with `TASK_CONCURRENCY=1`. The runner does not read `.taskrc.yml`,
 so set `TASK_CONCURRENCY` to preserve a lower limit from that file inside a gate.
@@ -286,7 +292,9 @@ from waited child ticks. Cores follow the class because averages hide bursts.
 Only outer gates without extra arguments that finish on their own with two or more
 samples contribute. Stopped or unknown runs do not. If the caller reduced the
 worker count below what the class and machine allow, the runner prints the
-measurement but leaves it out of history. Earlier peaks, including those from
+measurement but leaves it out of history. The same applies whenever the
+machine file sets `cores` below the class count, so a runner without the
+cap cannot lower its reservation based on those peaks. Earlier peaks, including those from
 uncapped runs, stay in the same window. Each saved run gets a private JSON file.
 Only the newest 32 remain, so even a red run can displace a peak. Damaged files are
 ignored. Without readable process data or usable history the class estimates apply.
