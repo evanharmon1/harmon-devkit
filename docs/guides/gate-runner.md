@@ -68,6 +68,7 @@ cost_runs = 5
 - `gate_dir` names an absolute path to the existing shared directory.
   The mount and lock checks below still apply.
 - `cores` and `memory_mb` are positive integer limits on slot capacity.
+  `cores` also caps each gate's `TASK_CONCURRENCY` and `DEVFLOW_GATE_WORKERS`.
   Memory is in MiB after the free share is set aside. These limits can
   only lower detected capacity. They leave live load and memory checks,
   missing readings, control group limits and slate ceilings in force.
@@ -80,11 +81,21 @@ cost_runs = 5
 override their respective file values. A smaller positive `TASK_CONCURRENCY`
 still limits workers. Use the same effective directory for all lanes.
 
+**During rollout, keep `DEVFLOW_GATE_DIR` set to the shared directory**
+until every participating runner supports the file. This includes the
+merge-base copy used by the round-push broker. Older copies would otherwise
+use a private directory and miss slots counted toward the slate ceiling.
+
 `run` and machine `status` read the file once per invocation and validate
 even overridden keys. An unknown, repeated or invalid setting stops the
 command with exit 125 and identifies the key and line. An unreadable file
-also stops the command. Use `status --json` to check `directory.path` and
+also stops the command, including a symlink with a missing target.
+Use `status --json` to check `directory.path` and
 `machine.capacity` before starting a gate.
+
+Tests that set `DEVFLOW_GATE_PROBE_ROOT` read `.config/dev-flow/machine.toml`
+under that simulated root alongside `proc` and `sys`. They never fall back
+to the caller's machine file.
 
 ## Mounting a shared directory
 

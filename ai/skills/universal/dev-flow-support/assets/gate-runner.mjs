@@ -32,7 +32,7 @@
 //   DEVFLOW_GATE_WORKERS     The runner overwrites this with the admitted worker count.
 //   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot it runs in,
 //                            or `none`. A runner started inside does not wait.
-//   DEVFLOW_GATE_PROBE_ROOT  Tests only: the root that /proc and /sys are under.
+//   DEVFLOW_GATE_PROBE_ROOT  Tests only: root for /proc, /sys and .config/dev-flow.
 import { accessSync, closeSync, constants as fsConstants, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -80,23 +80,35 @@ const readJson = (file) => { try { return JSON.parse(readFileSync(file, "utf8"))
 // Read one snapshot per admission. Never look in the checkout for host settings.
 // Parse each assignment separately so even a syntax error names its key.
 function machineSettings() {
-  const file = join(homedir(), ".config", "dev-flow", "machine.toml");
   const settings = Object.create(null);
+  // A simulated machine owns its settings even when its caller inherits HOME.
+  let home = process.env.DEVFLOW_GATE_PROBE_ROOT;
+  if (!home) {
+    try { home = homedir(); } catch (error) {
+      // An unmapped container UID can still use a named shared directory.
+      if (error.code === "ERR_SYSTEM_ERROR" && error.info?.code === "ENOENT") return settings;
+      throw error;
+    }
+  }
+  const file = join(home, ".config", "dev-flow", "machine.toml");
   let text;
   try {
+    // A dangling link is present but unreadable. Only a missing entry is optional.
+    if (!lstatSync(file, { throwIfNoEntry: false })) return settings;
     text = readFileSync(file, "utf8");
   } catch (error) {
-    if (error.code === "ENOENT") return settings;
     throw new Refusal(`cannot read ${file}: ${error.message}`);
   }
   for (const [index, line] of text.split("\n").entries()) {
     if (/^\s*(?:#|$)/.test(line)) continue;
-    const key = line.trim().split(/[\s=]/, 1)[0];
+    let key = line.trim().split(/[\s=]/, 1)[0];
     const refuse = (why) => { throw new Refusal(`${file}:${index + 1}: ${key} ${why}`); };
-    if (Object.hasOwn(settings, key)) refuse("is repeated");
     let entry;
     try { entry = parseToml(line); } catch { refuse("has invalid TOML syntax"); }
-    if (!Object.hasOwn(entry, key) || Object.keys(entry).length !== 1) refuse("needs one assignment per line");
+    const keys = Object.keys(entry);
+    if (keys.length !== 1) refuse("needs one assignment per line");
+    [key] = keys;
+    if (Object.hasOwn(settings, key)) refuse("is repeated");
     const value = entry[key];
     switch (key) {
       case "gate_dir":

@@ -442,10 +442,43 @@ workers_are() {
     [ "$(<"$STUB_DIR/workers")" = "$(printf '%s\n' "$@")" ] ||
         fail "expected workers for $*, got $(<"$STUB_DIR/workers")"
 }
-# Only the fixture HOME supplies machine settings. A checkout cannot set them.
+# A simulated machine must ignore even valid settings in the caller's HOME.
+fresh
+machine 204800 0 262144 64
+home_settings="$HOME/.config/dev-flow/machine.toml"
+mkdir -p "$(dirname "$home_settings")"
+printf 'keep_free = 0.8\n' >"$home_settings"
+DEVFLOW_GATE_DIR="$gates" expect 0 run verify --wait-max 0
+status_json | jq -e '.machine.keep_free == 0.25' >/dev/null || fail "simulation read HOME"
+pass "simulated gates ignore the caller's memory reservation"
+
+# Exercise ordinary home lookup without depending on real /proc or /sys.
+cat >"$tmp/host.mjs" <<'HOST'
+import fs from "node:fs";
+import os from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => read(/^\/(proc|sys)\//.test(file) ? process.env.FIXTURE + file : file, ...args);
+if (process.env.NO_HOME_FIXTURE) os.homedir = () => {
+  throw Object.assign(new Error("uv_os_homedir returned ENOENT"), { code: "ERR_SYSTEM_ERROR", info: { code: "ENOENT" } });
+};
+syncBuiltinESMExports();
+HOST
+host_runner() (
+    cd "$work"
+    DEVFLOW_GATE_DIR="$gates" FIXTURE="$machine_root" bounded "$tmp/out" "$tmp/err" node --import "$tmp/host.mjs" "$runner" "$@"
+)
+host_runner status --json
+jq -e '.machine.keep_free == 0.8' "$tmp/out" >/dev/null || fail "ordinary status ignored HOME"
+NO_HOME_FIXTURE=1 host_runner status --json
+jq -e '.mode == "reserved" and .machine.keep_free == 0.25' "$tmp/out" >/dev/null || fail "reserved status needs HOME"
+NO_HOME_FIXTURE=1 host_runner run verify --wait-max 0
+rm "$home_settings"
+pass "ordinary hosts read HOME and reserved mode works without a home"
+
 fresh
 machine 30000 0 32768 8
-settings="$HOME/.config/dev-flow/machine.toml"
+settings="$machine_root/.config/dev-flow/machine.toml"
 mkdir -p "$(dirname "$settings")"
 printf 'cores = 1\n' >"$work/machine.toml"
 baseline="$(status_json)"
@@ -454,7 +487,7 @@ jq -e '.directory.named == false and .machine.capacity == {cores:8,memory_mb:245
 rm "$work/machine.toml"
 cat >"$settings" <<EOF
 gate_dir = "$gates"
-cores = 2
+"cores" = 2
 memory_mb = 4096
 keep_free = 0.125
 cost_runs = 3
@@ -488,6 +521,15 @@ for bad in 'cores = 0' 'cores = 1.5' 'cores =' 'memory_mb = "4"' 'keep_free = 1'
     said err "${bad%% *}" || fail "run omitted key for $bad"
 done
 [ ! -e "$STUB_DIR/ran" ] || fail "malformed settings started a gate"
+rm "$settings"
+printf 'cores = 1\n"cores" = 2\n' >"$settings"
+expect 125 status
+said err "cores is repeated" || fail "duplicate quoted key missed"
+rm "$settings"
+ln -s "$tmp/missing-target" "$settings"
+expect 125 status
+said err "cannot read $settings" || fail "dangling machine link treated as absent"
+expect 125 run check --wait-max 0
 rm "$settings"
 pass "malformed machine settings name the key before starting a gate"
 
