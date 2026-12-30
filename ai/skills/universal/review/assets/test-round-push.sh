@@ -353,10 +353,10 @@ extract_closure() {
 policy_args=()
 scan_args=()
 closure_args_from() {
-    local dir=$1
+    local dir=$1 assets="${2:-ai/skills/universal}/dev-flow-support/assets"
     policy_args=(
         --policy "${dir}/.devflow.toml"
-        --devflow-policy-script "${dir}/ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs"
+        --devflow-policy-script "${dir}/${assets}/devflow-policy.mjs"
         --registry "${dir}/agent-registry.json"
         --task-targets "$task_targets_file"
     )
@@ -364,7 +364,7 @@ closure_args_from() {
     scan_args=(
         --gitleaks-script "${dir}/scripts/gitleaks-scan.sh"
         --gitleaks-config "${dir}/.gitleaks.toml"
-        --gate-runner-script "${dir}/ai/skills/universal/dev-flow-support/assets/gate-runner.mjs"
+        --gate-runner-script "${dir}/${assets}/gate-runner.mjs"
     )
 }
 
@@ -438,6 +438,54 @@ push_gated() {
         --sha "$sha" --expect "$expected" \
         --against "$merge_base" --closure-base "$merge_base_sha" "${policy_args[@]}" "${scan_args[@]}"
 }
+
+echo "  -> a reader vendored under .gemini/skills authorizes a round from the extracted base"
+root="$(new_fixture custom-reader)"
+cd "${root}/work"
+git_q . tag source-base
+mkdir -p .gemini/skills
+git_q . mv ai/skills/universal/dev-flow-support .gemini/skills/
+git_q . commit -m "test: install support under a custom skills destination"
+git_q . tag custom-base
+custom_base="$(git rev-parse HEAD)"
+mkdir "${root}/closure"
+git archive "$custom_base" | tar -x -C "${root}/closure"
+closure_args_from "${root}/closure" .gemini/skills
+scan_args+=(--run-record "$(fixture_record . run-custom)")
+code_sha="$(commit_on . "test: code" code.sh "code change")"
+custom_assets=.gemini/skills/dev-flow-support/assets
+
+# The earlier base has byte-identical files only in the source layout.
+# A path added on the branch must never fall through to that other copy.
+push_gated "$root" "$code_sha" absent source-base "$(git rev-parse source-base)"
+assert_rc 3
+[[ "$err" == *"$custom_assets/devflow-policy.mjs is not a regular file at --closure-base"* ]] ||
+    fail "the supplied installation must exist at the base: $err"
+
+for member in devflow-policy.mjs lib/toml-lite.mjs gate-runner.mjs lib/gate-ledger.mjs; do
+    printf '\n// changed after extraction\n' >>"${root}/closure/$custom_assets/$member"
+    push_gated "$root" "$code_sha" absent custom-base "$custom_base"
+    assert_rc 3
+    [[ "$err" == *"does not match $custom_assets/$member at --closure-base"* ]] ||
+        fail "expected a byte mismatch at the custom install for $member: $err"
+    git show "$custom_base:$custom_assets/$member" >"${root}/closure/$custom_assets/$member"
+done
+push_gated "$root" "$code_sha" absent custom-base "$custom_base"
+assert_rc 0
+[ "$(git -C "${root}/origin.git" rev-parse refs/heads/main)" = "$code_sha" ] ||
+    fail "the round using the custom reader did not reach the fixture remote"
+
+echo "  -> a base symlink's link text cannot serve as an extracted reader"
+ln -sf other.mjs "$custom_assets/devflow-policy.mjs"
+git_q . add "$custom_assets/devflow-policy.mjs"
+git_q . commit -m "test: link the installed reader"
+git_q . tag linked-base
+git show "linked-base:$custom_assets/devflow-policy.mjs" >"${policy_args[3]}"
+next_sha="$(commit_on . "test: next change" code.sh "next")"
+push_gated "$root" "$next_sha" "$code_sha" linked-base "$(git rev-parse linked-base)"
+assert_rc 3
+[[ "$err" == *"$custom_assets/devflow-policy.mjs is not a regular file at --closure-base"* ]] ||
+    fail "a matching link blob is not a reader: $err"
 
 echo "  -> usage errors are distinct"
 run
@@ -2458,6 +2506,41 @@ owner_push() {
     fi
     return "$owner_status"
 }
+
+echo "  -> the owner uses the merge base's skills destination even when the branch changes it"
+owner_custom_install() {
+    mkdir -p .gemini
+    mv ai/skills/universal .gemini/skills
+    printf 'dest: .gemini/skills\nagents:\n  dest: .gemini/agents\n' >.skills-sync.yaml
+}
+owner_fixture custom-install owner_custom_install
+owner_head="$(commit_on . 'test: redirect the branch manifest' .skills-sync.yaml 'dest: .agents/skills')"
+owner_push custom-install >"$test_tmp/owner-custom.log" 2>&1 || fail "custom owner push: $(cat "$test_tmp/owner-custom.log")"
+[ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_head" ] || fail 'custom owner push did not land'
+jq -e '.actions | length == 1 and .[0].state == "adopted"' "$owner_state" >/dev/null || fail 'custom owner push was not reconciled'
+
+owner_legacy_install() {
+    mkdir -p "$legacy_dir"
+    mv ai/skills/universal "$legacy_dir/skills"
+}
+for legacy_dir in .agents .claude; do
+    owner_fixture "legacy-$legacy_dir" owner_legacy_install
+    owner_head="$(commit_on . 'test: add a branch-only manifest' .skills-sync.yaml 'dest: .gemini/skills')"
+    owner_push legacy >"$test_tmp/owner-legacy.log" 2>&1 || fail "$legacy_dir owner push: $(cat "$test_tmp/owner-legacy.log")"
+    [ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_head" ] || fail "$legacy_dir push did not land"
+done
+
+owner_source_install() {
+    mkdir -p .claude .agents/skills
+    ln -s ../.agents/skills .claude/skills
+    ln -s ../../ai/skills/universal/review .agents/skills/review
+    printf 'dest: .claude/skills\n' >.skills-sync.yaml
+}
+owner_fixture source-links owner_source_install
+owner_head="$(commit_on . 'test: code' code.sh 'echo source')"
+owner_push source-links >"$test_tmp/owner-source.log" 2>&1 || fail "source owner push: $(cat "$test_tmp/owner-source.log")"
+[ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_head" ] || fail 'source owner push did not land'
+
 owner_fixture landed
 owner_head="$(commit_on "$root/work" 'test: owner change' code.sh 'echo owner')"
 owner_push landed >"$test_tmp/owner-landed.log" 2>&1 || fail "owner push: $(cat "$test_tmp/owner-landed.log")"
@@ -2630,6 +2713,21 @@ owner_refused_before_gate() {
 owner_nothing_reserved() {
     [ ! -e "$owner_state" ] || jq -e '(.actions // []) | length == 0' "$owner_state" >/dev/null
 }
+
+# An invalid or incomplete configured installation must not select the
+# otherwise working source copy. Refuse before reserving the event.
+owner_set_dest() { printf 'dest: %s\n' "$owner_dest" >.skills-sync.yaml; }
+owner_dest=.gemini/skills
+owner_fixture missing-install owner_set_dest
+commit_on . 'test: code' code.sh 'echo missing' >/dev/null
+owner_refused_before_gate missing-install 'merge base lacks review/assets/round-push.sh'
+owner_nothing_reserved || fail 'missing installation reserved a push'
+owner_dest=../skills
+owner_fixture unsafe-install owner_set_dest
+commit_on . 'test: code' code.sh 'echo unsafe' >/dev/null
+owner_refused_before_gate unsafe-install 'safe repository-relative dest'
+owner_nothing_reserved || fail 'unsafe installation reserved a push'
+
 owner_all_targets_taskfile() {
     cat >Taskfile.yml <<'EOF'
 version: '3'
