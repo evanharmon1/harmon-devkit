@@ -487,6 +487,50 @@ assert_rc 3
 [[ "$err" == *"$custom_assets/devflow-policy.mjs is not a regular file at --closure-base"* ]] ||
     fail "a matching link blob is not a reader: $err"
 
+echo "  -> loose support files skip a historical symlink and separate extractions keep the named layout"
+root="$(new_fixture loose-reader)"
+cd "${root}/work"
+mkdir -p .agents/skills .claude/skills/dev-flow-support/assets
+git_q . mv ai/skills/universal/dev-flow-support .agents/skills/
+ln -s other.mjs .claude/skills/dev-flow-support/assets/devflow-policy.mjs
+git_q . add .claude
+git_q . commit -m "test: install beside an earlier symlink candidate"
+git_q . tag loose-base
+loose_base="$(git rev-parse HEAD)"
+mkdir "$root/archive"
+git archive "$loose_base" | tar -x -C "$root/archive"
+cp -R "$root/archive/.agents/skills/dev-flow-support" "$root/archive/"
+closure_args_from "$root/archive" .
+scan_args+=(--run-record "$(fixture_record . run-loose)")
+code_sha="$(commit_on . "test: loose files" code.sh "one")"
+push_gated "$root" "$code_sha" absent loose-base "$loose_base"
+assert_rc 0
+
+closure_args_from "$root/archive" .agents/skills
+scan_args+=(--run-record "$(fixture_record . run-loose)")
+cp "$root/archive/.devflow.toml" "$root/.devflow.toml"
+policy_args[1]="$root/.devflow.toml"
+next_sha="$(commit_on . "test: nested extraction" code.sh "two")"
+push_gated "$root" "$next_sha" "$code_sha" loose-base "$loose_base"
+assert_rc 0
+mkdir "$root/policy"
+mv "$root/.devflow.toml" "$root/policy/"
+policy_args[1]="$root/policy/.devflow.toml"
+code_sha="$(commit_on . "test: separate policy" code.sh "three")"
+# Even byte-identical files cannot turn the named .claude symlink into the
+# regular .agents installation by falling through to a different candidate.
+mkdir -p "$root/other/.claude"
+cp -R "$root/archive/.agents/skills" "$root/other/.claude/"
+reader_path=${policy_args[3]}
+policy_args[3]="$root/other/.claude/skills/dev-flow-support/assets/devflow-policy.mjs"
+push_gated "$root" "$code_sha" "$next_sha" loose-base "$loose_base"
+assert_rc 3
+[[ "$err" == *".claude/skills/dev-flow-support/assets/devflow-policy.mjs is not a regular file"* ]] ||
+    fail "a named historical layout must not fall through: $err"
+policy_args[3]=$reader_path
+push_gated "$root" "$code_sha" "$next_sha" loose-base "$loose_base"
+assert_rc 0
+
 echo "  -> usage errors are distinct"
 run
 assert_rc 2
@@ -2536,10 +2580,27 @@ owner_source_install() {
     ln -s ../../ai/skills/universal/review .agents/skills/review
     printf 'dest: .claude/skills\n' >.skills-sync.yaml
 }
-owner_fixture source-links owner_source_install
-owner_head="$(commit_on . 'test: code' code.sh 'echo source')"
-owner_push source-links >"$test_tmp/owner-source.log" 2>&1 || fail "source owner push: $(cat "$test_tmp/owner-source.log")"
-[ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_head" ] || fail 'source owner push did not land'
+owner_skill_link() {
+    owner_source_install
+    printf 'dest: .agents/skills\n' >.skills-sync.yaml
+}
+owner_consumer_link() {
+    mkdir -p .agents .claude
+    mv ai/skills/universal .agents/skills
+    ln -s ../.agents/skills .claude/skills
+    printf 'dest: .claude/skills\n' >.skills-sync.yaml
+}
+owner_dash_install() {
+    mkdir ./-vendor
+    mv ai/skills/universal ./-vendor/skills
+    printf 'dest: ./-vendor/skills\n' >.skills-sync.yaml
+}
+for layout in owner_source_install owner_skill_link owner_consumer_link owner_dash_install; do
+    owner_fixture "$layout" "$layout"
+    owner_head="$(commit_on . 'test: code' code.sh 'echo source')"
+    owner_push layout >"$test_tmp/owner-layout.log" 2>&1 || fail "$layout: $(cat "$test_tmp/owner-layout.log")"
+    [ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_head" ] || fail "$layout push did not land"
+done
 
 owner_fixture landed
 owner_head="$(commit_on "$root/work" 'test: owner change' code.sh 'echo owner')"
@@ -2722,6 +2783,22 @@ owner_fixture missing-install owner_set_dest
 commit_on . 'test: code' code.sh 'echo missing' >/dev/null
 owner_refused_before_gate missing-install 'merge base lacks review/assets/round-push.sh'
 owner_nothing_reserved || fail 'missing installation reserved a push'
+mkdir "$test_tmp/bad-yq"
+printf '#!/bin/sh\nexit 1\n' >"$test_tmp/bad-yq/yq"
+chmod +x "$test_tmp/bad-yq/yq"
+PATH="$test_tmp/bad-yq:$PATH" owner_refused_before_gate bad-yq 'yq v4'
+owner_nothing_reserved || fail 'failed yq reserved a push'
+
+owner_outside_link() {
+    mkdir .gemini
+    ln -s "$root/work/ai/skills/universal" .gemini/skills
+    owner_set_dest
+}
+owner_fixture outside-install owner_outside_link
+commit_on . 'test: code' code.sh 'echo outside' >/dev/null
+owner_refused_before_gate outside-install 'outside the archived skills layout'
+owner_nothing_reserved || fail 'escaping link reserved a push'
+
 owner_dest=../skills
 owner_fixture unsafe-install owner_set_dest
 commit_on . 'test: code' code.sh 'echo unsafe' >/dev/null

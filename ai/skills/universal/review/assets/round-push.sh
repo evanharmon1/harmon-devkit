@@ -204,8 +204,10 @@ push additionally requires:
     canonical repository path in --closure-base (verified via `git show`,
     always run with replace refs disabled — see GIT_NO_REPLACE_OBJECTS
     near the top of this file) before any of them is read for any other
-    purpose. The reader path relative to the directory of --policy
-    identifies the skills destination in a layout-preserving extraction.
+    purpose. The owner (push-fix-round.sh) honors the merge-base skills
+    manifest. Direct callers can select any verified base installation
+    with --devflow-policy-script relative to the directory of --policy.
+    Separate extractions can name a historical layout by its path suffix.
     Loose files without a destination use the historical base paths.
     The reader's transitive dependency lib/toml-lite.mjs (resolved the same
     way Node resolves it, relative to --devflow-policy-script's own
@@ -743,6 +745,18 @@ required_target_for() {
     esac
 }
 
+# A symlink also has a blob. Its link text is never code, even when a
+# caller materializes those bytes as a regular file.
+base_regular_file() {
+    local entry
+    entry="$(git_with_args --literal-pathspecs ls-tree --full-tree "$closure_base" -- "$1")" ||
+        refuse "could not read $1 from --closure-base (${closure_base})"
+    case "$entry" in
+    100644\ blob\ * | 100755\ blob\ *) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
 # Verifies that CALLER_PATH's bytes are EXACTLY the blob at CANONICAL_PATH
 # in --closure-base, via `git show` — never trusting that a path merely
 # named on the command line actually came from that commit. Codex review,
@@ -764,7 +778,7 @@ required_target_for() {
 # later, and a Codex cloud review confirmed it was the one member this
 # function never checked.
 verify_closure_member() {
-    local caller_path=$1 canonical_path=$2 entry
+    local caller_path=$1 canonical_path=$2
 
     # Refused BEFORE the -f/cmp checks below, which both follow symlinks:
     # a symlinked --devflow-policy-script whose TARGET holds the expected
@@ -781,14 +795,8 @@ verify_closure_member() {
         refuse "${caller_path} is a symlink; a closure-resident path must be a regular file"
     [ -f "$caller_path" ] ||
         refuse "${caller_path} does not exist (expected the closure's ${canonical_path})"
-    # A symlink in the base also has a blob. Its link text is never code,
-    # even if the caller materialized those bytes as a regular file.
-    entry="$(git_with_args --literal-pathspecs ls-tree --full-tree "$closure_base" -- "$canonical_path")" ||
-        refuse "could not read ${canonical_path} from --closure-base (${closure_base})"
-    case "$entry" in
-    100644\ blob\ * | 100755\ blob\ *) ;;
-    *) refuse "${canonical_path} is not a regular file at --closure-base (${closure_base})" ;;
-    esac
+    base_regular_file "$canonical_path" ||
+        refuse "${canonical_path} is not a regular file at --closure-base (${closure_base})"
     same_as_base "$canonical_path" "$caller_path" ||
         refuse "${caller_path} does not match ${canonical_path} at --closure-base (${closure_base}) — the closure's provenance could not be verified"
 }
@@ -799,38 +807,45 @@ same_as_base() {
     git_with_args show "${closure_base}:$1" 2>/dev/null | cmp -s - "$2"
 }
 
-# The verified .devflow.toml sits at the root of a git archive. Use its
-# physical directory to strip only the extraction prefix, never a guessed
-# number of path components. A supplied install path selects exactly one
-# base path, even if a different installation also exists there. The caller
-# supplies no authority over bytes: verify_runner_closure checks the entire
-# set against that one directory in --closure-base before use.
+# A supplied install path selects exactly one base directory. The reader,
+# runner and both imports must all match that directory before use.
 resolve_policy_canonical() {
     local root dir candidate
+    local historical=(ai/skills/universal/dev-flow-support/assets
+        .claude/skills/dev-flow-support/assets .agents/skills/dev-flow-support/assets scripts)
     root="$(CDPATH= cd -P -- "$(dirname -- "$policy")" && pwd -P)" ||
         refuse "cannot locate the closure root for --policy"
     dir="$(CDPATH= cd -P -- "$(dirname -- "$devflow_policy_script")" && pwd -P)" ||
         refuse "cannot locate the directory of --devflow-policy-script"
     [ "${devflow_policy_script##*/}" = devflow-policy.mjs ] ||
         refuse "--devflow-policy-script must name the devflow-policy.mjs imported by the gate runner"
-    case "$dir" in
-    "$root"/*/dev-flow-support/assets | "$root"/scripts)
+    # A complete archive takes precedence, including a custom destination
+    # that happens to end with a historical name.
+    if [[ "$dir" == "$root"/*/dev-flow-support/assets || "$dir" == "$root"/scripts ]]; then
         devflow_policy_canonical="${dir#"$root"/}/devflow-policy.mjs"
-        return
-        ;;
-    */dev-flow-support/assets)
-        refuse "--devflow-policy-script is outside the --policy extraction root"
-        ;;
+        if git_with_args cat-file -e "$closure_base:$devflow_policy_canonical" 2>/dev/null; then
+            return
+        fi
+    fi
+    # An independently extracted policy can sit beside or above the archive.
+    # A historical suffix binds to that layout alone, even when absent.
+    for candidate in "${historical[@]}"; do
+        if [[ "$dir" == */"$candidate" ]]; then
+            devflow_policy_canonical="$candidate/devflow-policy.mjs"
+            return
+        fi
+    done
+    case "$dir" in
+    "$root"/dev-flow-support/assets) ;;
+    "$root"/*/dev-flow-support/assets) return ;; # verify only the supplied path
+    */dev-flow-support/assets) refuse "--devflow-policy-script is outside the --policy extraction root" ;;
     esac
 
     # Older callers can materialize individual files with git show, losing
     # the install path. Only then probe the historical layouts in order.
-    for candidate in ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs \
-        .claude/skills/dev-flow-support/assets/devflow-policy.mjs \
-        .agents/skills/dev-flow-support/assets/devflow-policy.mjs \
-        scripts/devflow-policy.mjs; do
-        if git_with_args cat-file -e "${closure_base}:${candidate}" 2>/dev/null; then
-            devflow_policy_canonical=$candidate
+    for candidate in "${historical[@]}"; do
+        if base_regular_file "$candidate/devflow-policy.mjs"; then
+            devflow_policy_canonical="$candidate/devflow-policy.mjs"
             return
         fi
     done
@@ -886,13 +901,13 @@ verify_scanner_closure() {
 # because a gate has run the branch's code in between.
 verify_runner_closure() {
     local dir canonical
-    dir="$(dirname "$devflow_policy_script")"
-    canonical="$(dirname "$devflow_policy_canonical")"
+    dir="$(dirname -- "$devflow_policy_script")"
+    canonical=${devflow_policy_canonical%/*}
     verify_closure_member "$devflow_policy_script" "$devflow_policy_canonical"
     verify_closure_member "${dir}/lib/toml-lite.mjs" "${canonical}/lib/toml-lite.mjs"
     verify_closure_member "$gate_runner_script" "${canonical}/gate-runner.mjs"
     verify_closure_member "${dir}/lib/gate-ledger.mjs" "${canonical}/lib/gate-ledger.mjs"
-    [ "$(cd "$(dirname "$gate_runner_script")" 2>/dev/null && pwd -P)" = "$(cd "$(dirname "$devflow_policy_script")" && pwd -P)" ] ||
+    [ "$(cd -- "$(dirname -- "$gate_runner_script")" 2>/dev/null && pwd -P)" = "$(cd -- "$dir" && pwd -P)" ] ||
         refuse "--gate-runner-script is not beside --devflow-policy-script, so the reader it imports is not the verified one"
 }
 

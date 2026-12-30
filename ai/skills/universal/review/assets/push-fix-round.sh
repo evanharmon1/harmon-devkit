@@ -102,19 +102,26 @@ if [ -n "$manifest_entry" ]; then
     esac
     # Validate before shell command substitution can strip a trailing
     # newline. Normalize dot and empty components like sync-skills.sh.
-    dest="$(git cat-file blob "$base:.skills-sync.yaml" | yq -o=json 'to_entries | .[] | select(.key == "dest") | .value' - | jq -ers '
+    git cat-file blob "$base:.skills-sync.yaml" |
+        yq -o=json 'to_entries | .[] | select(.key == "dest") | .value' - >"$work/dest.json" ||
+        fail 'could not parse the merge base .skills-sync.yaml with Mike Farah yq v4'
+    dest="$(jq -ers '
         select(length == 1) | .[0] | strings
         | select((startswith("/") or test("[[:cntrl:]]")) | not)
         | split("/") | map(select(. != "" and . != "."))
         | select(length > 0 and index("..") == null) | join("/")
-    ')" || fail 'merge base .skills-sync.yaml needs one safe repository-relative dest'
-    # In the source repository the configured path links back to the
-    # source broker. Use its tracked paths, never the symlink as a Git path.
-    if [ -L "$closure/$dest" ] &&
-        [ "$closure/$dest/review/assets/round-push.sh" -ef "$closure/ai/skills/universal/review/assets/round-push.sh" ]; then
-        dest=ai/skills/universal
-    fi
-    skills_roots=("$dest")
+    ' "$work/dest.json")" || fail 'merge base .skills-sync.yaml needs one safe repository-relative dest'
+    # Either the installation or the review skill itself may be linked.
+    # Bind all three assets to the broker's tracked sibling layout.
+    review_dir="$(CDPATH= cd -P -- "$closure/$dest/review/assets" 2>/dev/null && pwd -P)" ||
+        fail 'merge base lacks review/assets/round-push.sh at the configured destination'
+    case "$review_dir" in
+    "$closure"/*/review/assets)
+        dest=${review_dir#"$closure"/}
+        skills_roots=("${dest%/review/assets}")
+        ;;
+    *) fail 'configured review/assets resolves outside the archived skills layout' ;;
+    esac
 fi
 find_asset() {
     local path skills
