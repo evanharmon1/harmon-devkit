@@ -531,6 +531,23 @@ policy_args[3]=$reader_path
 push_gated "$root" "$code_sha" "$next_sha" loose-base "$loose_base"
 assert_rc 0
 
+echo "  -> loose support and scripts directories work with a separate policy"
+cp -R "$root/archive/dev-flow-support/assets" "$root/scripts"
+for loose_dir in archive/dev-flow-support/assets scripts; do
+    policy_args[3]="$root/$loose_dir/devflow-policy.mjs"
+    scan_args[5]="$root/$loose_dir/gate-runner.mjs"
+    next_sha="$(commit_on . "test: loose $loose_dir" code.sh "$loose_dir")"
+    push_gated "$root" "$next_sha" "$code_sha" loose-base "$loose_base"
+    assert_rc 0
+    code_sha=$next_sha
+done
+
+echo "  -> CDPATH cannot change whether a relative runner is beside the reader"
+scan_args[5]=scripts/../../scripts/gate-runner.mjs
+next_sha="$(commit_on . "test: relative runner" code.sh "relative")"
+CDPATH=. push_gated "$root" "$next_sha" "$code_sha" loose-base "$loose_base"
+assert_rc 0
+
 echo "  -> usage errors are distinct"
 run
 assert_rc 2
@@ -2574,6 +2591,12 @@ for legacy_dir in .agents .claude; do
     [ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_head" ] || fail "$legacy_dir push did not land"
 done
 
+owner_dual_install() {
+    mkdir .claude .agents
+    mv ai/skills/universal .claude/skills
+    cp -R .claude/skills .agents/
+    printf 'throw new Error("expected .claude before .agents")\n' >.agents/skills/dev-flow-support/assets/devflow-policy.mjs
+}
 owner_source_install() {
     mkdir -p .claude .agents/skills
     ln -s ../.agents/skills .claude/skills
@@ -2595,7 +2618,7 @@ owner_dash_install() {
     mv ai/skills/universal ./-vendor/skills
     printf 'dest: ./-vendor/skills\n' >.skills-sync.yaml
 }
-for layout in owner_source_install owner_skill_link owner_consumer_link owner_dash_install; do
+for layout in owner_dual_install owner_source_install owner_skill_link owner_consumer_link owner_dash_install; do
     owner_fixture "$layout" "$layout"
     owner_head="$(commit_on . 'test: code' code.sh 'echo source')"
     owner_push layout >"$test_tmp/owner-layout.log" 2>&1 || fail "$layout: $(cat "$test_tmp/owner-layout.log")"

@@ -92,7 +92,8 @@ tar -xf "$work/base.tar" -C "$work/closure"
 closure="$work/closure"
 # Read the manifest from the same commit as the archive. Neither a branch
 # edit nor an export-ignore attribute can hide a configured destination.
-skills_roots=(ai/skills/universal .agents/skills .claude/skills)
+# Match the manifest-free order in dev-flow-support's CLOSURE_READER_PATHS.
+skills_roots=(ai/skills/universal .claude/skills .agents/skills)
 manifest_entry="$(git ls-tree "$base" -- .skills-sync.yaml)" ||
     fail 'cannot inspect the merge base skills manifest'
 if [ -n "$manifest_entry" ]; then

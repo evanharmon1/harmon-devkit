@@ -807,43 +807,48 @@ same_as_base() {
     git_with_args show "${closure_base}:$1" 2>/dev/null | cmp -s - "$2"
 }
 
+physical_dir() {
+    CDPATH= cd -P -- "$1" && pwd -P
+}
+
 # A supplied install path selects exactly one base directory. The reader,
 # runner and both imports must all match that directory before use.
 resolve_policy_canonical() {
-    local root dir candidate
+    local root dir candidate supplied=
     local historical=(ai/skills/universal/dev-flow-support/assets
-        .claude/skills/dev-flow-support/assets .agents/skills/dev-flow-support/assets scripts)
-    root="$(CDPATH= cd -P -- "$(dirname -- "$policy")" && pwd -P)" ||
+        .claude/skills/dev-flow-support/assets .agents/skills/dev-flow-support/assets)
+    root="$(physical_dir "$(dirname -- "$policy")")" ||
         refuse "cannot locate the closure root for --policy"
-    dir="$(CDPATH= cd -P -- "$(dirname -- "$devflow_policy_script")" && pwd -P)" ||
+    dir="$(physical_dir "$(dirname -- "$devflow_policy_script")")" ||
         refuse "cannot locate the directory of --devflow-policy-script"
     [ "${devflow_policy_script##*/}" = devflow-policy.mjs ] ||
         refuse "--devflow-policy-script must name the devflow-policy.mjs imported by the gate runner"
-    # A complete archive takes precedence, including a custom destination
-    # that happens to end with a historical name.
-    if [[ "$dir" == "$root"/*/dev-flow-support/assets || "$dir" == "$root"/scripts ]]; then
-        devflow_policy_canonical="${dir#"$root"/}/devflow-policy.mjs"
-        if git_with_args cat-file -e "$closure_base:$devflow_policy_canonical" 2>/dev/null; then
-            return
-        fi
+    # Prefer the exact tracked destination even if it ends in a historical
+    # name. A separate policy may sit beside or above an archive.
+    if [[ "$dir" == "$root"/*/dev-flow-support/assets ]]; then
+        supplied=${dir#"$root"/}
     fi
-    # An independently extracted policy can sit beside or above the archive.
-    # A historical suffix binds to that layout alone, even when absent.
-    for candidate in "${historical[@]}"; do
-        if [[ "$dir" == */"$candidate" ]]; then
-            devflow_policy_canonical="$candidate/devflow-policy.mjs"
-            return
-        fi
-    done
-    case "$dir" in
-    "$root"/dev-flow-support/assets) ;;
-    "$root"/*/dev-flow-support/assets) return ;; # verify only the supplied path
-    */dev-flow-support/assets) refuse "--devflow-policy-script is outside the --policy extraction root" ;;
-    esac
+    if [ -z "$supplied" ] || ! git_with_args cat-file -e "$closure_base:$supplied/devflow-policy.mjs" 2>/dev/null; then
+        for candidate in "${historical[@]}"; do
+            if [[ "$dir" == */"$candidate" ]]; then
+                supplied=$candidate
+                break
+            fi
+        done
+    fi
+    # A generic scripts directory identifies a layout only on bases that
+    # track a reader there. Even a tracked symlink must face the mode check.
+    if [[ "$dir" == */scripts ]] && git_with_args cat-file -e "$closure_base:scripts/devflow-policy.mjs" 2>/dev/null; then
+        supplied=scripts
+    fi
+    if [ -n "$supplied" ]; then
+        devflow_policy_canonical="$supplied/devflow-policy.mjs"
+        return
+    fi
 
     # Older callers can materialize individual files with git show, losing
     # the install path. Only then probe the historical layouts in order.
-    for candidate in "${historical[@]}"; do
+    for candidate in "${historical[@]}" scripts; do
         if base_regular_file "$candidate/devflow-policy.mjs"; then
             devflow_policy_canonical="$candidate/devflow-policy.mjs"
             return
@@ -907,7 +912,7 @@ verify_runner_closure() {
     verify_closure_member "${dir}/lib/toml-lite.mjs" "${canonical}/lib/toml-lite.mjs"
     verify_closure_member "$gate_runner_script" "${canonical}/gate-runner.mjs"
     verify_closure_member "${dir}/lib/gate-ledger.mjs" "${canonical}/lib/gate-ledger.mjs"
-    [ "$(cd -- "$(dirname -- "$gate_runner_script")" 2>/dev/null && pwd -P)" = "$(cd -- "$dir" && pwd -P)" ] ||
+    [ "$(physical_dir "$(dirname -- "$gate_runner_script")")" = "$(physical_dir "$dir")" ] ||
         refuse "--gate-runner-script is not beside --devflow-policy-script, so the reader it imports is not the verified one"
 }
 
