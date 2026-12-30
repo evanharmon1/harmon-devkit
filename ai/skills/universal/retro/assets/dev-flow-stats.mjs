@@ -471,14 +471,14 @@ function createRegistryTrustResolver(repo, trustedActorIds) {
   };
 }
 
-function fetchIssueList(repo) {
+function fetchIssueList(repo, includePrs = false) {
   // state=all: a closed (merged, capped, abandoned) issue's run still
   // belongs in the closed-cohort denominator — the metric explicitly
   // counts abandoned/capped runs as failures, not as absent.
   return ghApiPaginated(
     `repos/${repo}/issues?state=all&per_page=100`,
     (item) => ({ number: item.number, pull_request: item.pull_request ?? null }),
-  ).filter((i) => !i.pull_request);
+  ).filter((i) => includePrs || !i.pull_request);
 }
 
 function issueNumberFromRunId(runId) {
@@ -1550,18 +1550,20 @@ function verifyProjections(body, chains) {
   }
 }
 
-// Legacy comment records do not pass through the local run schema validator.
-function recordedEscape(interventions) {
-  let escape = null;
-  for (const { kind, at, note } of interventions) {
-    if (!/^escaped-defect-v1( |$)/.test(note)) continue;
-    const match = /^escaped-defect-v1 ([1-9][0-9]*) ([a-z-]+) ([a-z0-9][a-z0-9-]*) ([a-z0-9][a-z0-9-]*)$/.exec(note);
-    if (kind !== "other" || !match || !RUN_STAGES.includes(match[2]) || !Number.isSafeInteger(Number(match[1]))) {
-      throw new EvidenceError("invalid escaped defect attribution");
+// Only a validated retained run can supply attribution. Check the complete
+// history before projecting it, even when a correction is past the cutoff.
+function recordedEscape(body, cutoff) {
+  let latest = null;
+  let previous = -Infinity;
+  for (const entry of body.escaped_defects ?? []) {
+    const at = Date.parse(entry.at);
+    if (!parseIsoDateArg("at", entry.at).ok || at < Date.parse(body.started_at) || at <= previous) {
+      throw new EvidenceError("invalid escaped defect chronology");
     }
-    escape = { introducing_pr: Number(match[1]), missed_stage: match[2], finder: match[3], class: match[4], at };
+    if (at <= cutoff) latest = entry;
+    previous = at;
   }
-  return escape;
+  return latest;
 }
 
 // `--as-of` reconstruction: validate the COMPLETE chain first (a break
@@ -1631,7 +1633,6 @@ function reconstructAsOf(body, cutoffIso, recordCreatedAt) {
     run_id: body.run_id,
     initiated_by: body.initiated_by,
     started_at: recordCreatedAt,
-    escape: recordedEscape(filtered.interventions),
     stage_transitions: filtered.stage_transitions,
     interventions: filtered.interventions,
     settlements: filtered.settlements,
@@ -2458,6 +2459,7 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
         }
       }
       runExitValidator(runValidationArgs, `${runId}/run.json`);
+      state.escape = recordedEscape(body, cutoff);
     } finally {
       rmSync(engineTmp, { recursive: true, force: true });
     }
@@ -2962,7 +2964,10 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
   }
 }
 
-function harvestRunsForIssue(repo, issueNumber, { trustedActorIds, asOf, recordDir = null, requestedRunId = null, repoRoot = process.cwd(), exitScriptPath = DEFAULT_EXIT_SCRIPT }, issueComments = fetchIssueComments(repo, issueNumber)) {
+function harvestRunsForIssue(repo, issueNumber, {
+  trustedActorIds, asOf, recordDir = null, requestedRunId = null, retainedOnly = false,
+  repoRoot = process.cwd(), exitScriptPath = DEFAULT_EXIT_SCRIPT,
+}, issueComments = fetchIssueComments(repo, issueNumber)) {
   const cutoffEpoch = asOf ? Date.parse(asOf) : Infinity;
   const withinCutoff = (comment) => Date.parse(comment.created_at) <= cutoffEpoch;
 
@@ -3007,6 +3012,9 @@ function harvestRunsForIssue(repo, issueNumber, { trustedActorIds, asOf, recordD
       }
     }
   }
+  // Escape metrics need only the current record. The cohort pass already
+  // harvested all legacy runs once, including any with this same ID.
+  if (retainedOnly) return currentRun ? [currentRun] : [];
   if (currentRun && currentRun.status === "record-missing") return [currentRun];
 
   // Current evidence is resolved before legacy discovery. A malformed legacy
@@ -3039,33 +3047,81 @@ function harvestRunsForIssue(repo, issueNumber, { trustedActorIds, asOf, recordD
   );
 }
 
-function discoverAllRuns(repo, options, retained = null) {
-  const issues = fetchIssueList(repo);
-  const runs = [];
-  for (const issue of issues) {
-    const comments = fetchIssueComments(repo, issue.number);
-    runs.push(...harvestRunsForIssue(repo, issue.number, options, comments));
-    if (!retained) continue;
-    // Only trusted issue markers select retained records. Reuse the full
-    // single-run verifier and keep current local state out of cohort scoring.
-    const ids = new Set();
-    for (const comment of comments) {
-      const marker = parseEvidenceSummaryMarker(comment.body);
-      if (marker?.dest !== "issue" || !options.trustedActorIds.has(commentActorId(comment)) ||
-          Date.parse(comment.created_at) > Date.parse(options.asOf)) continue;
-      const issueId = issueNumberFromRunId(marker.runId);
-      if (issueId === null || issueId === issue.number) ids.add(marker.runId);
-    }
-    for (const requestedRunId of ids) {
-      const selected = harvestRunsForIssue(repo, issue.number, { ...options, requestedRunId }, comments)
-        .find((run) => run.runId === requestedRunId);
-      if (selected?.status !== "ok" || !selected.state.escape) continue;
-      if (retained.has(requestedRunId)) {
-        throw new EvidenceError(`escaped defect run ${JSON.stringify(requestedRunId)} has multiple issue bindings`);
-      }
-      retained.set(requestedRunId, selected);
+// Visit each remote destination once for discovery. A marker is only a
+// candidate. Loading it still requires the normal single-run trust checks.
+function escapeCandidates(comments, destination, number, options, coverage) {
+  const ids = new Set();
+  for (const comment of comments) {
+    if (!options.trustedActorIds.has(commentActorId(comment)) ||
+        !isCommentVisibleAsOf(comment, Date.parse(options.asOf))) continue;
+    const marker = parseEvidenceSummaryMarker(comment.body);
+    if (marker?.dest === destination) ids.add(marker.runId);
+    if (!marker && EVIDENCE_SUMMARY_PREFIX_RE.test(comment.body)) {
+      (destination === "issue" ? coverage.issues : coverage.prs).add(number);
     }
   }
+  return ids;
+}
+
+function discoverAllRuns(repo, options, coverage = null) {
+  const issues = fetchIssueList(repo, Boolean(coverage));
+  const runs = [];
+  const prCandidates = new Map();
+  const unbound = new Map();
+  if (coverage) {
+    for (const pr of issues.filter((item) => item.pull_request)) {
+      try {
+        const ids = escapeCandidates(fetchPrComments(repo, pr.number), "pr", pr.number, options, coverage);
+        for (const id of ids) {
+          const number = issueNumberFromRunId(id);
+          if (number === null) {
+            unbound.set(id, pr.number);
+            continue;
+          }
+          if (!prCandidates.has(number)) prCandidates.set(number, new Set());
+          prCandidates.get(number).add(id);
+        }
+      } catch (error) {
+        if (!(error instanceof GhError)) throw error;
+        coverage.prs.add(pr.number);
+      }
+    }
+  }
+  const bindings = new Map();
+  for (const issue of issues) {
+    if (issue.pull_request) continue;
+    const number = issue.number;
+    const comments = fetchIssueComments(repo, number);
+    runs.push(...harvestRunsForIssue(repo, number, options, comments));
+    if (!coverage) continue;
+    const ids = escapeCandidates(comments, "issue", number, options, coverage);
+    for (const id of prCandidates.get(number) ?? []) ids.add(id);
+    prCandidates.delete(number);
+    for (const requestedRunId of ids) {
+      const canonical = issueNumberFromRunId(requestedRunId);
+      if (canonical !== null && canonical !== number) {
+        coverage.issues.add(number);
+        continue;
+      }
+      if (bindings.has(requestedRunId)) {
+        coverage.issues.add(bindings.get(requestedRunId));
+        coverage.issues.add(number);
+        continue;
+      }
+      bindings.set(requestedRunId, number);
+      unbound.delete(requestedRunId);
+      try {
+        const [selected] = harvestRunsForIssue(repo, number, { ...options, requestedRunId, retainedOnly: true }, comments);
+        if (selected?.status !== "ok") coverage.issues.add(number);
+        else if (selected.state.escape) coverage.runs.push({ issueNumber: number, runId: requestedRunId, entry: selected.state.escape });
+      } catch (error) {
+        if (!(error instanceof EvidenceError || error instanceof GhError)) throw error;
+        coverage.issues.add(number);
+      }
+    }
+  }
+  for (const number of prCandidates.keys()) coverage.issues.add(number);
+  for (const number of unbound.values()) coverage.prs.add(number);
   return runs;
 }
 
@@ -3293,21 +3349,26 @@ function firstKickoffEpoch(issueRuns) {
 
 // The fix issue identifies the defect across retries, passes and evidence
 // formats. A later explicit attribution supersedes the earlier one.
-function summarizeEscapes(runs, since, asOf) {
+function summarizeEscapes(coverage, since) {
   const byIssue = new Map();
-  for (const run of runs) {
-    const entry = run.state?.escape;
-    if (!entry || Date.parse(entry.at) > Date.parse(asOf) || (since && Date.parse(entry.at) < Date.parse(since))) continue;
-    const previous = byIssue.get(run.issueNumber);
-    if (!previous || Date.parse(entry.at) >= Date.parse(previous.at)) byIssue.set(run.issueNumber, entry);
+  for (const { issueNumber, runId, entry } of coverage?.runs ?? []) {
+    if (coverage.issues.has(issueNumber) || (since && Date.parse(entry.at) < Date.parse(since))) continue;
+    const previous = byIssue.get(issueNumber);
+    const delta = previous && Date.parse(entry.at) - Date.parse(previous.entry.at);
+    if (!previous || delta > 0 || (delta === 0 && runId > previous.runId)) byIssue.set(issueNumber, { runId, entry });
   }
-  const escapes = [...byIssue.values()];
+  const escapes = [...byIssue.values()].map(({ entry }) => entry);
   function counts(field, minimum = 1) {
     const totals = new Map();
     for (const entry of escapes) totals.set(entry[field], (totals.get(entry[field]) ?? 0) + 1);
     return Object.fromEntries([...totals].filter(([, n]) => n >= minimum).sort(([a], [b]) => a.localeCompare(b)));
   }
-  return { total: escapes.length, by_stage: counts("missed_stage"), by_finder: counts("finder"), recurring_classes: counts("class", 2) };
+  return {
+    total: escapes.length, by_stage: counts("missed_stage"), by_finder: counts("finder"), recurring_classes: counts("class", 2),
+    incomplete_issues: [...(coverage?.issues ?? [])].sort((a, b) => a - b),
+    ...(coverage?.prs.size ? { incomplete_prs: [...coverage.prs].sort((a, b) => a - b) } : {}),
+    ...(!coverage ? { unavailable: "no-record-dir" } : {}),
+  };
 }
 
 function computeClosedCohortMetric(repo, runsByIssue, { staleAfterDays, asOf, since }) {
@@ -3506,7 +3567,7 @@ function renderTrajectory(run) {
   return {
     run_id: run.runId,
     issue: run.issueNumber,
-    escape: run.state.escape,
+    escape: run.state.escape ?? null,
     initiated_by: run.state.initiated_by,
     started_at: run.state.started_at,
     outcome: run.state.outcome,
@@ -4201,22 +4262,19 @@ function cliMetrics(args) {
   // --as-of already provides. An explicit --as-of is untouched; this only
   // fills in the otherwise-implicit default, once, before either call.
   const effectiveAsOf = asOf ?? new Date().toISOString();
-  const retained = new Map();
-  if (args["record-dir"] !== undefined && (typeof args["record-dir"] !== "string" || !statSync(args["record-dir"], { throwIfNoEntry: false })?.isDirectory())) {
-    console.error("dev-flow-stats: --record-dir requires an existing directory");
-    return 2;
-  }
+  const paths = retainedPaths(args);
+  if (!paths) return 2;
+  const coverage = paths.recordDir ? { runs: [], issues: new Set(), prs: new Set() } : null;
   let runs;
   try {
-    runs = discoverAllRuns(args.repo, { trustedActorIds, asOf: effectiveAsOf,
-      recordDir: args["record-dir"], repoRoot: args["repo-root"] || defaultRepoRoot() }, args["record-dir"] ? retained : null);
+    runs = discoverAllRuns(args.repo, { trustedActorIds, asOf: effectiveAsOf, ...paths }, coverage);
   } catch (err) {
     console.error(`dev-flow-stats: ${err.message}`);
     return err instanceof EvidenceError ? 3 : 2;
   }
   const metric = computeClosedCohortMetric(args.repo, groupRunsByIssue(runs), { staleAfterDays, asOf: effectiveAsOf, since });
 
-  metric.escapes = summarizeEscapes([...runs, ...retained.values()], since, effectiveAsOf);
+  metric.escapes = summarizeEscapes(coverage, since);
   if (args.json) {
     console.log(JSON.stringify(metric, null, 2));
   } else {
@@ -4225,6 +4283,10 @@ function cliMetrics(args) {
     console.log(`answered-prompts: ${metric.answered_prompts_count} (reported separately; excluded from success metric)`);
     console.log(`asked: ${metric.asked_count}`);
     const formatCounts = (counts) => Object.entries(counts).map(([key, n]) => `${key}=${n}`).join(", ") || "none";
+    if (!coverage) console.log("escape coverage unavailable: supply --record-dir");
+    else if (coverage.issues.size || coverage.prs.size) {
+      console.log(`escape coverage incomplete: issues [${metric.escapes.incomplete_issues}], PRs [${metric.escapes.incomplete_prs ?? []}]`);
+    }
     console.log(`recorded escapes: ${metric.escapes.total}`);
     console.log(`escapes by missed stage: ${formatCounts(metric.escapes.by_stage)}`);
     console.log(`escapes by finder: ${formatCounts(metric.escapes.by_finder)}`);
@@ -4275,6 +4337,27 @@ function defaultRepoRoot() {
   return process.cwd();
 }
 
+function retainedPaths(args) {
+  for (const flag of ["record-dir", "repo-root", "exit-script"]) {
+    if (args[flag] === undefined) continue;
+    const arg = requiredArgValue(flag, args[flag]);
+    if (!arg.ok) {
+      console.error(arg.error);
+      return null;
+    }
+    try {
+      const info = statSync(arg.value);
+      if (flag === "exit-script" ? info.isFile() : info.isDirectory()) continue;
+    } catch {
+      // Missing and unreadable paths are both usage errors.
+    }
+    console.error(`dev-flow-stats: --${flag} requires an existing ${flag === "exit-script" ? "file" : "directory"}: ${arg.value}`);
+    return null;
+  }
+  return { recordDir: args["record-dir"] ?? null, repoRoot: args["repo-root"] ?? defaultRepoRoot(),
+    exitScriptPath: args["exit-script"] ?? DEFAULT_EXIT_SCRIPT };
+}
+
 function cliRun(args) {
   const trustedActorIds = requireTrustedActorIds(args);
   if (!trustedActorIds) return 2;
@@ -4289,42 +4372,11 @@ function cliRun(args) {
     return 2;
   }
   const asOf = asOfArg.value;
-  const recordDirRequired = requiredArgValue("record-dir", args["record-dir"]);
-  if (!recordDirRequired.ok) {
-    console.error(recordDirRequired.error);
-    return 2;
-  }
-  if (recordDirRequired.value !== null && !existsSync(recordDirRequired.value)) {
-    console.error(`dev-flow-stats: --record-dir path does not exist: ${recordDirRequired.value}`);
-    return 2;
-  }
-  let exitScriptPath = DEFAULT_EXIT_SCRIPT;
-  if (recordDirRequired.value !== null) {
-    const exitScriptRequired = requiredArgValue("exit-script", args["exit-script"]);
-    if (!exitScriptRequired.ok) {
-      console.error(exitScriptRequired.error);
-      return 2;
-    }
-    exitScriptPath = exitScriptRequired.value || DEFAULT_EXIT_SCRIPT;
-    if (!existsSync(exitScriptPath)) {
-      console.error(`dev-flow-stats: exit script does not exist: ${exitScriptPath}`);
-      return 2;
-    }
-  }
-  // harmon-devkit#1001 challenge round 6/7 (P2), confirmed and fixed: this
-  // path used to hardcode process.cwd() for the local-record trajectory's
-  // repository root, ignoring this same flag the --replay path already
-  // accepts and validates (below), and failing when invoked from a
-  // repository subdirectory even without the flag.
-  const repoRoot = args["repo-root"] || defaultRepoRoot();
-  if (typeof repoRoot !== "string" || !existsSync(repoRoot)) {
-    console.error(`dev-flow-stats: --repo-root path does not exist: ${repoRoot}`);
-    return 2;
-  }
-
+  const paths = retainedPaths(args);
+  if (!paths) return 2;
   let runs;
   try {
-    runs = discoverRunsForId(args.repo, args.run, { trustedActorIds, asOf, recordDir: recordDirRequired.value, repoRoot, exitScriptPath });
+    runs = discoverRunsForId(args.repo, args.run, { trustedActorIds, asOf, ...paths });
   } catch (err) {
     console.error(`dev-flow-stats: ${err.message}`);
     return err instanceof EvidenceError ? 3 : 2;

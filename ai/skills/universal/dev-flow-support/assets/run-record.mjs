@@ -28,6 +28,8 @@
 //   run-record.mjs upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --actor ID --instruction TEXT [--at TS]
 //                                 --policy FILE (--merge-base-policy FILE|--merge-base-policy-absent) [--repo-root DIR] [--exit-engine FILE]
 //   run-record.mjs revoke-upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --grant-at TS --actor ID --instruction TEXT [--at TS]
+//   run-record.mjs escaped-defect --slate ID --session ID --owner-token TOKEN --run-id ID
+//                               --introducing-pr N --missed-stage STAGE --finder SLUG --class SLUG [--at TS]
 //   run-record.mjs intervention --slate ID --session ID --run-id ID --kind asked|other|prompt --note TEXT [--ruling FILE] [--at TS]
 //                               [--decision approved|denied --command TEXT [--answered-by orchestrator|human]]
 //   run-record.mjs integration-review-capture --slate ID --session ID --run-id ID --state FILE
@@ -1914,6 +1916,23 @@ const MUTATORS = {
       throw new Refusal(error.message)
     }
     return `remediation recovery for stage_transitions[${index}]`
+  },
+  'escaped-defect'(record, args) {
+    guardTimestamp(record, args.at)
+    const pr = Number(args['introducing-pr'])
+    if (!/^[1-9][0-9]*$/.test(args['introducing-pr']) || !Number.isSafeInteger(pr)) {
+      throw new UsageError('--introducing-pr must be a positive safe integer')
+    }
+    if (new Date(args.at).toISOString().slice(0, 19) !== args.at.slice(0, 19)) {
+      throw new UsageError('--at must be a valid calendar timestamp')
+    }
+    const entry = { introducing_pr: pr, missed_stage: args['missed-stage'], finder: args.finder, class: args.class }
+    const history = record.escaped_defects ??= []
+    const previous = history.at(-1)
+    if (previous && Object.keys(entry).every((key) => entry[key] === previous[key])) return null
+    if (previous && !isBefore(previous.at, args.at)) throw new Refusal('a correction requires a later timestamp')
+    history.push({ ...entry, at: args.at })
+    return 'escaped defect attribution'
   },
   intervention(record, args, context) {
     if (!['asked', 'other', 'prompt'].includes(args.kind)) throw new UsageError('--kind must be asked, other or prompt')
@@ -4849,6 +4868,10 @@ function main(argv) {
   if (command === 'lock') {
     const [sub, ...flags] = rest
     return lockCommand(sub, parseScopeFlags(parseFlags(flags)))
+  }
+  if (command === 'escaped-defect') {
+    const flags = new Set(['slate', 'session', 'owner-token', 'run-id', 'introducing-pr', 'missed-stage', 'finder', 'class', 'at'])
+    return recordMutation(command, parseFlags(rest, flags, new Set()))
   }
   if (command === 'solo-init') return soloInit(parseFlags(rest, VALUE_FLAGS, BOOLEAN_FLAGS, new Set(['operator-pin'])))
   if (command === 'lane-init') {
