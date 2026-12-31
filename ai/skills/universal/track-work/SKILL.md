@@ -839,6 +839,16 @@ have caught it and the finder that missed it independently. Never infer the
 stage from a reviewer. Reuse a specific defect class such as `stale-cache`
 across issues. Leave ordinary runs unannotated.
 
+Before kickoff for a fix, confirm that one governing `dev-flow-support`
+package can read and write all required evidence, including `escaped_defects`
+when attribution applies. Check the writer commands and schemas. For changes
+to governing policy, registry or support assets, use the merge base package
+for both recording and advancement as required by `review` (its operator-pinned
+package on first adoption). If compatibility is uncertain or the package
+lacks support, stop and escalate before changing the record. Keep provenance
+on the issue. Never strip fields, skip a required record or substitute
+candidate tools.
+
 When a fix run opens, the lock owner checks the issue's **Provenance**.
 For a slate lane, capture attribution only after successful activation,
 including a successful retry. If activation fails, leave `run.json` unchanged
