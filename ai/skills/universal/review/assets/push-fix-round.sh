@@ -64,19 +64,34 @@ done
 for value in "$run_id" "$active_state" "$generation" "$event" "$remote" "$branch" "$host" "$repo" "$against" "$scratch_dir"; do
     [ -n "$value" ] || usage
 done
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
 root="$(git rev-parse --show-toplevel)"
 asset_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+monitor="$asset_dir/../../orchestrate/assets/dev-flow-monitor.sh"
 # The run owner invokes this installed script directly. Resolve only its
 # trusted sibling, never a helper found via the feature tree or its manifest.
 # The launcher sources this same transaction once under the checkout lock.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    run_state="$("$monitor" state-path --run-id "$run_id" --repo-root "$root")"
+    run_lease="${run_state%/*}/lane-lease.json"
     common="$(git rev-parse --path-format=absolute --git-common-dir)"
     admin="$(git rev-parse --absolute-git-dir)"
     key=main
     if [ ! "$admin" -ef "$common" ]; then key="linked-${admin##*/}"; fi
     marker="$common/dev-flow-lease-$key.json"
-    if [ -e "$marker" ]; then
+    lease_id=
+    # The run names the required grant even if its checkout is missing
+    # or the branch now lives in another worktree. A standalone lease is
+    # local to the checkout that created it, never to a reused admin name.
+    if [ -e "$run_lease" ] || [ -L "$run_lease" ]; then
+        [ -f "$run_lease" ] && [ ! -L "$run_lease" ] || fail 'invalid run lease'
+        lease_id="$(jq -er --arg run "$run_id" --arg generation "$generation" '
+            select(.run_id == $run and (.generation | tostring) == $generation)
+            | .id | strings | select(length > 0)' "$run_lease")" || fail 'invalid lane lease for this run generation'
+    elif [ -e "$marker" ] && { [ "$key" = main ] || [ ! -f "$marker.anchor" ] || [ "$marker.anchor" -ef "$admin/commondir" ]; }; then
         lease_id="$(jq -er '.id | strings | select(length > 0)' "$marker")" || fail 'invalid lane lease'
+    fi
+    if [ -n "$lease_id" ]; then
         launcher="$asset_dir/../../orchestrate/assets/provision-lane.mjs"
         launcher="$(node -p 'require("node:fs").realpathSync(process.argv[1])' "$launcher")" || fail 'missing installed lane launcher'
         case "$launcher" in "$root"/*) fail 'cannot load the lane launcher from the feature worktree' ;; esac
@@ -85,7 +100,6 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         exec node "$launcher" run "$lease_id" -- bash -c 'source "$1" "${@:2}"' _ "$asset_dir/push-fix-round.sh" "${owner_args[@]}"
     fi
 fi
-monitor="$asset_dir/../../orchestrate/assets/dev-flow-monitor.sh"
 cd "$root"
 [ "$(git symbolic-ref --quiet --short HEAD)" = "$branch" ] || fail 'branch mismatch'
 [ -z "$(git status --porcelain --untracked-files=all)" ] || fail 'commit changes before pushing'

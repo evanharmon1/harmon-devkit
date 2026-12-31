@@ -298,6 +298,8 @@ function laneEnvironment(result, tree) {
   const f = fixture()
   const result = JSON.parse(node(f.repo, command, f.args()))
   const lease = JSON.parse(readFileSync(result.lease_file))
+  assert.deepEqual(JSON.parse(readFileSync(join(result.record_directory, 'lane-lease.json'))),
+    { run_id: result.run_id, generation: result.generation, id: lease.id })
   const record = join(pool, 'lane-' + lease.slot + '.json')
   const owner = JSON.parse(readFileSync(record))
   const leaseFor = tree => node(tree, command, ['lease', tree])
@@ -307,6 +309,18 @@ function laneEnvironment(result, tree) {
   const count = slots().length
   assert.equal(leaseFor(f.repo), result.launcher)
   assert.equal(slots().length, count)
+  const copy = join(temporary, 'copied-repo')
+  cpSync(f.repo, copy, { recursive: true })
+  const launchFrom = (cwd, overrides = {}) => spawnSync('bash', ['-c', result.launcher + ' echo ran'],
+    { cwd, env: { ...process.env, ...overrides }, encoding: 'utf8' })
+  assert.notEqual(launchFrom(copy).status, 0, 'copy borrowed the live original grant')
+  assert.notEqual(spawnSync(process.execPath, [command, 'lease', copy]).status, 0)
+  assert.deepEqual(JSON.parse(readFileSync(record)), owner)
+  const sibling = join(temporary, 'different-checkout')
+  git(f.repo, 'worktree', 'add', '-q', '--detach', sibling)
+  assert.notEqual(launchFrom(sibling, { GIT_DIR: join(f.repo, '.git'), GIT_WORK_TREE: f.repo }).status, 0,
+    'inherited repository selectors chose another checkout')
+  assert.equal(run().status, 0)
   writeFileSync(record, JSON.stringify({ ...owner, namespace: 'other-container', admin: '/missing/admin', worktree: '/missing/tree' }))
   const other = fixture()
   leaseFor(other.repo)
@@ -324,6 +338,22 @@ function laneEnvironment(result, tree) {
   assert.equal(slots().length, count + 2)
   assert.notEqual(run().status, 0)
   console.log('PASS: branch-independent checkout, namespace isolation and verified reattachment')
+}
+
+// A fresh clone reusing both paths has no ownership proof. Neither it
+// nor an old command may adopt the previous grant at that address.
+{
+  const f = fixture()
+  const old = node(f.repo, command, ['lease', f.repo])
+  const count = slots().length
+  rmSync(f.repo, { recursive: true })
+  git(temporary, 'init', '-q', f.repo)
+  const current = node(f.repo, command, ['lease', f.repo])
+  assert.notEqual(current, old)
+  assert.equal(slots().length, count, 'replacing the clone leaked its predecessor slot')
+  assert.notEqual(spawnSync('bash', ['-c', old + ' true'], { cwd: f.repo }).status, 0)
+  assert.equal(spawnSync('bash', ['-c', current + ' true'], { cwd: f.repo }).status, 0)
+  console.log('PASS: an unrelated replacement clone retires the vanished local grant')
 }
 
 // An ordinary retry in the wrong pool cannot erase the only proof of
@@ -370,6 +400,23 @@ function laneEnvironment(result, tree) {
   const pkg = join(tree, 'package')
   mkdirSync(pkg)
   assert.equal(execFileSync('bash', ['-c', result.launcher + ' pwd -P'], { cwd: pkg, encoding: 'utf8' }).trim(), pkg)
+  // Inject a stop synchronously between creation of the detached group
+  // and return from spawn. A handler registered after spawn misses it.
+  const startup = join(temporary, 'startup.mjs')
+  writeFileSync(startup, `
+    import cp from 'node:child_process'
+    import { syncBuiltinESMExports } from 'node:module'
+    const spawn = cp.spawn
+    cp.spawn = (...args) => {
+      const child = spawn(...args)
+      process.emit('SIGTERM', 'SIGTERM')
+      return child
+    }
+    syncBuiltinESMExports()
+  `)
+  const interrupted = spawnSync(process.execPath, ['--import', startup, command, 'run',
+    JSON.parse(readFileSync(result.lease_file)).id, '--', 'sleep', '1'], { cwd: pkg })
+  assert.equal(interrupted.signal, 'SIGTERM', interrupted.stderr.toString())
   // A stop sent only to the wrapper must reach the running child. Keep
   // the child alive through cleanup and prove the wrapper waits for it.
   const ready = join(temporary, 'running')
@@ -2153,11 +2200,32 @@ function reactivatedLane(name) {
   for (const name of ['DEVFLOW_GATE_SLOT', 'DEVFLOW_GATE_KEEP_FREE']) delete env[name]
   Object.assign(env, { DEVFLOW_GATE_PROBE_ROOT: machine, FIXTURE_LEASE_LOG: join(temporary, 'broker-lease.log') })
   for (const key of Object.keys(result.environment)) delete env[key]
-  const pushed = spawnSync('bash', [
+  const ownerPush = (cwd, generation = '1') => spawnSync('bash', [
     resolve(assets, '../../review/assets/push-fix-round.sh'), '--fix-test', 'test:lane', '--run-id', 'run-one-a2',
-    '--active-state', result.active_state_path, '--generation', '1', '--event', 'catch-up-1', '--remote', 'origin',
+    '--active-state', result.active_state_path, '--generation', generation, '--event', 'catch-up-1', '--remote', 'origin',
     '--branch', f.lane.branch, '--host', 'github.com', '--repo', 'owner/repo', '--against', 'refs/remotes/origin/main',
-    '--scratch-dir', join(temporary, 'reactivated-push')], { cwd: tree, encoding: 'utf8', env })
+    '--scratch-dir', join(temporary, 'reactivated-push')], { cwd, encoding: 'utf8', env })
+  const before = readFileSync(state, 'utf8')
+  const refuseLease = (cwd, generation) => {
+    const attempt = ownerPush(cwd, generation)
+    assert.notEqual(attempt.status, 0)
+    assert.match(attempt.stderr, /lease/i)
+    assert.equal(readFileSync(state, 'utf8'), before, 'lease refusal changed the reservation')
+    assert.ok(!existsSync(env.FIXTURE_LEASE_LOG))
+  }
+  refuseLease(tree, '2')
+  renameSync(result.lease_file, result.lease_file + '.missing')
+  refuseLease(tree)
+  renameSync(result.lease_file + '.missing', result.lease_file)
+  git(tree, 'switch', '-q', '--detach')
+  const moved = join(temporary, 'moved-branch')
+  git(f.repo, 'worktree', 'add', '-q', moved, f.lane.branch)
+  refuseLease(moved)
+  node(moved, command, ['lease', moved])
+  refuseLease(moved)
+  git(f.repo, 'worktree', 'remove', moved)
+  git(tree, 'switch', '-q', f.lane.branch)
+  const pushed = ownerPush(tree)
   assert.equal(pushed.status, 0, pushed.stdout + pushed.stderr)
   const { DEVFLOW_PORT_START, DEVFLOW_PORT_END, DEVFLOW_SANDBOX } = result.environment
   const logged = readFileSync(env.FIXTURE_LEASE_LOG, 'utf8').split('\n')
