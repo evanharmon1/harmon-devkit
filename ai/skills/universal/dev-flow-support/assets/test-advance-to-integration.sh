@@ -37,11 +37,14 @@ if [ "$1" = security ] && [ -n "\${STUB_LEASE:-}" ]; then
     printf '%s %s %s\\n' "$DEVFLOW_PORT_START" "$DEVFLOW_PORT_END" "$DEVFLOW_SANDBOX" >"$STUB_LEASE"
     perl -MFcntl=:flock -e 'open(my $d, "<", shift) or die; exit(flock($d, LOCK_EX | LOCK_NB) ? 1 : 0)' "$(git rev-parse --absolute-git-dir)" &&
         echo locked >>"$STUB_LEASE"
-    if [ "$STUB_SECURITY" = descendant ]; then
-        (echo child-started; echo child-stderr >&2; sleep 2; echo survived >"$STUB_LEASE.late") &
-        wait
-        exit 0
+fi
+if [ "$STUB_SECURITY" = descendant ]; then
+    (echo "$1 child-started"; echo child-stderr >&2; sleep 2; echo "$1" >>"$STUB_LEASE.late") &
+    if [ "$1" = security ]; then
+        DEVFLOW_GATE_SLOT= DEVFLOW_GATE_PROBE_ROOT="${stub}" node "${support}/gate-runner.mjs" run verify --wait-max 0
     fi
+    wait
+    exit 0
 fi
 case "$1" in security) mode="\${STUB_SECURITY:-0}" ;; guard:closing-keywords) mode="\${STUB_GUARD:-0}"; [ -n "\${PR_BODY:-}" ] || exit 7 ;; *) mode=missing ;; esac
 case "$mode" in missing) echo "task: Task \\"$1\\" does not exist" >&2; exit 200 ;; sleep) sleep 30 ;; kill) kill -9 $$ ;; commit) git commit -q --allow-empty -m gate ;; *) exit "$mode" ;; esac
@@ -69,6 +72,7 @@ process.exit(3)
 `)
 chmodSync(join(bin, 'task'), 0o755); chmodSync(join(bin, 'gh'), 0o755)
 const baseEnv = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_CONFIG_GLOBAL: join(tmp, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' }
+delete baseEnv.DEVFLOW_LEASED_PRE_PR // Only the fixture's owner can place its task in a leased group.
 for (const k of Object.keys(baseEnv)) if (/^(STUB_|RUN_RECORD_OWNER_TOKEN$)/.test(k)) delete baseEnv[k]
 const read = (p) => JSON.parse(readFileSync(p, 'utf8'))
 const put = (p, v) => writeFileSync(p, `${JSON.stringify(v, null, 2)}\n`)
@@ -243,8 +247,8 @@ f.sh('git', ['checkout', '--', '.devflow.toml'])
 assert.equal(calls(), '', 'no gate or GitHub call before an advance verdict')
 console.log('PASS: only an advance verdict on the captured head starts the chain')
 
-// The trusted stage owner comes from outside the checkout. The current
-// version holds the lease just for the task. Older versions need a prefix.
+// The trusted stage owner comes from outside the checkout. Schema support
+// and cancellation of the leased task are separate preconditions.
 {
   const lane = fixture({ converge: ['challenge', 'review'] })
   const pool = join(tmp, 'gate pool'), trace = join(tmp, 'gate-lease')
@@ -259,8 +263,7 @@ console.log('PASS: only an advance verdict on the captured head starts the chain
   const launcher = join(skills, 'orchestrate/assets/provision-lane.mjs')
   const marker = join(lane.repo, '.git/dev-flow-lease-main.json')
   assert.ok(!existsSync(marker), 'legacy gate allocated a grant')
-  const prefix = execFileSync(process.execPath, [launcher, 'lease', lane.repo],
-    { cwd: tmp, env: { ...baseEnv, ...env }, encoding: 'utf8' }).trim()
+  execFileSync(process.execPath, [launcher, 'lease', lane.repo], { cwd: tmp, env: { ...baseEnv, ...env } })
   const { id, environment } = read(marker)
   const binding = join(lane.dir, 'lane-lease.json')
   const lease = { run_id: lane.record().run_id, generation: 1, id }
@@ -281,61 +284,29 @@ console.log('PASS: only an advance verdict on the captured head starts the chain
   const digested = structuredClone(legacy)
   digested.receipts.find(r => r.kind === 'pass').digest = 'sha256:' + 'a'.repeat(64)
   const attributed = { ...legacy, escaped_defects: [{ ...defect, seq: 0, prev_digest: 'genesis', digest: chainDigest(defect, 'genesis') }] }
-  const policy = join(older, 'base.toml')
-  writeFileSync(policy, lane.sh('git', ['show', lane.base + ':.devflow.toml']))
-  writeFileSync(join(older, 'advance-to-integration.sh'), `
-echo advance >>"${stub}/calls.log"
-[[ $# == 4 && $1 == --repo-root && $2 == "$PWD" && $3 == --merge-base-policy && $4 == "$base_support/base.toml" ]] || exit 2
-[[ -n "$RUN_RECORD_OWNER_TOKEN" ]] || exit 2
-node --input-type=module -e '
-  const { validateFile } = await import(process.env.base_support + "/run-record.mjs")
-  validateFile("run", process.env.run_file, "governing run")
-' || exit 2
-exec task "${read(join(lane.dir, 'policy.json')).gates.pre_pr}"
-`)
-  const recipe = '<gate prefix> bash "${base_support:?}/advance-to-integration.sh" --repo-root "$PWD" "${advance_args[@]}"'
-  const olderAdvance = (saved) => spawnSync('bash', ['-c', 'advance_args=("$@")\n' + recipe.replace('<gate prefix>', () => saved),
-    'owner', '--merge-base-policy', policy], { cwd: lane.repo, encoding: 'utf8',
-    env: { ...baseEnv, ...env, STUB_SECURITY: '0', RUN_RECORD_OWNER_TOKEN: 'fixture', base_support: older, run_file: runFile } })
+  const { validateFile: validateOlder } = await import(join(older, 'run-record.mjs'))
+  put(runFile, legacy)
+  validateOlder('run', runFile, 'older package')
   for (const [record, field] of [[digested, 'digest'], [attributed, 'escaped_defects']]) {
-    resetStubs()
     put(runFile, record)
     validateFile('run', runFile, 'supported package')
-    const refused = olderAdvance(prefix)
-    assert.equal(refused.status, 2, refused.stderr)
-    assert.match(refused.stderr, new RegExp('unexpected property ' + field))
-    assert.equal(calls(), 'advance\n', 'the grant cannot make an incompatible writer reach the gate')
+    assert.throws(() => validateOlder('run', runFile, 'older package'), new RegExp('unexpected property ' + field))
     assert.deepEqual(read(runFile), record)
   }
   resetStubs()
-  put(runFile, legacy)
-  const wrapped = olderAdvance(prefix)
-  assert.equal(wrapped.status, 0, wrapped.stderr)
-  assert.equal(calls(), 'advance\ntask security\n')
   const locked = [environment.DEVFLOW_PORT_START, environment.DEVFLOW_PORT_END, environment.DEVFLOW_SANDBOX].join(' ') + '\nlocked\n'
-  assert.equal(readFileSync(trace, 'utf8'), locked)
-  resetStubs()
-  const stale = olderAdvance(prefix.replace(id, '00000000-0000-4000-8000-000000000000'))
-  assert.notEqual(stale.status, 0)
-  assert.match(stale.stderr, /lane lease has changed/)
-  assert.equal(calls(), '', 'stale prefix started the older command')
   rmSync(trace)
   expect(advance(), 3, 'terminal-blocker', 'standalone leased task')
   assert.equal(readFileSync(trace, 'utf8'), locked, 'solo gate ignored its checkout lease')
   resetStubs()
   renameSync(join(pool, 'lane-0.json'), join(pool, 'lost'))
-  const missing = olderAdvance(prefix)
-  assert.notEqual(missing.status, 0)
-  assert.match(missing.stderr, /lane lease missing or reassigned/)
-  assert.equal(calls(), '', 'missing grant started the older command')
   expect(advance(), 3, 'terminal-blocker', 'lost standalone grant')
   assert.equal(calls(), '', 'lost standalone lease reached the gate')
   renameSync(join(pool, 'lost'), join(pool, 'lane-0.json'))
   const instructions = readFileSync(join(support, '../SKILL.md'), 'utf8').split('## Starting a gate')[1].split('\n## ')[0]
-  assert.match(instructions.split(recipe)[0].replace(/\s+/g, ' '), /Before creating a run.*recorder.*writer.*schema.*digest.*escaped_defects/,
-    'missing governing package compatibility check before the launcher recipe')
-  assert.ok(instructions.includes(recipe), 'missing owner recipe for a pre-lease merge base')
-  console.log('PASS: the documented prefix protects an older direct pre_pr gate and refuses stale or missing grants before advance')
+  assert.match(instructions.replace(/\s+/g, ' '), /Before creating a run.*recorder.*writer.*schema.*digest.*escaped_defects/,
+    'missing governing package compatibility check')
+  console.log('PASS: the governing schema must accept planned fields and the owner must verify the standalone lease')
 
   const sibling = join(tmp, 'reused')
   const subdir = join(lane.repo, 'subdir')
@@ -381,18 +352,19 @@ exec task "${read(join(lane.dir, 'policy.json')).gates.pre_pr}"
     environment.DEVFLOW_SANDBOX].join(' ') + '\nlocked\n')
   resetStubs()
   const beforeTimeout = lane.record()
-  // The child inherits the captured streams, so a survivor writes its
+  // Both children inherit the captured streams, so a survivor writes its
   // sentinel before spawnSync can see EOF. No timing guess or PID probe.
   const timeout = advance('descendant')
   expect(timeout, 3, 'terminal-blocker', 'leased task timeout')
   assert.match(timeout.stderr, /ETIMEDOUT/)
-  assert.match(timeout.stderr, /child-started/)
+  assert.match(timeout.stderr, /security child-started/)
+  assert.match(timeout.stderr, /verify child-started/)
   assert.match(timeout.stderr, /child-stderr/)
   expect(advance(), 3, 'terminal-blocker', 'immediate leased retry')
-  assert.equal(calls(), 'task security\ntask security\n')
+  assert.equal(calls(), 'task security\ntask verify\ntask security\n')
   assert.match(readFileSync(trace, 'utf8'), /locked\n$/)
   assert.deepEqual(lane.record(), beforeTimeout)
-  assert.ok(!existsSync(trace + '.late'), 'timed-out gate child survived the task')
+  assert.ok(!existsSync(trace + '.late'), 'a direct or nested gate child survived the leased timeout')
   for (const change of [{ generation: 2 }, { run_id: 'other' }, { id: undefined }, { id: '00000000-0000-4000-8000-000000000000' }]) {
     resetStubs()
     put(binding, { ...lease, ...change })

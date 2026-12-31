@@ -16,7 +16,7 @@ set -euo pipefail
 # The runner's own variables. A verify that itself runs under a runner would
 # otherwise make every case here a nested gate in somebody else's directory.
 unset DEVFLOW_GATE_DIR DEVFLOW_GATE_KEEP_FREE DEVFLOW_GATE_SLOT DEVFLOW_GATE_PROBE_ROOT DEVFLOW_GATE_COST_RUNS
-unset TASK_CONCURRENCY DEVFLOW_GATE_WORKERS
+unset TASK_CONCURRENCY DEVFLOW_GATE_WORKERS DEVFLOW_LEASED_PRE_PR
 # The stub's directory starts from an empty value of this script's own: no
 # directory named in the environment is ever deleted here.
 STUB_DIR=
@@ -722,16 +722,23 @@ ended "$closed"
 [ -z "$(slot_files "$own_gates")" ] || fail "a runner whose stderr was closed left its slot behind"
 pass "a reader of stderr that went away does not end the runner or fail its gate"
 
-for route in runner group; do
+for route in runner group leased; do
     fresh
-    STUB_MODE=signals launch signal run check
+    if [ "$route" = leased ]; then
+        DEVFLOW_LEASED_PRE_PR=1 STUB_MODE=signals launch signal run check
+    else
+        STUB_MODE=signals launch signal run check
+    fi
     wait_for "the gate to start" entered 1
     wait_for "the gate's command to start" test -e "$STUB_DIR/command-ready"
-    # The runner leads the group it was launched in. The gate must be in
-    # another one, or a signal to the runner's group would reach it twice:
-    # once directly and once forwarded. Two copies sent that close together
-    # can merge into one, so the count below alone could not show it.
-    [ "$(cat "$STUB_DIR/gate-group")" != "$(ps -o pgid= -p "$launched" | tr -d ' ')" ] || fail "the gate runs in the runner's process group"
+    # Only the leased pre-PR owner supplies a group for the entire gate.
+    # Otherwise signals are forwarded to a separate group. Counts alone
+    # cannot distinguish two closely spaced signals that merged into one.
+    if [ "$route" = leased ]; then
+        [ "$(<"$STUB_DIR/gate-group")" = "$launched" ] || fail "nested gate detached from the leased group"
+    else
+        [ "$(<"$STUB_DIR/gate-group")" != "$launched" ] || fail "the gate runs in the runner's process group"
+    fi
     if [ "$route" = runner ]; then
         kill -TERM "$launched"
     else
@@ -3482,6 +3489,10 @@ pass "every line that could start a heavy gate with task has its reason, and the
 support_skill="$repo_root/ai/skills/universal/dev-flow-support/SKILL.md"
 starting="$(awk '/^## Starting a gate$/ { inside = 1; next } /^## / { inside = 0 } inside { print }' "$support_skill")"
 [ -n "$starting" ] || fail "the support skill has no section on starting a gate"
+if grep -qE '<gate prefix>.*advance-to-integration\.sh' <<<"$starting"; then
+    fail "the lease prefix cannot make an older advance command cancel its gate"
+fi
+grep -qF 'timeout-safe lease support' <<<"$starting" || fail "missing leased pre-PR dispatch requirement"
 for stated in 'node <support-dir>/gate-runner.mjs run <gate>' 'node <runner> run <gate> --record <record directory>' \
     'gate-runner.mjs status --record <record directory>' 'gate-runner.mjs reopen --record <record directory>' \
     "The runner's last line says how a counted run ended" 'but its attempt does not read as green' \

@@ -237,7 +237,8 @@ async function main(o, bind) {
     // Give only this gate a process group. Keep both lease locks until the
     // group has been signalled and its leader reaped, even on interruption.
     return new Promise(resolve => {
-      const child = spawn(...command, { cwd: root, stdio, detached: true, env: { ...process.env, ...grant.environment } })
+      const env = { ...process.env, ...grant.environment, DEVFLOW_LEASED_PRE_PR: '1' }
+      const child = spawn(...command, { cwd: root, stdio, detached: true, env })
       child.once('error', error => resolve({ error }))
       if (!child.pid) return
       let error

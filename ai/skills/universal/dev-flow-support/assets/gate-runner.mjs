@@ -32,6 +32,8 @@
 //   DEVFLOW_GATE_WORKERS     The runner overwrites this with the admitted worker count.
 //   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot it runs in,
 //                            or `none`. A runner started inside does not wait.
+//   DEVFLOW_LEASED_PRE_PR    Set to 1 by the leased advance owner. Its process
+//                            group covers every subgate, independent of slots.
 //   DEVFLOW_GATE_PROBE_ROOT  Tests only: root for /proc, /sys and .config/dev-flow.
 import { accessSync, closeSync, constants as fsConstants, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
@@ -247,7 +249,8 @@ function memorySample(proc, leader) {
     if (!stat) continue; // gone between list and read
     const [, parent, , session] = fields(stat);
     if (!session) return NaN;
-    if (Number(session) === leader) members.add(pid);
+    // Under a leased advance the task is the subtree root but has no session of its own.
+    if (Number(pid) === leader || Number(session) === leader) members.add(pid);
     if (!children.has(parent)) children.set(parent, []);
     children.get(parent).push(pid);
   }
@@ -625,18 +628,22 @@ function nested() {
   }
 }
 
-// The gate gets its own process group, and each stop signal this runner
+// Normally the gate gets its own process group, and each stop signal this runner
 // receives is forwarded to that group. `task` does not stop its command for a
 // signal sent to `task` alone, and forces its exit on the third, so the signal
 // has to reach the commands too, and once, whether it was sent to this runner
 // or to its whole group. The handlers are installed first: a signal that comes
 // while the gate is being started reaches it once it exists; before that the
 // runner ends by the signal.
+// A leased pre-PR owner cancels its entire group on timeout. Never detach a
+// subgate from that group or forward a signal the group already received.
+const ownsGateGroup = process.env.DEVFLOW_LEASED_PRE_PR !== "1";
 let child = null;
 let stopSent = null; // the first stop signal sent on: a gate that was told to stop has shown nothing
 function onStop(signal) {
   if (child?.pid !== undefined) {
     stopSent ??= signal;
+    if (!ownsGateGroup) return;
     try { process.kill(-child.pid, signal); } catch { /* the gate has ended */ }
     return;
   }
@@ -652,7 +659,7 @@ function onStop(signal) {
 // green, and its last line says how the attempt ended.
 function runGate(gate, args, slot, env, finish = null, costs = null, workerLimited = false) {
   const measured = args.length ? null : costs?.observe();
-  child = spawn("task", args.length > 0 ? [gate, "--", ...args] : [gate], { stdio: "inherit", detached: true, env });
+  child = spawn("task", args.length > 0 ? [gate, "--", ...args] : [gate], { stdio: "inherit", detached: ownsGateGroup, env });
   const release = (exit, signal, reading) => {
     const end = finish === null ? null : finish(exit, signal, stopSent);
     costs?.save(reading, exit, signal, end, workerLimited);
