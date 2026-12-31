@@ -4440,6 +4440,7 @@ echo "==> track-work: the documented escape command works with explicit fixture 
 escape_dir="$slate_repo/.git/dev-flow-v2/runs/run-1"
 mkdir -p "$escape_dir"
 jq '.run_id = "run-1" | .receipts = []' ai/schemas/fixtures/run.schema/valid/fresh-kickoff.json >"$escape_dir/run.json"
+printf '%s\n' "$slate_name" >"$escape_dir/owner-slate"
 # Compare the literal example to the invocation below. Never execute Markdown.
 example="$(sed -n '/^node "\$support\/run-record.mjs" escaped-defect /{p;n;p;n;p;}' ai/skills/universal/track-work/SKILL.md)"
 [ "$example" = 'node "$support/run-record.mjs" escaped-defect --slate "$slate" --session "$session" \

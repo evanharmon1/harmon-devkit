@@ -172,31 +172,25 @@ or the support package, use the merge base's recorder and
 `advance-to-integration.sh` together. Keep the same approved package
 throughout the run.
 
-The external prefix supplies only the lease grant. If compatibility is
-unknown or a field is unsupported, stop before the write and preserve all
-evidence. Never strip fields or substitute tools from the feature worktree.
-When the trusted command verifies the lease itself, invoke it once without a
-prefix. If a compatible merge-base copy predates lease support and runs
-`pre_pr` directly, wrap the **entire older command** as follows.
+Before dispatch, verify **timeout-safe lease support** in the approved,
+trusted `advance-to-integration.sh` and every nested gate runner. The owner
+must verify the lease, cancel the whole gate process group on timeout and
+wait for the task to exit before releasing the lease. The lease prefix alone
+cannot add cancellation to an older advance command. Never wrap one to
+run a leased `pre_pr` gate.
 
-Enter the leased worktree root with the original `DEVFLOW_GATE_DIR` setting.
-Replace `<gate prefix>` with the exact `node …/provision-lane.mjs run ID --`
-prefix from the lane brief or standalone setup. Verify the launcher is the
-trusted external provisioning copy and the grant belongs to this checkout.
-For a bound run, match the ID against `lane-lease.json` for the active run
-and generation. Stop if any identity, launcher or pool is uncertain or the
-prefix refuses. Never guess an ID or use helpers from the feature worktree.
+If either check fails or support is unknown, stop before writing or
+dispatching. Preserve all evidence and ask the operator for a compatible
+governing package or an updated merge base. Never strip fields or substitute
+tools from the feature worktree.
 
-Set `base_support` to the absolute path of the trusted merge base's
-`dev-flow-support/assets`. Keep the normal advance arguments, including the
-same merge-base policy inputs, in the Bash array `advance_args`. Omit
-`--repo-root` from the array and supply the owner token only through
-`RUN_RECORD_OWNER_TOKEN` in the command environment. Keep the merge base's
-engine by omitting `--exit-engine`. Run once, with no separate gate invocation.
-
-```bash
-<gate prefix> bash "${base_support:?}/advance-to-integration.sh" --repo-root "$PWD" "${advance_args[@]}"
-```
+Run the verified advance command once without a prefix or a separate gate
+invocation. Keep the original `DEVFLOW_GATE_DIR`, point `--repo-root` at
+the leased checkout and pass the owner token through `RUN_RECORD_OWNER_TOKEN`.
+The owner sets `DEVFLOW_LEASED_PRE_PR=1` for the gate. Nested runners inherit
+it and keep their tasks in the same group. Commands that clear the marker,
+detach or start a new session can escape cancellation. Do not dispatch a
+leased gate that does so.
 
 **In an orchestrated slate the lane starts its own full gate, with the command
 in its brief.** `lane-brief-values.mjs` writes the finished command into the
