@@ -88,26 +88,47 @@ export function laneEntryHead(worktree, base, { allowAhead = false, expectedHead
 // `replace-unprovisioned` cannot produce that: it refuses a replaced run whose
 // directory this slate owns, so a lane renamed or replaced before it ever ran
 // never counts as reactivated.
-export function isReactivatedLane(document, plan, lane, root, slate) {
+function reactivationPredecessor(document, plan, lane, root, slate) {
   const issueKeyOf = itemKey(plan, lane, 'issue')
   const boundPr = (snapshot) => snapshot.issues.find((entry) => itemKey(snapshot, entry) === issueKeyOf)?.pr
   const pr = boundPr(plan)
-  if (!Number.isInteger(pr) || pr < 1) return false
+  if (!Number.isInteger(pr) || pr < 1) return
   const plans = document.revisions.map((revision) => revision.plan)
   const at = plans.findIndex((snapshot) => snapshot.lanes.some((entry) => entry.lane === lane.lane && entry.run_id === lane.run_id))
-  if (at < 1) return false
+  if (at < 1) return
   const previous = plans[at - 1]
   const before = previous.lanes.find((entry) => entry.lane === lane.lane)
   if (!before || before.run_id === lane.run_id || before.branch !== lane.branch ||
       itemKey(previous, before, 'issue') !== issueKeyOf || itemRepository(previous, before) !== itemRepository(plan, lane) ||
-      boundPr(previous) !== pr || boundPr(plans[at]) !== pr) return false
+      boundPr(previous) !== pr || boundPr(plans[at]) !== pr) return
   const runDir = join(root, 'runs', requireId('run-id', before.run_id))
   const ownerFile = join(runDir, 'owner-slate')
   const runFile = join(runDir, 'run.json')
-  if (!existsSync(ownerFile) || readFileSync(ownerFile, 'utf8').trim() !== slate || !existsSync(runFile)) return false
+  if (!existsSync(ownerFile) || readFileSync(ownerFile, 'utf8').trim() !== slate || !existsSync(runFile)) return
   validateFile('run', runFile, 'reactivated lane predecessor run')
   const run = readJson(runFile, 'reactivated lane predecessor run')
-  return run.run_id === before.run_id && run.outcome !== null
+  if (run.run_id === before.run_id && run.outcome !== null) return runDir
+}
+
+export function isReactivatedLane(document, plan, lane, root, slate) {
+  return Boolean(reactivationPredecessor(document, plan, lane, root, slate))
+}
+
+// Pre-handoff runs start at generation one. A legacy run can lack a
+// binding, but an existing one must name this delivery and checkout.
+function predecessorLease(runDir, branch) {
+  if (!runDir) return
+  const file = join(runDir, 'lane-lease.json')
+  if (!entry(file)) return
+  const lease = ownedRecord(file)
+  const bound = ownedRecord(join(runDir, 'branch.json'))
+  if (!entry(runDir)?.isDirectory() || !entry(join(runDir, 'run.json'))?.isFile() ||
+      !entry(join(runDir, 'owner-slate'))?.isFile() || lease?.run_id !== basename(runDir) ||
+      lease.generation !== 1 || !uuid(lease.id) || bound?.version !== 1 ||
+      bound.run_id !== lease.run_id || bound.branch !== branch) {
+    throw new Refusal('invalid predecessor lane lease for reactivation')
+  }
+  return lease.id
 }
 
 // Git's own list of repository-local variables (GIT_DIR, GIT_WORK_TREE,
@@ -669,7 +690,7 @@ function provisionLane(args, pin, verifyAdmin) {
   if (refusal) throw new Refusal(`dispatch-preflight: ${refusal}`)
   // Scan one validated immutable copy before taking the plan mutex.
   const scanDir = mkdtempSync(join(tmpdir(), 'provision-scan-'))
-  let scanDigest, preparation, scannedHead, scannedReactivated, scannedClone
+  let scanDigest, preparation, scannedHead, scannedPredecessor, scannedLease, scannedClone
   try {
     const scanPlan = join(scanDir, 'plan.json')
     writeFileSync(scanPlan, readFileSync(planFile))
@@ -681,8 +702,9 @@ function provisionLane(args, pin, verifyAdmin) {
     const lane = revision.plan.lanes.find((entry) => entry.lane === args.lane)
     if (!lane) throw new Refusal(`unknown lane ${args.lane} in the last validated plan revision`)
     if (revision.plan.repo !== undefined) revision.plan.repo = repository(revision.plan.repo)
-    const reactivated = isReactivatedLane(document, revision.plan, lane, root, slate)
-    scannedReactivated = reactivated
+    scannedPredecessor = reactivationPredecessor(document, revision.plan, lane, root, slate)
+    scannedLease = predecessorLease(scannedPredecessor, lane.branch)
+    const reactivated = Boolean(scannedPredecessor)
     const prepared = preparedWorktree(facts, lane, revision.plan, common, args, { allowAhead: reactivated, pin })
     scannedClone = prepared.cloneId
     scannedHead = prepared.entryHead
@@ -758,8 +780,12 @@ function provisionLane(args, pin, verifyAdmin) {
     const policy = lanePolicyProjection(plan, lane, args.policy)
     // The plan digest is unchanged since the scan, so this is the same
     // reactivation verdict; HEAD must still be the one verified there.
-    const reactivated = isReactivatedLane(document, plan, lane, root, slate)
-    if (reactivated !== scannedReactivated) throw new Refusal('reactivation verdict changed during the fence scan; retry')
+    const predecessor = reactivationPredecessor(document, plan, lane, root, slate)
+    if (predecessor !== scannedPredecessor) throw new Refusal('reactivation verdict changed during the fence scan; retry')
+    const reactivated = Boolean(predecessor)
+    if (retry && scannedLease && retry.id !== scannedLease) {
+      throw new Refusal('activation retry differs from the predecessor lane lease')
+    }
     const prepared = preparedWorktree(facts, lane, plan, common, args, { allowAhead: reactivated, expectedHead: scannedHead })
     const { worktree, clone, createWorktree, base, entryHead } = prepared
     facts.worktree_path = worktree
@@ -807,6 +833,9 @@ function provisionLane(args, pin, verifyAdmin) {
     // Validate the checkout we actually locked before touching the pool.
     function verify(lockedClone, locked) {
       verifyAdmin(locked)
+      if (predecessorLease(predecessor, lane.branch) !== scannedLease) {
+        throw new Refusal('predecessor lane lease changed during the fence scan; retry')
+      }
       const current = preparedWorktree(facts, lane, plan, common, args, { allowAhead: reactivated, expectedHead: scannedHead })
       if (current.createWorktree || current.worktree !== worktree || current.cloneId !== scannedClone || lockedClone !== scannedClone) {
         throw new Refusal('prepared checkout changed during the fence scan; retry')
@@ -883,7 +912,7 @@ function provisionLane(args, pin, verifyAdmin) {
       validateFile('brief', briefPath, 'published lane brief')
       return JSON.stringify({ run_id: lane.run_id, branch: lane.branch, generation,
         active_state_path: active, record_directory: runDir, brief_path: briefPath, report_path: envelope.report_path, ...lease })
-    }, { binding, verify, expected: retry?.id })
+    }, { binding, verify, expected: scannedLease ?? retry?.id })
   })
 }
 
