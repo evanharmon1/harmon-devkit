@@ -2,7 +2,7 @@
 // advance-to-integration.mjs — the body of advance-to-integration.sh
 // (harmon-devkit#1920). The wrapper's header is the documented contract:
 // usage, the exit list the stage-outcome table maps, and the resume rules.
-import { readFileSync, existsSync, realpathSync, mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync, existsSync, lstatSync, realpathSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
 import { join, resolve, dirname } from 'node:path'
@@ -222,7 +222,34 @@ async function main(o, bind) {
   // 4. The configured pre-PR gate on exactly this head. Only exit 0 passes.
   const target = policy.gates?.pre_pr
   if (typeof target !== 'string' || target === '') stop(EXIT.security, 'the run policy names no pre_pr gate')
-  const gate = run('task', [target], { stdio: ['ignore', 2, 2], timeout: o.timeout * 1000, killSignal: 'SIGKILL' })
+  const runGate = ({ environment } = {}) => run('task', [target], {
+    stdio: ['ignore', 2, 2], timeout: o.timeout * 1000, killSignal: 'SIGKILL',
+    env: { ...process.env, ...environment },
+  })
+  let gate
+  try {
+    const file = join(directory, 'lane-lease.json')
+    const binding = lstatSync(file, { throwIfNoEntry: false })
+    if (binding) {
+      if (!binding.isFile()) throw new Error('invalid run lease')
+      const lease = read(file)
+      if (lease.run_id !== pointer.run_id || lease.generation !== pointer.generation) {
+        throw new Error('invalid lane lease for this run generation')
+      }
+      // Load only the trusted stage owner's sibling, never a lane copy.
+      const launcher = realpathSync(join(support, '../../orchestrate/assets/provision-lane.mjs'))
+      if (launcher.startsWith(root + '/')) throw new Error('cannot load a lane launcher from the feature worktree')
+      const { withVerifiedLaneLease } = await import(pathToFileURL(launcher).href)
+      gate = withVerifiedLaneLease(root, lease.id, grant => {
+        const current = read(pointerPath)
+        if (current.run_id !== lease.run_id || current.generation !== lease.generation) {
+          throw new Error('active run changed before the gate')
+        }
+        cleanCheckout('before the pre_pr gate')
+        return runGate(grant)
+      })
+    } else gate = runGate()
+  } catch (error) { stop(EXIT.security, `pre_pr gate could not verify lane lease: ${error.message}`) }
   if (gate.error || gate.status !== 0) stop(EXIT.security, `pre_pr gate task ${target} did not pass (${gate.error?.code ?? (gate.status === null ? `signal ${gate.signal}` : `exit ${gate.status}`)})`)
   cleanCheckout('after the pre_pr gate')
 
