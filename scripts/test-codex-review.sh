@@ -2433,9 +2433,9 @@ envelope_run() {
     [ "$mode" = review ] && slot=codex-verification
     slot="${ENV_SLOT:-$slot}"
     (cd "$ewd" && PATH="${env_root}/bin:${PATH}" ./scripts/codex-review.sh "$mode" \
-        --model gpt-5.6-sol --envelope --run-id "${ENV_RUN_ID:-run-941}" --head "${ENV_HEAD:-$env_head}" \
+        --model "${ENV_MODEL:-gpt-5.6-sol}" --envelope --run-id "${ENV_RUN_ID:-run-941}" --head "${ENV_HEAD:-$env_head}" \
         --stage "$mode" --round "${ENV_ROUND:-1}" --slot "$slot" \
-        --tier frontier --record-dir "$record" "$@" --base main)
+        --tier "${ENV_TIER:-frontier}" --record-dir "$record" "$@" --base main)
 }
 
 # Nothing under a .json name and no temporary left behind.
@@ -2869,8 +2869,32 @@ rc=0
 ENV_ROUND=2 STUB_PROMPT="$env_root/under-tier" STUB_PAYLOAD="$env_root/r2.json" envelope_run challenge >"$env_root/out" 2>"$env_root/err" || rc=$?
 [ "$rc" -eq 1 ] && [ ! -s "$env_root/out" ] && [ ! -e "$env_root/under-tier" ] && grep -Fq 'producer' "$env_root/err" ||
     fail "a below-floor primary reached Codex or failed for the wrong reason (rc $rc): $(cat "$env_root/err")"
+echo "==> envelope: the known model's tier still applies under an inflated label"
+jq '.finder_models.challenge = [{finder:"codex-adversarial",kind:"cli",slot:"primary",harness:"codex-cli",
+    model:"terra",cli_model:"gpt-6.1-terra",tier:"standard"}]' "$record/policy.json" >"$env_root/lowered.json"
+cp "$env_root/lowered.json" "$record/policy.json"
+rc=0
+ENV_ROUND=2 ENV_MODEL=gpt-6.1-terra ENV_TIER=apex STUB_PROMPT="$env_root/inflated-tier" STUB_PAYLOAD="$env_root/r2.json" \
+    envelope_run challenge >"$env_root/out" 2>"$env_root/err" || rc=$?
+[ "$rc" -eq 1 ] && [ ! -s "$env_root/out" ] && [ ! -e "$env_root/inflated-tier" ] && grep -Fq 'producer' "$env_root/err" ||
+    fail "inflated tier exposed history to the lowered CLI (rc $rc): $(cat "$env_root/err")"
 jq '.roles.challenger.tier = "frontier"' "$record/policy.json" >"$env_root/at-floor.json"
 cp "$env_root/at-floor.json" "$record/policy.json"
+echo "==> envelope: a checkout move inside final validation cannot publish a stale answer"
+next_head="$(git_t -C "$ewd" commit-tree -p "$env_head" -m 'advance while validating' 'HEAD^{tree}')"
+cat >"$env_root/move-during-validation.mjs" <<'NODE'
+import {execFileSync} from 'node:child_process'
+if (process.argv[1]?.endsWith('/validate-result-schemas.mjs') && process.argv[2] === 'envelope' &&
+    process.argv[3]?.includes('/passes/.envelope.')) {
+  execFileSync('git', ['update-ref', 'HEAD', process.env.STUB_NEXT_HEAD, process.env.STUB_OLD_HEAD])
+}
+NODE
+rc=0
+NODE_OPTIONS="--import=$env_root/move-during-validation.mjs" STUB_OLD_HEAD="$env_head" STUB_NEXT_HEAD="$next_head" \
+    ENV_ROUND=2 STUB_PAYLOAD="$env_root/r2.json" envelope_run challenge >"$env_root/out" 2>"$env_root/err" || rc=$?
+git -C "$ewd" update-ref HEAD "$env_head" "$next_head" || fail "fixture did not advance the checkout during validation"
+[ "$rc" -eq 1 ] && [ ! -s "$env_root/out" ] && [ ! -e "$record/passes/challenge-r2-codex-adversarial.json" ] &&
+    grep -Fq 'HEAD moved' "$env_root/err" || fail "stale answer published after checkout moved: $(cat "$env_root/err")"
 mkdir -p "$ewd/tools"
 printf '#!/bin/sh\ntouch "%s"\ncat >/dev/null\necho "[]"\n' "$env_root/checkout-scanner" >"$ewd/tools/gitleaks"
 chmod +x "$ewd/tools/gitleaks"
@@ -2913,7 +2937,11 @@ wait "$orig_pid" || rc=$?
 cp "$env_root/first.json" "$pass_file"
 
 echo "==> envelope: review receives only its own stage's findings, even on the same head"
-jq '.receipts += [{kind:"transition",stage:"review"}]
+# A pre-migration challenge pass can use the reviewer schema. It must
+# still validate by its role and remain excluded from the review prompt.
+jq '.role = "reviewer" | del(.payload.attack_scenarios)' "$env_root/first.json" >"$pass_file"
+jq --arg digest "$(pass_digest "$pass_file")" '.receipts[1].digest = $digest |
+    .receipts += [{kind:"transition",stage:"review"}]
     | .stage_transitions += [{stage:"review"}]' "$env_root/after-second.json" >"$record/run.json"
 payload "$env_root/review.json" review 1 codex-verification
 STUB_PROMPT="$env_root/prompt" STUB_PAYLOAD="$env_root/review.json" envelope_run review >"$env_root/out" 2>"$env_root/err" ||
@@ -2933,6 +2961,7 @@ awk '/^----- BEGIN PRIOR FINDINGS / {getline; print}' "$env_root/prompt" |
 
 echo "==> envelope: a corrupted earlier pass stops dispatch, including after an interrupted publication"
 # Round two is still an orphan. Its bytes must never rescue a bad receipt.
+cp "$env_root/first.json" "$pass_file"
 cp "$env_root/run.json" "$record/run.json"
 rm "$record/adjudications/challenge-r2.json"
 mv "$second_pass" "$record/passes/orphan.json"

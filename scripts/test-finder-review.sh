@@ -1997,9 +1997,11 @@ echo "==> envelope: only receipted earlier rounds enter the untrusted finding bl
 # Keep the published pass as a fixture. First simulate a crash before its
 # receipt. A retry must not even parse a stray file under passes/.
 prior_prompt() {
+    local round="${1:-2}"
+    [ "$#" -eq 0 ] || shift
     (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 "./$runner" challenge copilot \
         --model claude-sonnet-5-5 --envelope --run-id run-941 --head "$ehead" --stage challenge \
-        --round "${1:-2}" --slot "${prior_slot:-codex-adversarial}" --tier "${prior_tier:-frontier}" --record-dir "$erecord" --base main)
+        --round "$round" --slot "${prior_slot:-codex-adversarial}" --tier "${prior_tier:-frontier}" --record-dir "$erecord" "$@" --base main)
 }
 prior_block() {
     awk '/^----- BEGIN PRIOR FINDINGS / {getline; print}' "$tmp/prior-prompt"
@@ -2062,6 +2064,23 @@ refuse_prior "unconfigured receiving substitute" 2 'fallback'
 jq '.stages.challenge.finders += ["coderabbit-adversarial"]' "$tmp/prior-policy.json" >"$tmp/two-slots.json"
 cp "$tmp/two-slots.json" "$erecord/policy.json"
 refuse_prior "a valid adjudication missing the other configured slot" 2 'incomplete'
+echo "==> envelope: a dirty registry cannot redirect a selected finder's history"
+cp "$tmp/prior-policy.json" "$erecord/policy.json"
+git -C "$ework" show main:agent-registry.json >"$tmp/base-registry.json"
+jq '(.finders[] | select(.slug == "codex-adversarial")).invocation.target = "challenge:copilot"' \
+    "$tmp/base-registry.json" >"$ework/agent-registry.json"
+rc=0
+prior_prompt 2 --finder codex-adversarial >"$tmp/prior-prompt" 2>"$tmp/eerr" || rc=$?
+[ "$rc" -eq 2 ] && [ ! -s "$tmp/prior-prompt" ] && grep -Fq 'challenge:copilot' "$tmp/eerr" ||
+    fail "a dirty registry redirected another finder's history (rc $rc): $(cat "$tmp/eerr")"
+prior_prompt 2 --finder copilot-adversarial --finder-registry "$tmp/base-registry.json" >"$tmp/prior-prompt" 2>"$tmp/eerr" &&
+    prior_block | jq -e 'length == 1' >/dev/null || fail "authorized fallback refused with an explicit registry: $(cat "$tmp/eerr")"
+cp "$tmp/base-registry.json" "$ework/agent-registry.json"
+echo "==> envelope: an explicit policy identity must name the run"
+jq '.run_id = "run-other"' "$tmp/prior-policy.json" >"$erecord/policy.json"
+refuse_prior "foreign policy" 2 'policy'
+jq '.run_id = "run-941"' "$tmp/prior-policy.json" >"$erecord/policy.json"
+prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "matching run policy refused: $(cat "$tmp/eerr")"
 echo "==> envelope: a CLI fallback must meet the writer's tier floor before seeing history"
 jq '.tier_order = ["micro","economy","standard","frontier","apex"] | .roles.challenger.tier = "frontier"' \
     "$tmp/prior-policy.json" >"$erecord/policy.json"
@@ -2145,6 +2164,11 @@ receipt_first() {
     jq --arg digest "$(pass_digest "$first")" '.receipts[1].digest = $digest' "$tmp/run-prior.json" >"$erecord/run.json"
     adjudicate_prior "$first" >"$adj1"
 }
+echo "==> envelope: a historical reviewer-shaped challenge pass keeps its declared role"
+jq '.role = "reviewer" | del(.payload.attack_scenarios)' "$tmp/prior-good.json" >"$first"
+receipt_first
+prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" && prior_block | jq -e '.[0].envelope.role == "reviewer"' >/dev/null ||
+    fail "historical challenge role refused or rewritten: $(cat "$tmp/eerr")"
 other="$(git -C "$ework" commit-tree -p main -m unrelated 'HEAD^{tree}')"
 jq --arg head "$other" '.head = $head | .payload.reviewed_head = $head' "$tmp/prior-good.json" >"$first"
 receipt_first
