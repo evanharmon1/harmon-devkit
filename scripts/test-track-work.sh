@@ -42,7 +42,12 @@ for skill, start, end, owner in [
     section = " ".join(text[begin:text.index(end, begin)].split())
     if owner not in section or "`track-work` § Escaped defects" not in section:
         missing.append(f"{skill} after {start}")
+    if skill == "orchestrate" and "only after successful activation" not in section:
+        missing.append(f"activation before attribution after {start}")
 guide = (skills / "track-work/SKILL.md").read_text().split("### Escaped defects", 1)[1].split("\n### ", 1)[0]
+if not all(term in " ".join(guide.split()) for term in ("only after successful activation", "including a successful retry",
+                                                       "leave `run.json` unchanged")):
+    missing.append("activation retry before attribution")
 recipe = 'dev-flow-stats.mjs --repo "$repo" --trusted-actor-id "$actor" --record-dir "$runs" --repo-root "$policy_root"'
 if recipe not in guide or ".devflow.toml" not in guide:
     missing.append("retained archive policy checkout")

@@ -3331,6 +3331,33 @@ export function receiptDigest(bytes) {
   return 'sha256:' + createHash('sha256').update(bytes).digest('hex')
 }
 
+// Freeze only this round. Coverage and the adjudication validator must see
+// the same bytes that matched the receipt, even if a canonical file changes.
+function withRoundPasses(record, runDir, name, validate) {
+  const receipts = (record.receipts ?? []).filter(r => r.kind === 'pass' && r.file.startsWith(`${name}-`))
+  if (!receipts.length) throw new Refusal(`round ${name} has no receipted pass to adjudicate`)
+  const scratch = mkdtempSync(join(tmpdir(), 'adjudicate-'))
+  try {
+    const passes = receipts.map(({ file, digest }) => {
+      if (!SAFE_ID.test(file)) throw new Refusal(`invalid pass receipt name: ${file}`)
+      const source = join(runDir, 'passes', `${file}.json`)
+      let bytes
+      try {
+        bytes = readFileSync(source)
+      } catch {
+        throw new Refusal(`receipted pass not found: ${source}`)
+      }
+      if (digest !== undefined && digest !== receiptDigest(bytes)) throw new Refusal(`pass digest mismatch for ${file}`)
+      const snapshot = join(scratch, `${file}.json`)
+      publishExclusive(snapshot, bytes, 'pass')
+      return snapshot
+    })
+    return validate(passes)
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
 function adjudicatedRounds(runDir, stage) {
   const directory = join(runDir, 'adjudications')
   if (!existsSync(directory)) return []
@@ -4066,40 +4093,38 @@ const SIDE_EFFECTS = {
     if (unreferenced !== null) throw new Refusal(unreferenced)
     const active = record.stage_transitions.at(-1).stage
     if (stage !== active) throw new Refusal(`adjudication is for stage ${stage}, but the run's active stage is ${active}`)
-    const passes = receiptedPassNames(record)
-      .filter((file) => file.startsWith(`${name}-`))
-      .map((file) => join(runDir, 'passes', `${file}.json`))
-    if (passes.length === 0) throw new Refusal(`round ${name} has no receipted pass to adjudicate`)
-    const policy = stage === 'integration' ? null : readJson(join(runDir, 'policy.json'), 'run policy projection')
-    if (policy?.policy_schema_version === 3) {
-      // Use the exit engine's exact coverage rules before publishing immutable
-      // decisions. Only a disclosed, evidenced shortfall can replace a receipt.
-      const slot_failures = (record.slot_failures ?? []).filter((f) => f.stage === stage && f.round === round)
-      const receipts = passes.map((file) => {
-        const envelope = readJson(file, 'receipted pass')
-        return { envelope, payload: envelope.payload }
-      })
-      try {
-        const [assembled] = assembleLogicalRounds(stage, receipts, [], confidenceFinderPlan(policy, stage), { slot_failures })
-        if (assembled?.status !== 'complete') throw new Refusal(assembled?.status ?? 'no completed pass')
-      } catch (error) {
-        throw new Refusal(`round ${name} is incomplete: ${error.message}`)
+    const failure = withRoundPasses(record, runDir, name, (passes) => {
+      const policy = stage === 'integration' ? null : readJson(join(runDir, 'policy.json'), 'run policy projection')
+      if (policy?.policy_schema_version === 3) {
+        // Use the exit engine's exact coverage rules before publishing immutable
+        // decisions. Only a disclosed, evidenced shortfall can replace a receipt.
+        const slot_failures = (record.slot_failures ?? []).filter((f) => f.stage === stage && f.round === round)
+        const receipts = passes.map((file) => {
+          const envelope = readJson(file, 'receipted pass')
+          return { envelope, payload: envelope.payload }
+        })
+        try {
+          const [assembled] = assembleLogicalRounds(stage, receipts, [], confidenceFinderPlan(policy, stage), { slot_failures })
+          if (assembled?.status !== 'complete') throw new Refusal(assembled?.status ?? 'no completed pass')
+        } catch (error) {
+          throw new Refusal(`round ${name} is incomplete: ${error.message}`)
+        }
+      } else {
+        const requiredSlots = stage === 'integration' ? ['integrator'] : [...resolvedSlots(record, runDir, stage, policy)]
+        const missing = requiredSlots.filter((slot) => !receiptedPassNames(record).includes(`${name}-${slot}`))
+        if (missing.length > 0) throw new Refusal(`round ${name} is incomplete: no receipted pass for slot(s) ${missing.join(', ')}`)
       }
-    } else {
-      const requiredSlots = stage === 'integration' ? ['integrator'] : [...resolvedSlots(record, runDir, stage, policy)]
-      const missing = requiredSlots.filter((slot) => !receiptedPassNames(record).includes(`${name}-${slot}`))
-      if (missing.length > 0) throw new Refusal(`round ${name} is incomplete: no receipted pass for slot(s) ${missing.join(', ')}`)
-    }
-    const directory = join(runDir, 'adjudications')
-    const known = existsSync(directory)
-      ? readdirSync(directory)
-          .filter((file) => file.endsWith('.json') && file !== `${name}.json`)
-          .flatMap((file) => (readJson(join(directory, file), 'adjudication').adjudications ?? []).flatMap(adjudicationSources).map((entry) => entry.finding_id))
-      : []
-    const failure = withBytesTemp(runDir, bytes, (snapshot) => withJsonTemp(runDir, known, (knownFile) =>
-      runValidatorWith(['adjudication', snapshot, ...passes.flatMap((pass) => ['--pass', pass]),
-        '--run-id', record.run_id, '--initiated-by', record.initiated_by, '--known-adjudicated', knownFile, '--receipt'])),
-    )
+      const directory = join(runDir, 'adjudications')
+      const known = existsSync(directory)
+        ? readdirSync(directory)
+            .filter((file) => file.endsWith('.json') && file !== `${name}.json`)
+            .flatMap((file) => (readJson(join(directory, file), 'adjudication').adjudications ?? []).flatMap(adjudicationSources).map((entry) => entry.finding_id))
+        : []
+      return withBytesTemp(runDir, bytes, (snapshot) => withJsonTemp(runDir, known, (knownFile) =>
+        runValidatorWith(['adjudication', snapshot, ...passes.flatMap((pass) => ['--pass', pass]),
+          '--run-id', record.run_id, '--initiated-by', record.initiated_by, '--known-adjudicated', knownFile, '--receipt'])),
+      )
+    })
     if (failure !== null) throw new Refusal(`adjudication ${args.file} failed receipt validation; nothing was published:\n${failure}`)
     publishExclusive(target, bytes, 'adjudication')
     const readback = runValidator('run', runPath)

@@ -937,6 +937,11 @@ lane_helper() {
     local manifest="$main_root/.skills-sync.yaml" skills candidate
     if [ -e "$manifest" ] || [ -L "$manifest" ]; then
         [ -f "$manifest" ] && [ ! -L "$manifest" ] || return 1
+        if [[ "$(yq --version 2>/dev/null)" != *mikefarah/yq*"version v4."* ]] ||
+            ! jq -ne '"ok" | test("ok")' >/dev/null 2>&1; then
+            echo "Cannot read .skills-sync.yaml for lane leases. Install Mike Farah yq v4 and jq on PATH." >&2
+            return 1
+        fi
         skills="$(yq -o=json 'to_entries | .[] | select(.key == "dest") | .value' "$manifest" |
             jq -ers 'select(length == 1) | .[0] | strings
                 | select((startswith("/") or test("[[:cntrl:]]")) | not)

@@ -348,28 +348,55 @@ function laneEnvironment(slot) {
 
 // The same flock(2) contract as worktree:rm. Stock macOS has the syscall
 // through Perl but no flock(1). Only the lock operation inherits the fd.
-function lockedDirectory(path, shared, action, nonblocking = false) {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY)
-  let result
+// Slot locks are always taken under the pool lock and must never wait.
+function acquireLock(path, shared, slot = false) {
+  const flags = slot ? constants.O_NOFOLLOW | constants.O_NONBLOCK : constants.O_DIRECTORY
+  const fd = openSync(path, constants.O_RDONLY | flags)
   try {
-    const wait = nonblocking ? ['-n'] : ['-w', '15']
+    const wait = slot ? ['-n'] : ['-w', '15']
     let lock = spawnSync('flock', [shared ? '-s' : '-x', ...wait, '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] })
     if (lock.error?.code === 'ENOENT') {
       lock = spawnSync('perl', ['-MFcntl=:flock', '-e',
         'alarm 15; flock(STDIN, ($ARGV[0] ? LOCK_SH : LOCK_EX) | ($ARGV[1] ? LOCK_NB : 0)) or exit 1',
-        shared ? '1' : '0', nonblocking ? '1' : '0'],
+        shared ? '1' : '0', slot ? '1' : '0'],
         { stdio: [fd, 'ignore', 'ignore'] })
     }
-    if (lock.status !== 0) throw new Refusal(`cannot lock lane directory ${path}: ${lock.error?.message ?? 'busy or unsupported flock'}`)
+    if (slot && !shared && lock.status === 1) {
+      closeSync(fd)
+      return
+    }
+    if (lock.status !== 0) throw new Refusal(`cannot lock lane ${slot ? 'slot' : 'directory'} ${path}: ${lock.error?.message ?? 'busy or unsupported flock'}`)
     const held = fstatSync(fd, { bigint: true })
-    const current = statSync(path, { bigint: true })
-    if (held.dev !== current.dev || held.ino !== current.ino) throw new Refusal('lane directory changed during lock acquisition')
-    result = action(held)
-    return result
-  } finally {
-    if (result instanceof ChildProcess) result.once('close', () => closeSync(fd))
-    else closeSync(fd)
+    const current = lstatSync(path, { bigint: true })
+    if ((slot && !held.isFile()) || held.dev !== current.dev || held.ino !== current.ino) {
+      throw new Refusal('lane lock target changed during lock acquisition')
+    }
+    return { fd, held }
+  } catch (error) {
+    closeSync(fd)
+    throw error
   }
+}
+
+function withLock({ fd, held }, action) {
+  const release = () => closeSync(fd)
+  let result
+  try { result = action(held) } catch (error) {
+    release()
+    throw error
+  }
+  if (result instanceof Promise) return result.finally(release)
+  if (result instanceof ChildProcess) result.once('close', release)
+  else release()
+  return result
+}
+
+// Renaming or unlinking a slot would detach its readers from the pool.
+// Require exclusive ownership of the existing inode for either change.
+function changeSlot(record, change) {
+  const lock = acquireLock(record, false, true)
+  if (!lock) return false
+  return withLock(lock, () => { change(); return true })
 }
 
 function withPool(action) {
@@ -381,7 +408,7 @@ function withPool(action) {
   if (!statSync(gates, { throwIfNoEntry: false })?.isDirectory()) throw new Refusal('lane gate directory is unavailable')
   accessSync(gates, constants.R_OK | constants.W_OK | constants.X_OK)
   const pool = realpathSync(gates)
-  return lockedDirectory(pool, false, () => action(pool))
+  return withLock(acquireLock(pool, false), () => action(pool))
 }
 
 function publishJson(file, data, mode, replace = false) {
@@ -427,13 +454,7 @@ function gone(owner, identity) {
   if (superseded(file, owner.admin, ownedRecord(file), owner)) return true
   if (main) return false
   const root = linkedRoot(owner.admin)
-  if (!root || entry(root)) return false
-  // Git can rename a live checkout before updating its backlink. Commands
-  // hold the admin lock first, so never wait for it while holding the pool.
-  try {
-    return lockedDirectory(owner.admin, false, () =>
-      !entry(join(owner.admin, 'locked')) && linkedRoot(owner.admin) === root && !entry(root), true)
-  } catch { return false }
+  return root !== undefined && !entry(root)
 }
 
 // Keep private evidence OUTSIDE worktrees/<id> so stale admin records
@@ -531,9 +552,9 @@ function claimSlot(pool, file, identity, { expected, lookup, recover }) {
   if (recover && (held || !same || saved.id !== recover)) throw new Refusal('expected a lost lane lease with the supplied ID')
   if (held && same) {
     if (expected && held.owner.id !== expected) throw new Refusal('lane lease has changed; provision again')
-    // A verified reattachment refreshes the paths in the new mount view.
+    // Defer refreshing the mount view while another command holds the slot.
     if (['namespace', 'admin', 'worktree', 'common'].some(key => held.owner[key] !== identity[key])) {
-      publishJson(held.record, { ...identity, id: saved.id, assignment: saved.assignment }, 0o644, true)
+      changeSlot(held.record, () => publishJson(held.record, { ...identity, id: saved.id, assignment: saved.assignment }, 0o644, true))
     }
     return { id: held.owner.id, slot: held.slot }
   }
@@ -549,8 +570,8 @@ function claimSlot(pool, file, identity, { expected, lookup, recover }) {
     if (!match) continue
     const record = join(pool, name)
     const owner = ownedRecord(record)
-    if (owner && gone(owner, identity)) unlinkSync(record)
-    else occupied.add(Number(match[1]))
+    if (owner && gone(owner, identity) && changeSlot(record, () => unlinkSync(record))) continue
+    occupied.add(Number(match[1]))
   }
   let slot = 0
   while (occupied.has(slot)) slot++
@@ -590,7 +611,7 @@ function releaseSlot(pool, file, id) {
   if (!saved || saved.id !== id) return
   if (!saved.pool || saved.pool !== poolId(pool)) throw new Refusal('lane lease pool mismatch; retry release in the original gate directory')
   const held = binding(pool, file, saved)
-  if (held) unlinkSync(held.record)
+  if (held && !changeSlot(held.record, () => unlinkSync(held.record))) throw new Refusal('lane slot is still in use')
   unlinkSync(file)
   rmSync(file + '.anchor', { force: true })
 }
@@ -611,7 +632,7 @@ function releaseRemoved(path) {
 function withLaneLease(worktree, action, options = {}) {
   const revParse = (...args) => scratchGit(['rev-parse', ...args], worktree).trim()
   const admin = realpathSync(revParse('--absolute-git-dir'))
-  return lockedDirectory(admin, options.lookup || (options.expected !== undefined && !options.verify), locked => {
+  return withLock(acquireLock(admin, options.lookup || options.command), locked => {
     if (revParse('--show-toplevel') !== worktree ||
         realpathSync(revParse('--absolute-git-dir')) !== admin) throw new Refusal('expected lane worktree root')
     const common = realpathSync(revParse('--path-format=absolute', '--git-common-dir'))
@@ -628,12 +649,17 @@ function withLaneLease(worktree, action, options = {}) {
     const identity = { admin, worktree, common, marker: basename(file),
       linkInode: admin === common ? undefined : String(lstatSync(join(admin, 'commondir'), { bigint: true }).ino),
       commonInode: String(directory.ino), commonBirth: String(directory.birthtimeNs), namespace: mountView() }
-    const grant = withPool(pool => claimSlot(pool, file, identity, options))
+    const grant = withPool(pool => {
+      const claimed = claimSlot(pool, file, identity, options)
+      if (options.command) claimed.reader = acquireLock(slotPath(pool, claimed.slot), true, true)
+      return claimed
+    })
     if (!grant) return
     const { id, slot, fresh } = grant
     try {
       const launcher = `node ${shellPath(join(ASSETS, 'provision-lane.mjs'))} run ${id} --`
-      return action({ lease_file: file, launcher, environment: laneEnvironment(slot) }, id)
+      const invoke = () => action({ lease_file: file, launcher, environment: laneEnvironment(slot) }, id)
+      return grant.reader ? withLock(grant.reader, invoke) : invoke()
     } catch (error) {
       // The durable run requires this checkout even if activation failed.
       if (fresh && (!options.binding || !entry(options.binding))) withPool(pool => releaseSlot(pool, file, id))
@@ -642,13 +668,13 @@ function withLaneLease(worktree, action, options = {}) {
   })
 }
 
-// A synchronous gate owner keeps its own timeout on the task. Both callers
-// hold the same shared checkout lock until the actual command finishes.
+// Keep the checkout pinned against teardown and the allocation pinned
+// against reclamation even if the checkout disappears from its old path.
 export function withVerifiedLaneLease(cwd, id, action) {
   if (!uuid(id)) throw new Refusal('invalid lane lease ID')
   const worktree = realpathSync(scratchGit(['rev-parse', '--show-toplevel'], cwd).trim())
   checkGitSelectors(cwd)
-  return withLaneLease(worktree, action, { expected: id })
+  return withLaneLease(worktree, action, { expected: id, command: true })
 }
 
 function provision(args) {

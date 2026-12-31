@@ -297,11 +297,10 @@ function laneEnvironment(result, tree) {
   console.log('PASS: lane pools honor validated machine settings, explicit overrides and the private default')
 }
 
-// Between a worktree rename and Git's backlink update the old path is
-// absent. A command still using its resources holds the admin lock.
+// Neither a stale backlink nor a missing clone proves a command has exited.
 {
   const { repo } = fixture()
-  const tree = join(temporary, 'in-transit')
+  const tree = join(repo, 'in-transit')
   git(repo, 'worktree', 'add', '-q', '--detach', tree)
   const dir = join(temporary, 'move pool')
   mkdirSync(dir)
@@ -325,19 +324,48 @@ function laneEnvironment(result, tree) {
     lease(repo)
     assert.equal(owner(), held, 'reclaimed resources of a running command')
     assert.ok(existsSync(join(dir, 'lane-1.json')))
-    // Probe the same locked admin through the portable Perl fallback.
+    // Now the admin directory disappears too. Probe via the Perl fallback.
+    renameSync(repo, repo + '-moved')
     env.PATH = tools
     lease(fixture().repo)
-    assert.equal(owner(), held, 'portable probe reclaimed an active lease')
+    assert.equal(owner(), held, 'reclaimed a running command after the whole clone moved')
   } finally {
     child.stdin.end('done\n')
     await ended
   }
   assert.equal(await ended, 0)
-  rmSync(tree + '-moved', { recursive: true })
   lease(fixture().repo)
   assert.notEqual(owner(), held, 'orphaned lease was not reclaimed')
-  console.log('PASS: a missing backlink target is reclaimable only after the command lets go')
+  console.log('PASS: a moved clone keeps its slot until the running command exits')
+}
+
+// An asynchronous reader keeps the same allocation even if another reader
+// attaches from the new path or Git removes the checkout behind our back.
+{
+  const { withVerifiedLaneLease } = await import(command)
+  const { repo } = fixture()
+  const tree = join(temporary, 'reader')
+  const moved = tree + '-moved'
+  git(repo, 'worktree', 'add', '-q', '--detach', tree)
+  const admin = git(tree, 'rev-parse', '--absolute-git-dir')
+  const prefix = node(tree, command, ['lease', '.'])
+  const slot = join(pool, 'lane-0.json')
+  const original = readFileSync(slot, 'utf8')
+  await withVerifiedLaneLease(tree, JSON.parse(original).id, async () => {
+    await Promise.resolve()
+    git(repo, 'worktree', 'move', tree, moved)
+    const reader = spawnSync('bash', ['-c', prefix + ' true'], { cwd: moved, timeout: 5000, encoding: 'utf8' })
+    assert.equal(reader.status, 0, reader.stderr)
+    assert.equal(readFileSync(slot, 'utf8'), original, 'reattachment replaced a locked slot')
+    git(repo, 'worktree', 'remove', moved)
+    const release = spawnSync(process.execPath, [command, 'release', admin], { cwd: repo, timeout: 5000, encoding: 'utf8' })
+    assert.equal(release.status, 1, release.stderr)
+    assert.match(release.stderr, /lane slot.*in use/)
+    assert.equal(readFileSync(slot, 'utf8'), original)
+  })
+  node(repo, command, ['release', admin])
+  assert.ok(!existsSync(slot))
+  console.log('PASS: concurrent readers preserve a slot across path refresh and explicit release until async completion')
 }
 
 // Neither an ordinary replacement nor one first leased in another pool

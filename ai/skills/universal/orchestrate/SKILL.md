@@ -720,8 +720,9 @@ Handoff, re-handoff and terminal `done` bookkeeping never check either ceiling.
 
 Where integrate §6 requires a fresh run, pass `--run-id <fresh-id>` to
 `reactivate`, then initialize that retained lane with `run-record.mjs lane-init`
-and its immutable policy projection. Before handoff, the slate owner follows
-`track-work` § Escaped defects for the fresh run. For a retained lane, `lane-init` also
+and its immutable policy projection. The slate owner follows `track-work`
+§ Escaped defects only after successful activation, including a successful
+retry, and before handoff. For a retained lane, `lane-init` also
 activates the monitor, creates `branch.json`, and advances the branch's active
 pointer to the next generation. Deliver its returned `branch`, `generation`,
 and `active_state_path` together with `run_id` and `record_directory` to the
@@ -1151,8 +1152,10 @@ the brief and report paths, and never mints, stores or prints an owner token.
 Inspect durable state after an operational failure; an existing run is never
 overwritten or silently resumed by provisioning.
 
-Once `provision-lane.mjs` creates a fix run, the slate owner follows
-`track-work` § Escaped defects before dispatching the worker.
+For a fix run, the slate owner follows `track-work` § Escaped defects only
+after successful activation by `provision-lane.mjs`, including a successful
+retry, and before dispatching the worker. If activation fails, leave
+`run.json` unchanged until the retry succeeds.
 
 `--policy` is the complete trusted `devflow-policy.mjs resolve --json` output
 for this lane, as supplied to `solo-init`. Its dispatch fields must agree with

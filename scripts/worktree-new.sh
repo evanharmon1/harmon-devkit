@@ -170,6 +170,11 @@ lane_helper() {
     local manifest="$main_root/.skills-sync.yaml" skills candidate
     if [ -e "$manifest" ] || [ -L "$manifest" ]; then
         [ -f "$manifest" ] && [ ! -L "$manifest" ] || return 1
+        if [[ "$(yq --version 2>/dev/null)" != *mikefarah/yq*"version v4."* ]] ||
+            ! jq -ne '"ok" | test("ok")' >/dev/null 2>&1; then
+            echo "Cannot read .skills-sync.yaml for lane leases. Install Mike Farah yq v4 and jq on PATH." >&2
+            return 1
+        fi
         skills="$(yq -o=json 'to_entries | .[] | select(.key == "dest") | .value' "$manifest" |
             jq -ers 'select(length == 1) | .[0] | strings
                 | select((startswith("/") or test("[[:cntrl:]]")) | not)
@@ -198,7 +203,7 @@ lane_helper() {
 # Reject unsupported lane setup before creating a branch or running hooks.
 if [ "$lane" -eq 1 ]; then
     command -v node >/dev/null || die "--lane requires node"
-    helper="$(lane_helper)" || die "--lane requires an orchestrate skill with lane lease support in the main checkout"
+    helper="$(lane_helper)" || die "--lane could not resolve the orchestrate lease helper in the main checkout"
     node "$helper" check-pool || die "--lane requires an available gate directory and file locking"
 fi
 
@@ -985,8 +990,7 @@ if [ "$do_install" -eq 1 ]; then
         #      contradiction, refused before any install: the declared
         #      manager would succeed by writing a second lockfile into the
         #      fresh tree, reporting ready with a dirty worktree
-        #      (challenge round 2). Parsed best-effort because jq is not
-        #      one of this script's dependencies: the file is flattened
+        #      (challenge round 2). Ordinary setup needs no jq. The file is flattened
         #      first (the field's name, colon, and value legally sit on
         #      separate lines, and values never contain whitespace), then
         #      matched as a string-valued key. The spec puts the field at
