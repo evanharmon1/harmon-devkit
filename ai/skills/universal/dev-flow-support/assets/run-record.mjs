@@ -2613,7 +2613,7 @@ export function laneInit(args) {
     const repoRoot = git(['rev-parse', '--show-toplevel'])
     const activationPredecessor = checkActivationAllowed(repoRoot, lane.branch, runId)
     const isRetained = plan.retained_lanes?.some((entry) => entry.lane.lane === laneName)
-    let foreignBinding
+    let foreignBinding, retainedLease
     if (isRetained) {
       try {
         execFileSync('bash', [monitorPath(), 'check-assets', '--repo-root', repoRoot],
@@ -2621,16 +2621,37 @@ export function laneInit(args) {
       } catch (error) {
         throw new Refusal(`asset preflight refused: ${`${error.stderr || ''}`.trim() || `exit ${error.status}`}`)
       }
+      // Terminal pointers may already be retired. Resolve both bindings from
+      // the last run of this delivery in the validated plan, never from cwd.
+      const document = readValidatedPlan(root, slate)
+      const previous = document.revisions.slice().reverse()
+        .map(({ plan: prior }) => [...prior.lanes, ...(prior.retained_lanes ?? []).map((entry) => entry.lane)]
+          .find((entry) => entry.lane === laneName && entry.run_id !== runId &&
+            itemKey(prior, entry, 'issue') === itemKey(plan, lane, 'issue') && entry.branch === lane.branch))
+        .find((entry) => entry !== undefined)
+      if (!previous || (activationPredecessor.run_id !== null && activationPredecessor.run_id !== previous.run_id)) {
+        throw new Refusal('retained lane has no matching predecessor')
+      }
+      const previousDir = join(root, 'runs', previous.run_id)
+      if (!lstatSync(previousDir, { throwIfNoEntry: false })?.isDirectory() ||
+          !lstatSync(join(previousDir, 'run.json'), { throwIfNoEntry: false })?.isFile()) {
+        throw new Refusal('retained lane predecessor record is unavailable')
+      }
+      const leaseFile = join(previousDir, 'lane-lease.json')
+      if (lstatSync(leaseFile, { throwIfNoEntry: false })) {
+        const lease = readRegularJson(leaseFile, 'predecessor lane lease')
+        const binding = readRegularJson(join(previousDir, 'branch.json'), 'predecessor branch binding')
+        if (readRegularRunOwner(root, previous.run_id) !== slate || binding?.run_id !== previous.run_id ||
+            binding.version !== 1 || binding.branch !== lane.branch || lease?.run_id !== previous.run_id ||
+            !Number.isSafeInteger(lease.generation) || lease.generation < 1 ||
+            (activationPredecessor.run_id !== null && activationPredecessor.generation !== lease.generation) ||
+            typeof lease.id !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(lease.id)) {
+          throw new Refusal('invalid predecessor lane lease for retained activation')
+        }
+        retainedLease = { run_id: runId, generation: activationPredecessor.generation + 1, id: lease.id }
+      }
       const target = itemRepository(plan, lane)
       if (target !== undefined && target !== repository(plan.repo)) {
-        const document = readValidatedPlan(root, slate)
-        const previous = document.revisions.slice().reverse()
-          .map(({ plan: prior }) => [...prior.lanes, ...(prior.retained_lanes ?? []).map((entry) => entry.lane)]
-            .find((entry) => entry.lane === laneName && entry.run_id !== runId &&
-              itemKey(prior, entry, 'issue') === itemKey(plan, lane, 'issue') && entry.branch === lane.branch))
-          .find((entry) => entry !== undefined)
-        if (!previous) throw new Refusal('foreign retained lane has no predecessor repository binding')
-        const previousDir = join(root, 'runs', previous.run_id)
         const clone = runRepository(previousDir, repoRoot)
         const binding = readJson(join(previousDir, 'branch.json'), 'predecessor branch binding')
         if (binding.repo !== target || binding.branch !== lane.branch) throw new Refusal('foreign retained lane predecessor binding differs')
@@ -2675,6 +2696,7 @@ export function laneInit(args) {
         bindRunToSlate(root, slate, runId)
         publishExclusive(join(runDir, 'policy.json'), `${JSON.stringify(projection, null, 2)}\n`, 'policy projection')
         if (!isRetained) return JSON.stringify({ run_id: runId, record_directory: runDir })
+        if (retainedLease) publishExclusive(join(runDir, 'lane-lease.json'), JSON.stringify(retainedLease) + '\n', 'lane lease')
         if (foreignBinding) publishExclusive(join(runDir, 'branch.json'), `${JSON.stringify({ version: 1, run_id: runId, branch: lane.branch, ...foreignBinding }, null, 2)}\n`, 'foreign branch binding')
         const active = activePointerPath(root, lane.branch)
         let generation
@@ -2702,7 +2724,7 @@ export function laneInit(args) {
             removeRunFiles = pointerError.code === 'ENOENT'
           }
           if (removeRunFiles) {
-            for (const name of ['run.json', 'owner-slate', 'policy.json', 'branch.json']) rmSync(join(runDir, name), { force: true })
+            for (const name of ['run.json', 'owner-slate', 'policy.json', 'branch.json', 'lane-lease.json']) rmSync(join(runDir, name), { force: true })
           }
         }
         throw error

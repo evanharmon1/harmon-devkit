@@ -368,25 +368,29 @@ function mountView() {
 }
 
 const entry = path => lstatSync(path, { throwIfNoEntry: false })
-function gone(owner, identity, saved) {
+function linkedRoot(admin) {
+  const backlink = join(admin, 'gitdir')
+  if (!entry(backlink)?.isFile()) return
+  const link = resolve(admin, readFileSync(backlink, 'utf8').replace(/\r?\n$/, ''))
+  if (basename(link) === '.git') return dirname(link)
+}
+
+function gone(owner, identity) {
   if (!identity.namespace || owner.namespace !== identity.namespace) return false
   const main = owner.admin === owner.common
   if (!main && owner.admin !== join(owner.common, 'worktrees', basename(owner.admin))) return false
   if (!entry(owner.admin)) return !entry(owner.worktree)
   if (entry(join(owner.admin, 'locked'))) return false
-  // A main checkout has no gitdir backlink. At that checkout the caller
-  // holds the exclusive lock and has read the current private ID. Elsewhere
-  // require both a replaced Git directory and absence of its private file.
-  if (main) {
-    if (owner.admin === identity.admin && owner.worktree === identity.worktree) return owner.id !== saved?.id
-    return owner.admin === join(owner.worktree, '.git') &&
-      String(lstatSync(owner.admin, { bigint: true }).ino) !== owner.commonInode &&
-      !entry(leaseFile(owner.common, owner.admin))
-  }
-  const backlink = join(owner.admin, 'gitdir')
-  if (!entry(backlink)?.isFile()) return false
-  const link = resolve(owner.admin, readFileSync(backlink, 'utf8').replace(/\r?\n$/, ''))
-  return basename(link) === '.git' && !entry(dirname(link))
+  // Re-cloning can recreate even the linked admin and its backlink before
+  // we look. Require a replaced common directory AND a missing private marker.
+  const common = lstatSync(owner.common, { bigint: true })
+  const replaced = common.isDirectory() && /^\d+$/.test(owner.commonInode) &&
+    (String(common.ino) !== owner.commonInode || (common.birthtimeNs > 0n &&
+      /^[1-9]\d*$/.test(owner.commonBirth) && owner.commonBirth !== String(common.birthtimeNs)))
+  if (replaced && !entry(leaseFile(owner.common, owner.admin))) return true
+  if (main) return false
+  const root = linkedRoot(owner.admin)
+  return root !== undefined && !entry(root)
 }
 
 // Keep private evidence OUTSIDE worktrees/<id> so stale admin records
@@ -426,18 +430,24 @@ function poolId(pool, create = false) {
   return ownedRecord(file)?.id
 }
 
+// The brief and run bind to a checkout ID. Only a matching pair of private
+// and public assignment IDs authorizes the current slot in the current pool.
 function binding(pool, file, saved) {
-  if (!saved?.pool || saved.pool !== poolId(pool) || !Number.isInteger(saved.slot) ||
-      saved.slot < 0 || saved.slot >= LANE_SLOTS || typeof saved.id !== 'string' || !/^[a-f0-9-]{36}$/.test(saved.id)) return
+  if (!saved) return
+  const uuid = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value)
+  const common = dirname(file)
+  const current = statSync(common, { bigint: true })
+  if (!uuid(saved.id) || !uuid(saved.assignment) || !uuid(saved.pool) || !Number.isInteger(saved.slot) ||
+      saved.slot < 0 || saved.slot >= LANE_SLOTS || saved.marker !== basename(file) ||
+      saved.commonInode !== String(current.ino)) throw new Refusal('invalid private lane lease for this checkout')
+  if (saved.pool !== poolId(pool)) return
   const record = slotPath(pool, saved.slot)
   const owner = ownedRecord(record)
-  if (owner?.id !== saved.id) return
+  if (owner?.id !== saved.id || owner.assignment !== saved.assignment) return
   // A copied UUID (even with the linked anchor preserved) cannot attest a
   // second clone. Compare the persistent common directory, including after
   // linked checkout removal. A remount can change the device number.
-  const common = dirname(file)
-  const current = statSync(common, { bigint: true })
-  if (owner.marker !== basename(file) || owner.commonInode !== String(current.ino)) {
+  if (owner.marker !== saved.marker || owner.commonInode !== saved.commonInode) {
     throw new Refusal('lane lease belongs to another checkout')
   }
   if (common !== owner.common && entry(owner.common)) {
@@ -451,21 +461,20 @@ function claimSlot(pool, file, identity, { expected, lookup, recover }) {
   const saved = ownedRecord(file)
   if (!saved && entry(file)) throw new Refusal('unavailable private lane lease')
   const held = binding(pool, file, saved)
-  if (recover && (held || saved?.id !== recover)) throw new Refusal('expected a lost lane lease with the supplied ID')
-  if (held && sameCheckout(file, identity.admin)) {
+  const same = saved && sameCheckout(file, identity.admin)
+  if (recover && (held || !same || saved.id !== recover)) throw new Refusal('expected a lost lane lease with the supplied ID')
+  if (held && same) {
     if (expected && held.owner.id !== expected) throw new Refusal('lane lease has changed; provision again')
     // A verified reattachment refreshes the paths in the new mount view.
     if (['namespace', 'admin', 'worktree', 'common'].some(key => held.owner[key] !== identity[key])) {
-      publishJson(held.record, { ...identity, id: held.owner.id }, 0o644, true)
+      publishJson(held.record, { ...identity, id: saved.id, assignment: saved.assignment }, 0o644, true)
     }
     return { id: held.owner.id, slot: held.slot }
   }
   if (expected) throw new Refusal('lane lease missing or reassigned; provision again')
   if (lookup) return
-  // Only an explicit, ID-bound recovery can retire proof of a grant in
-  // an unavailable pool. An ordinary lookup or retry cannot change pools.
-  if (saved && !held && !recover && (!saved.pool || saved.pool !== poolId(pool))) {
-    throw new Refusal(`lane lease pool mismatch; restore the original gate directory or, only after confirming its loss, recover WORKTREE ${saved.id}`)
+  if (saved && !held && !recover && (same || saved.pool !== poolId(pool))) {
+    throw new Refusal(`lane lease lost or pool mismatch; restore the original grant or, only after confirming its loss, recover WORKTREE ${saved.id}`)
   }
   if (held) releaseSlot(pool, file, saved.id) // a replacement under the same admin name
   const occupied = new Set()
@@ -474,28 +483,33 @@ function claimSlot(pool, file, identity, { expected, lookup, recover }) {
     if (!match) continue
     const record = join(pool, name)
     const owner = ownedRecord(record)
-    if (owner && gone(owner, identity, saved)) unlinkSync(record)
+    if (owner && gone(owner, identity)) unlinkSync(record)
     else occupied.add(Number(match[1]))
   }
   let slot = 0
   while (occupied.has(slot)) slot++
   if (slot >= LANE_SLOTS) throw new Refusal('no free lane port ranges')
-  const id = randomUUID()
+  const id = recover ?? randomUUID()
+  const assignment = randomUUID()
   const poolKey = poolId(pool, true)
   if (!poolKey) throw new Refusal('cannot establish lane pool identity')
   const record = slotPath(pool, slot)
   // Publish the private half first. A crash before the slot exists cannot
   // authorize a command and leaves no stranded reservation.
-  if (dirname(file) !== identity.admin) {
+  if (!recover && dirname(file) !== identity.admin) {
     rmSync(file + '.anchor', { force: true })
     linkSync(join(identity.admin, 'commondir'), file + '.anchor')
   }
-  publishJson(file, { id, pool: poolKey, slot, environment: laneEnvironment(slot) }, 0o600, true)
+  publishJson(file, { id, assignment, marker: identity.marker, commonInode: identity.commonInode,
+    pool: poolKey, slot, environment: laneEnvironment(slot) }, 0o600, true)
   try {
-    publishJson(record, { ...identity, id }, 0o644)
+    publishJson(record, { ...identity, id, assignment }, 0o644)
   } catch (error) {
-    unlinkSync(file)
-    rmSync(file + '.anchor', { force: true })
+    if (recover) publishJson(file, saved, 0o600, true)
+    else {
+      unlinkSync(file)
+      rmSync(file + '.anchor', { force: true })
+    }
     throw error
   }
   return { id, slot, fresh: true }
@@ -531,9 +545,17 @@ function withLaneLease(worktree, action, options = {}) {
     if (revParse('--show-toplevel') !== worktree ||
         realpathSync(revParse('--absolute-git-dir')) !== admin) throw new Refusal('expected lane worktree root')
     const common = realpathSync(revParse('--path-format=absolute', '--git-common-dir'))
+    if (admin !== common) {
+      const root = linkedRoot(admin)
+      if (admin !== join(common, 'worktrees', basename(admin)) || !root ||
+          realpathSync(root) !== worktree || !entry(join(worktree, '.git'))?.isFile()) {
+        throw new Refusal('linked lane checkout disagrees with its Git registration')
+      }
+    }
     const file = leaseFile(common, admin)
+    const directory = statSync(common, { bigint: true })
     const identity = { admin, worktree, common, marker: basename(file),
-      commonInode: String(statSync(common, { bigint: true }).ino), namespace: mountView() }
+      commonInode: String(directory.ino), commonBirth: String(directory.birthtimeNs), namespace: mountView() }
     const grant = withPool(pool => claimSlot(pool, file, identity, options))
     if (!grant) return
     const { id, slot, fresh } = grant
@@ -541,7 +563,8 @@ function withLaneLease(worktree, action, options = {}) {
       const launcher = `node ${shellPath(join(ASSETS, 'provision-lane.mjs'))} run ${id} --`
       return action({ lease_file: file, launcher, environment: laneEnvironment(slot) }, id)
     } catch (error) {
-      if (fresh) withPool(pool => releaseSlot(pool, file, id))
+      // Activation can commit even if its acknowledgement is lost.
+      if (fresh && (!options.active || !entry(options.active))) withPool(pool => releaseSlot(pool, file, id))
       throw error
     }
   })
@@ -742,7 +765,7 @@ function provision(args) {
       validateFile('brief', briefPath, 'published lane brief')
       return JSON.stringify({ run_id: lane.run_id, branch: lane.branch, generation,
         active_state_path: active, record_directory: runDir, brief_path: briefPath, report_path: envelope.report_path, ...lease })
-    })
+    }, { active })
   })
 }
 

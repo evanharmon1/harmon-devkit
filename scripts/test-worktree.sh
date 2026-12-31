@@ -379,11 +379,40 @@ echo "==> only lane worktrees take leases and only completed removal returns the
         exec 7<"$admin"
         perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or die $!' <&7 || fail "could not model lease publication"
         if rm_wt leased --force >/dev/null 2>&1; then fail "teardown raced publication"; fi
+        if GIT_DIR="$fixture/.git" GIT_WORK_TREE="$fixture" rm_wt leased --force >"$test_tmp/redirected" 2>&1; then
+            fail "inherited Git selectors bypassed the linked checkout lock"
+        fi
+        grep -q 'lane is provisioning' "$test_tmp/redirected" || fail "wrong lifecycle lock: $(cat "$test_tmp/redirected")"
     )
     result=0
     (cd "$tree" && bash -c "$launcher"' perl -e "$1" "$2"' _ 'open(my $fd, "<", $ARGV[0]) or die $!; exit(flock($fd, 6) ? 0 : 42)' "$admin") || result=$?
     [ "$result" -eq 42 ] || fail "launcher lost the lifecycle lock or command status"
     [ -d "$tree" ] && [ "$(lease_count)" -eq 1 ] || fail "contended teardown released the lease"
+
+    new damaged --lane >/dev/null
+    damaged="$fixture/.worktrees/damaged"
+    damaged_admin="$(record_admin_dir_probe "$fixture" "$damaged")"
+    cp "$damaged/.git" "$test_tmp/damaged-link"
+    duplicate="$fixture/.git/worktrees/duplicate"
+    cp -R "$damaged_admin" "$duplicate"
+    if rm_wt damaged --force >"$test_tmp/ambiguous" 2>&1; then fail "removed a checkout with two registered records"; fi
+    grep -q 'unique registered worktree record' "$test_tmp/ambiguous" || fail "ambiguous registry not diagnosed"
+    mv "$duplicate" "$test_tmp/duplicate-record"
+    cp "$tree/.git" "$damaged/.git"
+    if rm_wt damaged --force >/dev/null 2>&1; then fail "removed a checkout with a conflicting gitfile"; fi
+    printf 'gitdir: /missing/linked-record\n' >"$damaged/.git"
+    if rm_wt damaged >/dev/null 2>&1; then fail "removed an unverifiable checkout without --force"; fi
+    (
+        exec 7<"$damaged_admin"
+        perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or die $!' <&7
+        if rm_wt damaged --force >"$test_tmp/damaged-lock" 2>&1; then fail "removed a busy damaged checkout"; fi
+        grep -q 'lane is provisioning' "$test_tmp/damaged-lock" || fail "broken gitfile lost the registered lock"
+    )
+    if rm_wt damaged --force >/dev/null 2>&1; then fail "discarded an invalid gitfile"; fi
+    [ "$(lease_count)" -eq 2 ] || fail "failed Git validation released a lease"
+    cp "$test_tmp/damaged-link" "$damaged/.git"
+    rm_wt damaged --force >/dev/null || fail "cannot remove repaired checkout"
+    [ "$(lease_count)" -eq 1 ] && [ -d "$tree" ] || fail "broken gitfile removal released the wrong lease"
 
     new neighbor --lane >/dev/null
     neighbor="$fixture/.worktrees/neighbor"

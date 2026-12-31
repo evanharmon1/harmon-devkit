@@ -315,6 +315,11 @@ function laneEnvironment(result, tree) {
     { cwd, env: { ...process.env, ...overrides }, encoding: 'utf8' })
   assert.notEqual(launchFrom(copy).status, 0, 'copy borrowed the live original grant')
   assert.notEqual(spawnSync(process.execPath, [command, 'lease', copy]).status, 0)
+  const empty = join(temporary, 'empty-copy-pool')
+  mkdirSync(empty)
+  assert.notEqual(spawnSync(process.execPath, [command, 'recover', copy, lease.id], {
+    env: { ...process.env, DEVFLOW_GATE_DIR: empty },
+  }).status, 0, 'copy recovered another checkout identity')
   assert.deepEqual(JSON.parse(readFileSync(record)), owner)
   const sibling = join(temporary, 'different-checkout')
   git(f.repo, 'worktree', 'add', '-q', '--detach', sibling)
@@ -356,13 +361,55 @@ function laneEnvironment(result, tree) {
   console.log('PASS: an unrelated replacement clone retires the vanished local grant')
 }
 
-// An ordinary retry in the wrong pool cannot erase the only proof of
-// ownership. Explicit recovery requires the lost ID and invalidates it.
+// A copied absolute gitfile selects the original admin, but only a real
+// Git move updates the link back. Recreating both paths is a new checkout.
+{
+  const source = fixture()
+  const clone = join(temporary, 'replacement-clone')
+  const tree = join(clone, '.worktrees/reused')
+  const create = () => {
+    git(temporary, 'clone', '-q', '--no-local', source.repo, clone)
+    git(clone, 'worktree', 'add', '-q', '--detach', tree)
+    return node(tree, command, ['lease', tree])
+  }
+  const launcher = create()
+  const count = slots().length
+  const launch = cwd => spawnSync('bash', ['-c', launcher + ' true'], { cwd })
+  const copy = join(temporary, 'copied-linked')
+  cpSync(tree, copy, { recursive: true })
+  assert.equal(git(tree, 'rev-parse', '--absolute-git-dir'), git(copy, 'rev-parse', '--absolute-git-dir'))
+  assert.notEqual(launch(copy).status, 0, 'copied gitfile borrowed the original grant')
+  assert.notEqual(spawnSync(process.execPath, [command, 'lease', copy]).status, 0)
+  const moved = tree + '-moved'
+  git(clone, 'worktree', 'move', tree, moved)
+  assert.equal(launch(moved).status, 0)
+  git(clone, 'worktree', 'move', moved, tree)
+  assert.equal(launch(tree).status, 0)
+  git(clone, 'worktree', 'remove', tree)
+  git(clone, 'worktree', 'add', '-q', '--detach', tree)
+  const lost = join(temporary, 'empty-linked-pool')
+  mkdirSync(lost)
+  assert.notEqual(spawnSync(process.execPath, [command, 'recover', tree, launcher.split(' ').at(-2)], {
+    env: { ...process.env, DEVFLOW_GATE_DIR: lost },
+  }).status, 0, 'replacement recovered a prior checkout identity')
+  const replacement = node(tree, command, ['lease', tree])
+  assert.notEqual(replacement, launcher)
+  assert.equal(slots().length, count)
+  rmSync(clone, { recursive: true })
+  assert.notEqual(create(), replacement)
+  assert.notEqual(launch(tree).status, 0)
+  assert.equal(slots().length, count, 'same linked path in replacement clone leaked a slot')
+  console.log('PASS: linked copy refused, Git move preserved, replacement clone reclaimed')
+}
+
+// A saved launcher identifies the checkout. The transient assignment
+// changes after explicit recovery, and can never authorize another owner.
 {
   const f = fixture()
   const launcher = node(f.repo, command, ['lease', f.repo])
   const id = launcher.split(' ').at(-2)
   const name = slots().find(file => JSON.parse(readFileSync(join(pool, file))).id === id)
+  const original = readFileSync(join(pool, name))
   const changed = join(temporary, 'changed-pool')
   mkdirSync(changed)
   const retry = (...args) => spawnSync(process.execPath, [command, ...args], {
@@ -374,9 +421,49 @@ function laneEnvironment(result, tree) {
   assert.notEqual(retry('recover', '.', 'wrong').status, 0)
   const recovered = retry('recover', '.', id)
   assert.equal(recovered.status, 0, recovered.stderr)
-  assert.notEqual(retry('run', id, '--', 'true').status, 0)
-  assert.equal(retry('run', recovered.stdout.trim().split(' ').at(-2), '--', 'true').status, 0)
+  assert.equal(recovered.stdout.trim(), launcher)
+  assert.equal(retry('run', id, '--', 'true').status, 0)
+  const slot = join(changed, 'lane-0.json')
+  const current = readFileSync(slot)
+  writeFileSync(slot, original)
+  assert.notEqual(retry('run', id, '--', 'true').status, 0, 'retired assignment still verified')
+  writeFileSync(slot, current)
   console.log('PASS: changed pools retain the existing grant until ID-bound recovery')
+}
+
+// Fail on either side of the real activation write. A completed activation
+// remains authoritative even when its acknowledgement never reaches us.
+{
+  const hook = join(temporary, 'fail-activation.mjs')
+  writeFileSync(hook, `
+    import cp from 'node:child_process'
+    import { syncBuiltinESMExports } from 'node:module'
+    const exec = cp.execFileSync
+    cp.execFileSync = (bin, args, options) => {
+      if (bin !== 'bash' || args[1] !== 'activate') return exec(bin, args, options)
+      if (process.env.FAIL_AFTER_ACTIVATE === '1') exec(bin, args, options)
+      throw Object.assign(new Error(), { stderr: 'activation fixture fault' })
+    }
+    syncBuiltinESMExports()
+  `)
+  for (const after of [false, true]) {
+    const f = fixture()
+    const count = slots().length
+    const failure = spawnSync(process.execPath, ['--import', hook, command, ...f.args()], {
+      cwd: f.repo, encoding: 'utf8', env: { ...process.env, FAIL_AFTER_ACTIVATE: after ? '1' : '0' },
+    })
+    assert.notEqual(failure.status, 0)
+    assert.match(failure.stderr, /activation fixture fault/)
+    const active = execFileSync('bash', [join(assets, 'dev-flow-monitor.sh'), 'active-path', '--branch', f.lane.branch],
+      { cwd: f.repo, encoding: 'utf8' }).trim()
+    assert.equal(existsSync(active), after)
+    assert.equal(slots().length, count + Number(after))
+    if (after) {
+      const grant = JSON.parse(readFileSync(join(f.root, 'runs', f.lane.run_id, 'lane-lease.json')))
+      node(f.repo, command, ['run', grant.id, '--', 'true'])
+    }
+  }
+  console.log('PASS: rollback releases only before durable activation')
 }
 
 // Race the real teardown against publication, then repeat after the
@@ -2225,9 +2312,28 @@ function reactivatedLane(name) {
   refuseLease(moved)
   git(f.repo, 'worktree', 'remove', moved)
   git(tree, 'switch', '-q', f.lane.branch)
+  const prior = JSON.parse(readFileSync(result.lease_file))
+  const runLease = join(result.record_directory, 'lane-lease.json')
+  const required = readFileSync(runLease, 'utf8')
+  rmSync(join(pool, 'lane-' + prior.slot + '.json'))
+  // Another checkout has already taken this exact slot.
+  const successor = fixture()
+  node(successor.repo, command, ['lease', successor.repo])
+  const reassigned = readFileSync(join(pool, 'lane-' + prior.slot + '.json'), 'utf8')
+  assert.notEqual(JSON.parse(reassigned).id, prior.id)
+  refuseLease(tree)
+  assert.notEqual(spawnSync(process.execPath, [command, 'lease', tree]).status, 0)
+  assert.equal(node(tree, command, ['recover', tree, prior.id]), result.launcher)
+  assert.equal(readFileSync(runLease, 'utf8'), required)
+  assert.equal(readFileSync(result.brief_path, 'utf8'), held)
+  assert.equal(readFileSync(join(pool, 'lane-' + prior.slot + '.json'), 'utf8'), reassigned)
+  const recovered = JSON.parse(readFileSync(result.lease_file))
+  assert.notEqual(recovered.slot, prior.slot)
+  assert.equal(execFileSync('bash', ['-c', result.launcher + ' printenv DEVFLOW_SANDBOX'], { cwd: tree, encoding: 'utf8' }).trim(),
+    recovered.environment.DEVFLOW_SANDBOX)
   const pushed = ownerPush(tree)
   assert.equal(pushed.status, 0, pushed.stdout + pushed.stderr)
-  const { DEVFLOW_PORT_START, DEVFLOW_PORT_END, DEVFLOW_SANDBOX } = result.environment
+  const { DEVFLOW_PORT_START, DEVFLOW_PORT_END, DEVFLOW_SANDBOX } = recovered.environment
   const logged = readFileSync(env.FIXTURE_LEASE_LOG, 'utf8').split('\n')
   for (const name of ['verify', 'test:lane']) {
     assert.ok(logged.includes([name, DEVFLOW_PORT_START, DEVFLOW_PORT_END, DEVFLOW_SANDBOX].join(' ')), logged.join('\n'))
@@ -2508,9 +2614,12 @@ review_focus = ""
       assert.notEqual(replay().status, 0, 'replayed saved command after losing the pool')
       const saved = JSON.parse(readFileSync(provResult.lease_file))
       const slot = 'lane-' + saved.slot + '.json'
-      const original = JSON.parse(readFileSync(join(pool, slot)))
-      writeFileSync(join(lost, slot), JSON.stringify({ ...original, id: 'reassigned' }))
-      assert.notEqual(replay().status, 0, 'replayed saved command on a reassigned slot')
+      const original = readFileSync(join(pool, slot))
+      writeFileSync(join(pool, slot), JSON.stringify({ ...JSON.parse(original), id: 'reassigned' }))
+      const reassigned = spawnSync('bash', ['-c', gateLine], { cwd: f.repo, encoding: 'utf8', env })
+      assert.notEqual(reassigned.status, 0, 'replayed saved command on a reassigned slot in the original pool')
+      assert.match(reassigned.stderr, /lease/)
+      writeFileSync(join(pool, slot), original)
       assert.ok(!existsSync(join(gate, 'calls')), 'the gate ran in the conductor\'s checkout')
       // The lane's worktree, clean but for the two files this fixture keeps beside the code.
       appendFileSync(join(f.repo, '.git/info/exclude'), 'facts.json\nresolved-policy.json\n')
