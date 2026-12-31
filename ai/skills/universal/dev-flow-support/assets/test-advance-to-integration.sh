@@ -238,8 +238,8 @@ f.sh('git', ['checkout', '--', '.devflow.toml'])
 assert.equal(calls(), '', 'no gate or GitHub call before an advance verdict')
 console.log('PASS: only an advance verdict on the captured head starts the chain')
 
-// The trusted stage owner runs outside the checkout. Only the task should
-// see its grant, with the shared checkout lock held until the task exits.
+// The trusted stage owner comes from outside the checkout. The current
+// version holds the lease just for the task. Older versions need a prefix.
 {
   const lane = fixture({ converge: ['challenge', 'review'] })
   const pool = join(tmp, 'gate pool'), trace = join(tmp, 'gate-lease')
@@ -254,19 +254,54 @@ console.log('PASS: only an advance verdict on the captured head starts the chain
   const launcher = join(skills, 'orchestrate/assets/provision-lane.mjs')
   const marker = join(lane.repo, '.git/dev-flow-lease-main.json')
   assert.ok(!existsSync(marker), 'legacy gate allocated a grant')
-  execFileSync(process.execPath, [launcher, 'lease', lane.repo], { cwd: tmp, env: { ...baseEnv, ...env } })
+  const prefix = execFileSync(process.execPath, [launcher, 'lease', lane.repo],
+    { cwd: tmp, env: { ...baseEnv, ...env }, encoding: 'utf8' }).trim()
   const { id, environment } = read(marker)
   const binding = join(lane.dir, 'lane-lease.json')
   const lease = { run_id: lane.record().run_id, generation: 1, id }
   assert.ok(!existsSync(binding), 'solo run unexpectedly bound a lease')
+  // A pre-lease merge base invokes task directly. Exercise the owner's
+  // documented command with an external stand-in and the actual printed prefix.
+  const older = join(tmp, 'older support')
+  mkdirSync(older)
+  const policy = join(older, 'base.toml')
+  writeFileSync(policy, lane.sh('git', ['show', lane.base + ':.devflow.toml']))
+  writeFileSync(join(older, 'advance-to-integration.sh'), `
+echo advance >>"${stub}/calls.log"
+[[ $# == 4 && $1 == --repo-root && $2 == "$PWD" && $3 == --merge-base-policy && $4 == "$base_support/base.toml" ]] || exit 2
+[[ -n "$RUN_RECORD_OWNER_TOKEN" ]] || exit 2
+exec task "${read(join(lane.dir, 'policy.json')).gates.pre_pr}"
+`)
+  const recipe = '<gate prefix> bash "${base_support:?}/advance-to-integration.sh" --repo-root "$PWD" "${advance_args[@]}"'
+  const olderAdvance = (saved) => spawnSync('bash', ['-c', 'advance_args=("$@")\n' + recipe.replace('<gate prefix>', () => saved),
+    'owner', '--merge-base-policy', policy], { cwd: lane.repo, encoding: 'utf8',
+    env: { ...baseEnv, ...env, STUB_SECURITY: '0', RUN_RECORD_OWNER_TOKEN: 'fixture', base_support: older } })
+  resetStubs()
+  const wrapped = olderAdvance(prefix)
+  assert.equal(wrapped.status, 0, wrapped.stderr)
+  assert.equal(calls(), 'advance\ntask security\n')
+  const locked = [environment.DEVFLOW_PORT_START, environment.DEVFLOW_PORT_END, environment.DEVFLOW_SANDBOX].join(' ') + '\nlocked\n'
+  assert.equal(readFileSync(trace, 'utf8'), locked)
+  resetStubs()
+  const stale = olderAdvance(prefix.replace(id, '00000000-0000-4000-8000-000000000000'))
+  assert.notEqual(stale.status, 0)
+  assert.match(stale.stderr, /lane lease has changed/)
+  assert.equal(calls(), '', 'stale prefix started the older command')
+  rmSync(trace)
   expect(advance(), 3, 'terminal-blocker', 'standalone leased task')
-  assert.equal(readFileSync(trace, 'utf8'), [environment.DEVFLOW_PORT_START, environment.DEVFLOW_PORT_END,
-    environment.DEVFLOW_SANDBOX].join(' ') + '\nlocked\n', 'solo gate ignored its checkout lease')
+  assert.equal(readFileSync(trace, 'utf8'), locked, 'solo gate ignored its checkout lease')
   resetStubs()
   renameSync(join(pool, 'lane-0.json'), join(pool, 'lost'))
+  const missing = olderAdvance(prefix)
+  assert.notEqual(missing.status, 0)
+  assert.match(missing.stderr, /lane lease missing or reassigned/)
+  assert.equal(calls(), '', 'missing grant started the older command')
   expect(advance(), 3, 'terminal-blocker', 'lost standalone grant')
   assert.equal(calls(), '', 'lost standalone lease reached the gate')
   renameSync(join(pool, 'lost'), join(pool, 'lane-0.json'))
+  const instructions = readFileSync(join(support, '../SKILL.md'), 'utf8').split('## Starting a gate')[1].split('\n## ')[0]
+  assert.ok(instructions.includes(recipe), 'missing owner recipe for a pre-lease merge base')
+  console.log('PASS: the documented prefix protects an older direct pre_pr gate and refuses stale or missing grants before advance')
 
   const sibling = join(tmp, 'reused')
   const subdir = join(lane.repo, 'subdir')
