@@ -310,6 +310,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$envelope_mode" = true ]; then
+    PATH="$(finder_trusted_path "$repo_root")"
     # The pass is bound to the finder this run fills, the --finder one
     # included, never a default name reconstructed from the mode.
     review_envelope_prepare "$MODE" "$fp_slug" codex-cli
@@ -602,7 +603,7 @@ fi
 # scope — untracked files included — can be silently skipped. Unconditional:
 # the backstop above guarantees a non-empty manifest, so a "if we have one"
 # test here would be dead code implying an empty-manifest run is reachable.
-[ "$envelope_mode" = false ] || review_envelope_context
+[ "$envelope_mode" = false ] || review_envelope_context codex codex
 instructions="${instructions}
 
 Authoritative changed-file manifest from git for this scope (status + path;
