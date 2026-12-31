@@ -367,13 +367,16 @@
       }
     },
     "escaped_defects": {
-      "description": "Optional attribution history for the one defect fixed by this issue. The locked escaped-defect command appends corrections in time order. Each entry identifies the introducing PR in this repository and the stage and finder that missed the defect.",
+      "description": "Optional attribution history for the one defect fixed by this issue. The locked escaped-defect command appends hash-chained corrections in time order. Each entry identifies the introducing PR in this repository and the stage and finder that missed the defect.",
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["introducing_pr", "missed_stage", "finder", "class", "at"],
+        "required": ["seq", "prev_digest", "digest", "introducing_pr", "missed_stage", "finder", "class", "at"],
         "properties": {
+          "seq": { "type": "integer", "minimum": 0 },
+          "prev_digest": { "type": "string", "pattern": "^(genesis|[0-9a-f]{64})$" },
+          "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
           "introducing_pr": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
           "missed_stage": { "enum": ["kickoff", "claim", "explore", "plan", "implement", "verify", "challenge", "review", "security", "integration"] },
           "finder": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },

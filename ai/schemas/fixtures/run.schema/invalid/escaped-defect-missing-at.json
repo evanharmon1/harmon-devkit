@@ -23,7 +23,10 @@
       "introducing_pr": 123,
       "missed_stage": "challenge",
       "finder": "bot",
-      "class": "stale-cache"
+      "class": "stale-cache",
+      "prev_digest": "genesis",
+      "digest": "877224b7b297ddff491d98ebdaefc419bfa154162ffa63863c25d42c5a6fe13e",
+      "seq": 0
     }
   ]
 }

@@ -23,7 +23,10 @@
       "introducing_pr": 123,
       "missed_stage": "challenge",
       "at": "2026-08-29T09:00:00Z",
-      "class": "stale-cache"
+      "class": "stale-cache",
+      "prev_digest": "genesis",
+      "digest": "dbfbf6299d16f867762e78ee4d759d966fe3f59d3911f063449b12c229d63635",
+      "seq": 0
     }
   ]
 }
