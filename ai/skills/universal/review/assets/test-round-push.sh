@@ -2765,7 +2765,19 @@ EOF
     [ ! -e "$owner_state" ] || jq -e '(.actions // []) | length == 0' "$owner_state" >/dev/null || fail 'lease refusal reserved a push'
     owner_push leased --fix-test fixture-test >"$root/leased.log" 2>&1 || fail "leased push: $(cat "$root/leased.log")"
     [ "$(cat "$OWNER_GATE_MARKER")" = "$expected" ] || fail 'named test missed leased resources'
+    # With no run binding a stale linked marker belongs to the previous
+    # checkout. The ordinary replacement must work even on an older install.
+    owner_fixture ordinary-replacement
+    commit_on . 'test: ordinary owner' code.sh 'echo ordinary' >/dev/null
+    git switch -q --detach
+    git worktree add -q "$root/reused" topic
+    node "$lease_tool" lease "$root/reused" >/dev/null
+    git worktree remove "$root/reused"
+    git worktree add -q "$root/reused" topic
+    cd "$root/reused"
     unlink "$lease_tool"
+    owner_push ordinary >"$root/ordinary.log" 2>&1 || fail "stale marker routed an ordinary run to the launcher: $(cat "$root/ordinary.log")"
+    [ -f "$OWNER_GATE_MARKER" ] || fail "ordinary replacement missed the gate"
 )
 
 owner_fixture stale

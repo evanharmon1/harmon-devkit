@@ -368,10 +368,21 @@ function mountView() {
 }
 
 const entry = path => lstatSync(path, { throwIfNoEntry: false })
-function gone(owner, namespace) {
-  if (!namespace || owner.namespace !== namespace) return false
+function gone(owner, identity, saved) {
+  if (!identity.namespace || owner.namespace !== identity.namespace) return false
+  const main = owner.admin === owner.common
+  if (!main && owner.admin !== join(owner.common, 'worktrees', basename(owner.admin))) return false
   if (!entry(owner.admin)) return !entry(owner.worktree)
   if (entry(join(owner.admin, 'locked'))) return false
+  // A main checkout has no gitdir backlink. At that checkout the caller
+  // holds the exclusive lock and has read the current private ID. Elsewhere
+  // require both a replaced Git directory and absence of its private file.
+  if (main) {
+    if (owner.admin === identity.admin && owner.worktree === identity.worktree) return owner.id !== saved?.id
+    return owner.admin === join(owner.worktree, '.git') &&
+      String(lstatSync(owner.admin, { bigint: true }).ino) !== owner.commonInode &&
+      !entry(leaseFile(owner.common, owner.admin))
+  }
   const backlink = join(owner.admin, 'gitdir')
   if (!entry(backlink)?.isFile()) return false
   const link = resolve(owner.admin, readFileSync(backlink, 'utf8').replace(/\r?\n$/, ''))
@@ -405,23 +416,46 @@ function ownedRecord(path) {
   return readJson(path, 'lane lease')
 }
 
-function binding(pool, saved) {
-  if (!saved || !Number.isInteger(saved.slot) ||
+// A slot can be gone before the private half is visited again. A persistent
+// pool ID lets that checkout reconcile its own evidence without following
+// any shared record's paths for deletion. Each UID owns its token even in
+// a sticky multi-user pool. Only allocation creates one, under the pool lock.
+function poolId(pool, create = false) {
+  const file = join(pool, `.lane-pool-${process.getuid()}.json`)
+  if (create && !entry(file)) publishJson(file, { id: randomUUID() }, 0o600)
+  return ownedRecord(file)?.id
+}
+
+function binding(pool, file, saved) {
+  if (!saved?.pool || saved.pool !== poolId(pool) || !Number.isInteger(saved.slot) ||
       saved.slot < 0 || saved.slot >= LANE_SLOTS || typeof saved.id !== 'string' || !/^[a-f0-9-]{36}$/.test(saved.id)) return
   const record = slotPath(pool, saved.slot)
   const owner = ownedRecord(record)
-  if (owner?.id === saved.id) return { record, owner, slot: saved.slot }
+  if (owner?.id !== saved.id) return
+  // A copied UUID (even with the linked anchor preserved) cannot attest a
+  // second clone. Compare the persistent common directory, including after
+  // linked checkout removal. A remount can change the device number.
+  const common = dirname(file)
+  const current = statSync(common, { bigint: true })
+  if (owner.marker !== basename(file) || owner.commonInode !== String(current.ino)) {
+    throw new Refusal('lane lease belongs to another checkout')
+  }
+  if (common !== owner.common && entry(owner.common)) {
+    const original = statSync(owner.common, { bigint: true })
+    if (original.dev !== current.dev || original.ino !== current.ino) throw new Refusal('lane lease still belongs to another checkout')
+  }
+  return { record, owner, slot: saved.slot }
 }
 
 function claimSlot(pool, file, identity, { expected, lookup, recover }) {
   const saved = ownedRecord(file)
   if (!saved && entry(file)) throw new Refusal('unavailable private lane lease')
-  const held = binding(pool, saved)
+  const held = binding(pool, file, saved)
   if (recover && (held || saved?.id !== recover)) throw new Refusal('expected a lost lane lease with the supplied ID')
   if (held && sameCheckout(file, identity.admin)) {
     if (expected && held.owner.id !== expected) throw new Refusal('lane lease has changed; provision again')
     // A verified reattachment refreshes the paths in the new mount view.
-    if (['namespace', 'admin', 'worktree'].some(key => held.owner[key] !== identity[key])) {
+    if (['namespace', 'admin', 'worktree', 'common'].some(key => held.owner[key] !== identity[key])) {
       publishJson(held.record, { ...identity, id: held.owner.id }, 0o644, true)
     }
     return { id: held.owner.id, slot: held.slot }
@@ -430,7 +464,7 @@ function claimSlot(pool, file, identity, { expected, lookup, recover }) {
   if (lookup) return
   // Only an explicit, ID-bound recovery can retire proof of a grant in
   // an unavailable pool. An ordinary lookup or retry cannot change pools.
-  if (saved && !held && !recover) {
+  if (saved && !held && !recover && (!saved.pool || saved.pool !== poolId(pool))) {
     throw new Refusal(`lane lease pool mismatch; restore the original gate directory or, only after confirming its loss, recover WORKTREE ${saved.id}`)
   }
   if (held) releaseSlot(pool, file, saved.id) // a replacement under the same admin name
@@ -440,13 +474,15 @@ function claimSlot(pool, file, identity, { expected, lookup, recover }) {
     if (!match) continue
     const record = join(pool, name)
     const owner = ownedRecord(record)
-    if (owner && gone(owner, identity.namespace)) unlinkSync(record)
+    if (owner && gone(owner, identity, saved)) unlinkSync(record)
     else occupied.add(Number(match[1]))
   }
   let slot = 0
   while (occupied.has(slot)) slot++
   if (slot >= LANE_SLOTS) throw new Refusal('no free lane port ranges')
   const id = randomUUID()
+  const poolKey = poolId(pool, true)
+  if (!poolKey) throw new Refusal('cannot establish lane pool identity')
   const record = slotPath(pool, slot)
   // Publish the private half first. A crash before the slot exists cannot
   // authorize a command and leaves no stranded reservation.
@@ -454,7 +490,7 @@ function claimSlot(pool, file, identity, { expected, lookup, recover }) {
     rmSync(file + '.anchor', { force: true })
     linkSync(join(identity.admin, 'commondir'), file + '.anchor')
   }
-  publishJson(file, { id, slot, environment: laneEnvironment(slot) }, 0o600, true)
+  publishJson(file, { id, pool: poolKey, slot, environment: laneEnvironment(slot) }, 0o600, true)
   try {
     publishJson(record, { ...identity, id }, 0o644)
   } catch (error) {
@@ -468,15 +504,15 @@ function claimSlot(pool, file, identity, { expected, lookup, recover }) {
 function releaseSlot(pool, file, id) {
   const saved = ownedRecord(file)
   if (!saved || saved.id !== id) return
-  const held = binding(pool, saved)
-  if (!held) throw new Refusal('lane lease pool mismatch; retry release in the original gate directory')
-  unlinkSync(held.record)
+  if (!saved.pool || saved.pool !== poolId(pool)) throw new Refusal('lane lease pool mismatch; retry release in the original gate directory')
+  const held = binding(pool, file, saved)
+  if (held) unlinkSync(held.record)
   unlinkSync(file)
   rmSync(file + '.anchor', { force: true })
 }
 
 function releaseRemoved(path) {
-  const common = realpathSync(git(['rev-parse', '--path-format=absolute', '--git-common-dir']))
+  const common = realpathSync(scratchGit(['rev-parse', '--path-format=absolute', '--git-common-dir'], process.cwd()).trim())
   const admin = join(common, 'worktrees', basename(path))
   if (realpathSync(dirname(dirname(resolve(path)))) !== common || basename(dirname(path)) !== 'worktrees' || entry(admin)) {
     throw new Refusal('cannot release a live or unrelated checkout')
@@ -489,19 +525,21 @@ function releaseRemoved(path) {
 }
 
 function withLaneLease(worktree, action, options = {}) {
-  const admin = realpathSync(git(['rev-parse', '--absolute-git-dir'], worktree))
+  const revParse = (...args) => scratchGit(['rev-parse', ...args], worktree).trim()
+  const admin = realpathSync(revParse('--absolute-git-dir'))
   return lockedDirectory(admin, options.lookup || options.expected !== undefined, () => {
-    if (git(['rev-parse', '--show-toplevel'], worktree) !== worktree ||
-        realpathSync(git(['rev-parse', '--absolute-git-dir'], worktree)) !== admin) throw new Refusal('expected lane worktree root')
-    const common = realpathSync(git(['rev-parse', '--path-format=absolute', '--git-common-dir'], worktree))
+    if (revParse('--show-toplevel') !== worktree ||
+        realpathSync(revParse('--absolute-git-dir')) !== admin) throw new Refusal('expected lane worktree root')
+    const common = realpathSync(revParse('--path-format=absolute', '--git-common-dir'))
     const file = leaseFile(common, admin)
-    const identity = { admin, worktree, namespace: mountView() }
+    const identity = { admin, worktree, common, marker: basename(file),
+      commonInode: String(statSync(common, { bigint: true }).ino), namespace: mountView() }
     const grant = withPool(pool => claimSlot(pool, file, identity, options))
     if (!grant) return
     const { id, slot, fresh } = grant
     try {
       const launcher = `node ${shellPath(join(ASSETS, 'provision-lane.mjs'))} run ${id} --`
-      return action({ lease_file: file, launcher, environment: laneEnvironment(slot) })
+      return action({ lease_file: file, launcher, environment: laneEnvironment(slot) }, id)
     } catch (error) {
       if (fresh) withPool(pool => releaseSlot(pool, file, id))
       throw error
@@ -650,7 +688,7 @@ function provision(args) {
     if (!existsSync(join(root, 'locks', `${slate}.json`))) throw new Refusal('slate must already be reserved with lock acquire')
     checkSlateLock({ root, slate, session: args.session, ownerToken: args['owner-token'] })
     if (createWorktree) throw new Refusal('prepared worktree disappeared during the scan; retry')
-    return withLaneLease(worktree, (lease) => {
+    return withLaneLease(worktree, (lease, id) => {
       // A saved brief is a launcher, never a permanent grant of a slot.
       values['verified-facts-and-rulings'] += [
         '', '', 'From the lane worktree, prefix each targeted test and gate with this launcher.',
@@ -674,6 +712,9 @@ function provision(args) {
       assertDispatchCapacity(root, plan, lane, slate)
       clearDefaultBranchUpstream(worktree, lane.branch, defaultBranch)
       laneInit({ slate, session: args.session, 'owner-token': args['owner-token'], lane: lane.lane, policy: args.policy, at })
+      // Bind before activation. Neither a removed marker nor a branch move
+      // can turn this generation into a legacy, unleased owner transaction.
+      publishJson(join(runDir, 'lane-lease.json'), { run_id: lane.run_id, generation, id }, 0o600)
       const activated = monitor(['activate', '--active-state', active, '--run-id', lane.run_id, '--branch', lane.branch,
         '--expected-predecessor', 'absent', '--expected-generation', '0',
         '--registry-revision', revision, '--writer', 'feature-owner'])
@@ -708,19 +749,23 @@ function provision(args) {
 // As in gate-runner, forward cancellation once to the command's process
 // group and wait for its actual status. No descendant holds the admin fd.
 function runCommand(argv, environment) {
-  const child = spawn(argv[0], argv.slice(1), { env: { ...process.env, ...environment }, stdio: 'inherit', detached: true })
-  for (const signal of ['SIGINT', 'SIGHUP', 'SIGTERM', 'SIGQUIT']) {
-    process.on(signal, () => {
-      if (child.pid) {
-        try { process.kill(-child.pid, signal) } catch { /* already exited */ }
-      }
-    })
+  let child, interrupted
+  function forward(signal) {
+    interrupted ??= signal
+    if (!child?.pid) return
+    try { process.kill(-child.pid, signal) } catch { /* already exited */ }
   }
+  for (const signal of ['SIGINT', 'SIGHUP', 'SIGTERM', 'SIGQUIT']) {
+    process.on(signal, () => forward(signal))
+  }
+  child = spawn(argv[0], argv.slice(1), { env: { ...process.env, ...environment }, stdio: 'inherit', detached: true })
+  if (interrupted) forward(interrupted)
   child.once('error', error => {
     console.error(error.message)
     process.exitCode = error.code === 'ENOENT' ? 127 : 126
   })
   child.once('exit', (code, signal) => {
+    if (code === 0 && interrupted) signal = interrupted
     if (!signal) { process.exitCode = code; return }
     process.removeAllListeners(signal)
     process.kill(process.pid, signal)
@@ -732,7 +777,7 @@ function runCommand(argv, environment) {
 function main(argv) {
   if (argv.length === 1 && argv[0] === 'check-pool') return withPool(() => {})
   if ((argv.length === 2 && argv[0] === 'lease') || (argv.length === 3 && argv[0] === 'recover' && argv[2])) {
-    const tree = realpathSync(git(['rev-parse', '--show-toplevel'], argv[1]))
+    const tree = realpathSync(scratchGit(['rev-parse', '--show-toplevel'], argv[1]).trim())
     const display = lease => lease.launcher
     if (argv[0] === 'recover') return withLaneLease(tree, display, { recover: argv[2] })
     return withLaneLease(tree, display, { lookup: true }) ?? withLaneLease(tree, display)
@@ -740,7 +785,11 @@ function main(argv) {
   if (argv.length === 2 && argv[0] === 'release') return releaseRemoved(argv[1])
   if (argv[0] === 'run') {
     if (!argv[1] || argv[2] !== '--' || !argv[3]) throw new UsageError('run ID -- COMMAND [ARGS...]')
-    const tree = realpathSync(git(['rev-parse', '--show-toplevel']))
+    const tree = realpathSync(scratchGit(['rev-parse', '--show-toplevel'], process.cwd()).trim())
+    if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_COMMON_DIR) {
+      const args = ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--path-format=absolute', '--git-common-dir']
+      if (git(args) !== scratchGit(args, process.cwd()).trim()) throw new Refusal('inherited Git selectors conflict with the lane checkout')
+    }
     withLaneLease(tree, ({ environment }) => runCommand(argv.slice(3), environment), { expected: argv[1] })
     return
   }
