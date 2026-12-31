@@ -353,6 +353,41 @@ echo "==> only lane worktrees take leases and only completed removal returns the
     if grep -q 'Preparing worktree' "$test_tmp/preflight"; then fail "checked prerequisites after checkout"; fi
     refute_exists "$test_tmp/called" "called an older helper with a lease command"
     unlink "$fixture/.agents/skills/orchestrate"
+    # The main checkout's configured installation wins over a compatible
+    # default and a conflicting manifest in the caller's checkout.
+    dest="$fixture/custom skills"
+    manifest="$fixture/.skills-sync.yaml"
+    mkdir -p "$dest" "$(dirname "$helper")"
+    cp -R "$repo/ai/skills/universal/orchestrate" "$repo/ai/skills/universal/dev-flow-support" "$dest/"
+    printf '%s\n' '// dev-flow lane lease protocol v3' 'import { writeFileSync } from "node:fs"; writeFileSync(process.env.OLD_HELPER_CALLED, "decoy"); process.exit(1)' >"$helper"
+    printf 'dest: "./custom skills/"\nagents:\n  dest: .agents/skills\n' >"$manifest"
+    new custom-caller >/dev/null
+    caller="$fixture/.worktrees/custom-caller"
+    printf 'dest: .agents/skills\n' >"$caller/.skills-sync.yaml"
+    new_in "$caller" custom --lane >/dev/null || fail "configured installation with spaces was ignored"
+    [ -f "$DEVFLOW_GATE_DIR/lane-0.json" ] || fail "custom installation missed allocation"
+    rm_in "$caller" scripts/worktree-rm.sh custom >/dev/null
+    refute_exists "$DEVFLOW_GATE_DIR/lane-0.json" "configured helper missed release"
+    unlink "$caller/.skills-sync.yaml"
+    rm_wt custom-caller >/dev/null
+    new missing-custom --lane >/dev/null
+    mv "$dest" "$test_tmp/outside"
+    rm_wt missing-custom >"$test_tmp/missing-custom.log" 2>&1
+    grep -q 'lease cleanup deferred' "$test_tmp/missing-custom.log" || fail "missing helper went unreported"
+    [ -f "$DEVFLOW_GATE_DIR/lane-0.json" ] || fail "missing installation released through a fallback"
+    if new missing --lane >/dev/null 2>&1; then fail "accepted missing installation"; fi
+    ln -s "$test_tmp/outside" "$dest"
+    if new escape --lane >/dev/null 2>&1; then fail "followed a configured destination outside main"; fi
+    for bad in '../outside' "$test_tmp/outside" '.agents/skills/../skills'; do
+        printf 'dest: "%s"\n' "$bad" >"$manifest"
+        if new unsafe --lane >/dev/null 2>&1; then fail "accepted unsafe destination $bad"; fi
+    done
+    refute_exists "$OLD_HELPER_CALLED" "used a decoy default for a configured installation"
+    (cd "$fixture" && node "$test_tmp/outside/orchestrate/assets/provision-lane.mjs" release "$fixture/.git/worktrees/missing-custom")
+    unlink "$dest"
+    unlink "$manifest"
+    unlink "$helper"
+    rmdir "$(dirname "$helper")" "$fixture/.agents/skills/orchestrate"
     ln -s "$repo/ai/skills/universal/orchestrate" "$fixture/.agents/skills/orchestrate"
     for bad_pool in relative "$test_tmp/missing-pool" "$older/assets/provision-lane.mjs"; do
         if DEVFLOW_GATE_DIR="$bad_pool" new invalid --lane >"$test_tmp/preflight" 2>&1; then fail "accepted invalid lane pool"; fi

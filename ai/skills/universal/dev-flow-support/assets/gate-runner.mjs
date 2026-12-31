@@ -33,12 +33,13 @@
 //   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot it runs in,
 //                            or `none`. A runner started inside does not wait.
 //   DEVFLOW_GATE_PROBE_ROOT  Tests only: root for /proc, /sys and .config/dev-flow.
-import { accessSync, closeSync, constants as fsConstants, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { isV3Policy, requireOperatingV2, resolveV2, resolveV3 } from "./devflow-policy.mjs";
 import { parseToml } from "./lib/toml-lite.mjs";
 import { checkout, openLedger } from "./lib/gate-ledger.mjs";
@@ -69,9 +70,6 @@ const GATE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*(?::[a-z0-9]+(?:-[a-z0-9]+)*)*$/; // t
 const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
 
 class Refusal extends Error {}
-// A reader of stderr that went away must never end the runner, or its gate
-// would run on without a slot and its success would read as a failure.
-process.stderr.on("error", () => {});
 const say = (text) => { try { process.stderr.write(`gate-runner: ${text}\n`); } catch { /* nobody reads it */ } };
 const remove = (file) => { try { unlinkSync(file); } catch { /* gone, or another user's */ } };
 const readText = (file) => { try { return readFileSync(file, "utf8"); } catch { return null; } };
@@ -228,7 +226,10 @@ function costClass(gate) {
   }
 }
 
-const userGates = () => join(homedir(), ".local", "state", "dev-flow", "gates");
+// Shared with lane leases. Only the runner may fall back when an explicitly
+// named directory is unusable. Keep host settings in the verified runner closure.
+export const userGates = () => join(homedir(), ".local", "state", "dev-flow", "gates");
+export const namedGateDirectory = (settings = machineSettings()) => process.env.DEVFLOW_GATE_DIR ?? settings.gate_dir;
 function costRuns(settings) {
   const raw = process.env.DEVFLOW_GATE_COST_RUNS ?? String(settings.cost_runs ?? 5);
   if (!/^(?:[1-9]|[12]\d|3[0-2])$/.test(raw)) throw new Refusal("DEVFLOW_GATE_COST_RUNS must be an integer from 1 to 32");
@@ -402,7 +403,7 @@ function unusable(dir, make) {
 // taken, in a directory of this user, so clones in one container cannot race.
 // An unread reading means no slots: the ledger has nothing to count against.
 function ledgerDirectory(machine, settings) {
-  const named = process.env.DEVFLOW_GATE_DIR ?? settings.gate_dir;
+  const named = namedGateDirectory(settings);
   const result = { mode: "best-effort", path: null, named: named !== undefined, reason: null };
   if (machine.unread.length > 0) {
     return { ...result, reason: `${machine.unread.join(" and ")} cannot be read here, so no slots are taken` };
@@ -857,15 +858,24 @@ function parseArgs(argv) {
   return opts;
 }
 
-try {
+async function main() {
+  // A reader of stderr that went away must never end the runner, or its gate
+  // would run on without a slot and its success would read as a failure.
+  process.stderr.on("error", () => {});
   const opts = parseArgs(process.argv.slice(2));
   if (opts.command === "run") await run(opts);
   else if (opts.command === "status" && opts.record !== undefined) issueStatus(opts);
   else if (opts.command === "status") status(opts);
   else if (opts.command === "reopen") say(`set aside: ${counted(opts).ledger.reopen()}`);
   else throw new Refusal(USAGE);
-} catch (e) {
-  if (e.stop) onStop(e.stop);
-  say(e instanceof Refusal || e.refused ? e.message : `the runner could not run: ${e.stack ?? e}`);
-  process.exit(e.refused ?? 125);
+}
+
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  try {
+    await main();
+  } catch (e) {
+    if (e.stop) onStop(e.stop);
+    say(e instanceof Refusal || e.refused ? e.message : `the runner could not run: ${e.stack ?? e}`);
+    process.exit(e.refused ?? 125);
+  }
 }

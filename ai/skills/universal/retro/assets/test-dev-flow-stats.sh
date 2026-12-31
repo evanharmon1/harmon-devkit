@@ -4995,6 +4995,26 @@ out="$(DFSTATS_DB="$tmp/clean-binding.json" node "$stats" --repo o/r --record-di
 jq -e '.escapes == {total:1, by_stage:{challenge:1}, by_finder:{bot:1}, recurring_classes:{}, incomplete_issues:[]}' <<<"$out" >/dev/null ||
     fail "retained escape missing or duplicated: $out"
 
+echo "== retained escape verification preserves the exact receipted pass bytes =="
+node --input-type=module - "$archive/$run_id" <<'NODE'
+import { readFileSync, writeFileSync } from "node:fs";
+import { receiptDigest } from "./ai/skills/universal/dev-flow-support/assets/run-record.mjs";
+const dir = process.argv[2];
+const run = JSON.parse(readFileSync(dir + "/run.json"));
+const file = dir + "/passes/review-r1.json";
+const bytes = Buffer.from(JSON.stringify(JSON.parse(readFileSync(file)), null, "\t") + "\r\n");
+writeFileSync(file, bytes);
+run.receipts.find(r => r.file === "review-r1").digest = receiptDigest(bytes);
+writeFileSync(dir + "/run.json", JSON.stringify(run));
+NODE
+out="$(DFSTATS_DB="$tmp/clean-binding.json" node "$stats" --repo o/r --record-dir "$archive" --trusted-actor-id 9002 --json)"
+jq -e '.escapes.total == 1 and .escapes.incomplete_issues == []' <<<"$out" >/dev/null ||
+    fail "noncanonical matching pass refused: $out"
+printf '\n' >>"$archive/$run_id/passes/review-r1.json"
+out="$(DFSTATS_DB="$tmp/clean-binding.json" node "$stats" --repo o/r --record-dir "$archive" --trusted-actor-id 9002 --json)"
+jq -e '.escapes.total == 0 and .escapes.incomplete_issues == [186]' <<<"$out" >/dev/null ||
+    fail "replaced pass authenticated a retained escape: $out"
+
 echo "== --as-of authenticates remote markers but discloses the local trajectory as current-state =="
 out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --run "$run_id" --record-dir "$tmp/local-records" --trusted-actor-id 9002 --as-of 2026-09-01T00:25:30Z --json)"
 echo "$out" | jq -e --argjson future "$(meta evidence-grammar .meta.unvisitedStageId)" '.rounds == [{stage:"review",round:1,pass_count:1,blocked_passes:0,adjudication_count:1,finding_count:0,has_adjudication:true,provenance_measurement:"not-applicable"}] and .slot_failures == [] and .slot_failures_unavailable == false and .future_adjudication_files == [] and .local_record_current_state == true and ([.tampered_comments[].id] | index($future) != null)' >/dev/null ||

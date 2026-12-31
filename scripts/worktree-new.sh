@@ -164,18 +164,41 @@ branch_canon="$(git check-ref-format --branch "$branch" 2>/dev/null)" ||
 main_root="$(awk '/^worktree /{print substr($0, 10); exit}' < <(git worktree list --porcelain))"
 [ -n "$main_root" ] && [ -d "$main_root" ] || die "could not resolve the main worktree root"
 
+# The configured installation is authoritative. Keep this lookup identical
+# in both standalone worktree commands, which may be installed separately.
+lane_helper() {
+    local manifest="$main_root/.skills-sync.yaml" skills candidate
+    if [ -e "$manifest" ] || [ -L "$manifest" ]; then
+        [ -f "$manifest" ] && [ ! -L "$manifest" ] || return 1
+        skills="$(yq -o=json 'to_entries | .[] | select(.key == "dest") | .value' "$manifest" |
+            jq -ers 'select(length == 1) | .[0] | strings
+                | select((startswith("/") or test("[[:cntrl:]]")) | not)
+                | split("/") | map(select(. != "" and . != "."))
+                | select(length > 0 and index("..") == null) | join("/")')" || return 1
+        candidate="$(node -p 'require("node:fs").realpathSync(process.argv[1])' \
+            "$main_root/$skills/orchestrate/assets/provision-lane.mjs" 2>/dev/null)" || return 1
+        case "$candidate" in
+        "$main_root"/.worktrees/* | "$main_root"/.git/*) return 1 ;;
+        "$main_root"/*/orchestrate/assets/provision-lane.mjs) ;;
+        *) return 1 ;;
+        esac
+        set -- "$candidate"
+    else
+        set -- "$main_root"/{.agents/skills,.claude/skills,ai/skills/universal}/orchestrate/assets/provision-lane.mjs
+    fi
+    for candidate in "$@"; do
+        if [ -f "$candidate" ] && grep -Fxq '// dev-flow lane lease protocol v3' "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Reject unsupported lane setup before creating a branch or running hooks.
 if [ "$lane" -eq 1 ]; then
     command -v node >/dev/null || die "--lane requires node"
-    helper=""
-    for skills in .agents/skills .claude/skills ai/skills/universal; do
-        candidate="$main_root/$skills/orchestrate/assets/provision-lane.mjs"
-        if [ -f "$candidate" ] && grep -Fxq '// dev-flow lane lease protocol v3' "$candidate"; then
-            helper="$candidate"
-            break
-        fi
-    done
-    [ -n "$helper" ] || die "--lane requires an orchestrate skill with lane lease support"
+    helper="$(lane_helper)" || die "--lane requires an orchestrate skill with lane lease support in the main checkout"
     node "$helper" check-pool || die "--lane requires an available gate directory and file locking"
 fi
 

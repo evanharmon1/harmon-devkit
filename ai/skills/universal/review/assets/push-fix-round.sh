@@ -64,7 +64,18 @@ done
 for value in "$run_id" "$active_state" "$generation" "$event" "$remote" "$branch" "$host" "$repo" "$against" "$scratch_dir"; do
     [ -n "$value" ] || usage
 done
-unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
+checkout_identity() {
+    git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-common-dir
+}
+inherited_checkout=""
+if [ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_COMMON_DIR:-}" ]; then
+    inherited_checkout="$(checkout_identity)" || fail 'cannot resolve inherited Git selectors'
+fi
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+if [ -n "$inherited_checkout" ]; then
+    actual_checkout="$(checkout_identity)" || fail 'cannot resolve the caller checkout'
+    [ "$inherited_checkout" = "$actual_checkout" ] || fail 'inherited Git selectors conflict with the caller checkout'
+fi
 root="$(git rev-parse --show-toplevel)"
 asset_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 monitor="$asset_dir/../../orchestrate/assets/dev-flow-monitor.sh"
@@ -88,8 +99,24 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         lease_id="$(jq -er --arg run "$run_id" --arg generation "$generation" '
             select(.run_id == $run and (.generation | tostring) == $generation)
             | .id | strings | select(length > 0)' "$run_lease")" || fail 'invalid lane lease for this run generation'
-    elif [ -e "$marker" ] && { [ "$key" = main ] || [ ! -f "$marker.anchor" ] || [ "$marker.anchor" -ef "$admin/commondir" ]; }; then
-        lease_id="$(jq -er '.id | strings | select(length > 0)' "$marker")" || fail 'invalid lane lease'
+    elif [ -e "$marker" ] || [ -L "$marker" ]; then
+        [ -f "$marker" ] && [ ! -L "$marker" ] || fail 'invalid standalone lane lease'
+        # As in advance-to-integration, only a detached single-link anchor
+        # proves the marker belongs to a prior checkout of this name.
+        binding=current
+        if [ "$key" != main ]; then
+            binding="$(node -e '
+                const stat = file => require("node:fs").lstatSync(file, { bigint: true })
+                const anchor = stat(process.argv[1]), current = stat(process.argv[2])
+                if (!anchor.isFile() || !current.isFile() || anchor.dev !== current.dev) process.exit(1)
+                if (anchor.ino === current.ino) console.log("current")
+                else if (anchor.nlink === 1n) console.log("replaced")
+                else process.exit(1)
+            ' "$marker.anchor" "$admin/commondir")" || fail 'cannot verify linked lane lease'
+        fi
+        if [ "$binding" != replaced ]; then
+            lease_id="$(jq -er '.id | strings | select(length > 0)' "$marker")" || fail 'invalid lane lease'
+        fi
     fi
     if [ -n "$lease_id" ]; then
         launcher="$asset_dir/../../orchestrate/assets/provision-lane.mjs"
@@ -102,7 +129,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 fi
 cd "$root"
 [ "$(git symbolic-ref --quiet --short HEAD)" = "$branch" ] || fail 'branch mismatch'
-[ -z "$(git status --porcelain --untracked-files=all)" ] || fail 'commit changes before pushing'
+changes="$(git status --porcelain --untracked-files=all)" || fail 'cannot check lane worktree status'
+[ -z "$changes" ] || fail 'commit changes before pushing'
 head="$(git rev-parse HEAD)"
 ref="$(git rev-parse --symbolic-full-name --verify "$against")"
 case "$ref" in refs/*) ;; *) fail '--against must name a target ref' ;; esac

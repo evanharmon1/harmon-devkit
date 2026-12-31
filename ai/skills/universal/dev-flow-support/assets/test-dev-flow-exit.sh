@@ -35,6 +35,42 @@ command -v task >/dev/null 2>&1 || fail "task is required"
 [ -x ai/skills/universal/dev-flow-support/assets/dev-flow-exit.sh ] || fail "ai/skills/universal/dev-flow-support/assets/dev-flow-exit.sh must exist and be executable"
 [ -f ai/skills/universal/dev-flow-support/assets/lib/toml-lite.mjs ] || fail "missing required asset: ai/skills/universal/dev-flow-support/assets/lib/toml-lite.mjs"
 
+echo "== pass receipts bind exact bytes in exit and finder history =="
+node --input-type=module - "$scratch" <<'NODE'
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { loadRunDir, validateReceipts, validatedIntegrationPasses } from "./ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs";
+import { receiptDigest } from "./ai/skills/universal/dev-flow-support/assets/run-record.mjs";
+
+const tmpDir = process.argv[2];
+const validatorPath = "ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs";
+const name = "review-r1-codex-cli";
+const file = tmpDir + "/passes/" + name + ".json";
+mkdirSync(tmpDir + "/passes");
+const source = "ai/schemas/fixtures/exit/cross-stage-authorized-challenge-round-review-computes/run/passes/";
+const envelope = JSON.parse(readFileSync(source + name + ".json"));
+const bytes = Buffer.from(JSON.stringify(envelope, null, "\t") + "\r\n");
+const receipt = { kind: "pass", file: name };
+const run = { ...envelope.run, receipts: [{ kind: "transition", stage: "review" }, receipt] };
+function check(history) {
+  writeFileSync(tmpDir + "/run.json", JSON.stringify(run));
+  const passes = history ? [{ name, file, envelope: JSON.parse(readFileSync(file)) }] : loadRunDir(tmpDir).passes;
+  return validateReceipts(run, passes, { validatorPath, tmpDir }).validPasses.length;
+}
+writeFileSync(file, bytes);
+assert.equal(check(false), 1, "legacy pass");
+receipt.digest = receiptDigest(bytes);
+for (const history of [false, true]) {
+  writeFileSync(file, bytes);
+  assert.equal(check(history), 1, "matching bytes");
+  writeFileSync(file, JSON.stringify(envelope));
+  assert.throws(() => check(history), /pass digest mismatch/, "whitespace replacement");
+  writeFileSync(file, JSON.stringify({ ...envelope, producer: { ...envelope.producer, model: "replacement" } }));
+  assert.throws(() => check(history), /pass digest mismatch/, "same binding with changed producer");
+}
+assert.throws(() => validatedIntegrationPasses(loadRunDir(tmpDir)), /pass digest mismatch/);
+NODE
+
 echo "== TOML parser smoke checks =="
 node --input-type=module -e '
 import { parseToml, TomlError } from "./ai/skills/universal/dev-flow-support/assets/lib/toml-lite.mjs";

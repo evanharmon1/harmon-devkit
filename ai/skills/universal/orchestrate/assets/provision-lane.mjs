@@ -13,7 +13,7 @@ import {
   accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
   openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs'
-import { constants as osConstants, homedir, tmpdir } from 'node:os'
+import { constants as osConstants, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -22,6 +22,7 @@ import {
   parseFlags, readJson, requireId, resolveAt, runCli, stateRoot, validateFile, withMutex,
 } from '../../dev-flow-support/assets/run-record.mjs'
 import { effectiveFence, pathMatches } from '../../dev-flow-support/assets/plan-revise.mjs'
+import { namedGateDirectory, userGates } from '../../dev-flow-support/assets/gate-runner.mjs'
 import { dispatchPreflight } from './dispatch-preflight.mjs'
 import { assertDisjointFences, buildBriefValues, renderBrief, validateFacts } from './lane-brief-values.mjs'
 
@@ -347,14 +348,16 @@ function laneEnvironment(slot) {
 
 // The same flock(2) contract as worktree:rm. Stock macOS has the syscall
 // through Perl but no flock(1). Only the lock operation inherits the fd.
-function lockedDirectory(path, shared, action) {
+function lockedDirectory(path, shared, action, nonblocking = false) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY)
   let result
   try {
-    let lock = spawnSync('flock', [shared ? '-s' : '-x', '-w', '15', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] })
+    const wait = nonblocking ? ['-n'] : ['-w', '15']
+    let lock = spawnSync('flock', [shared ? '-s' : '-x', ...wait, '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] })
     if (lock.error?.code === 'ENOENT') {
       lock = spawnSync('perl', ['-MFcntl=:flock', '-e',
-        'alarm 15; flock(STDIN, $ARGV[0] ? LOCK_SH : LOCK_EX) or exit 1', shared ? '1' : '0'],
+        'alarm 15; flock(STDIN, ($ARGV[0] ? LOCK_SH : LOCK_EX) | ($ARGV[1] ? LOCK_NB : 0)) or exit 1',
+        shared ? '1' : '0', nonblocking ? '1' : '0'],
         { stdio: [fd, 'ignore', 'ignore'] })
     }
     if (lock.status !== 0) throw new Refusal(`cannot lock lane directory ${path}: ${lock.error?.message ?? 'busy or unsupported flock'}`)
@@ -370,8 +373,9 @@ function lockedDirectory(path, shared, action) {
 }
 
 function withPool(action) {
-  const named = process.env.DEVFLOW_GATE_DIR
-  const gates = named ?? join(homedir(), '.local/state/dev-flow/gates')
+  let named
+  try { named = namedGateDirectory() } catch (error) { throw new Refusal(error.message) }
+  const gates = named ?? userGates()
   if (!isAbsolute(gates)) throw new Refusal('DEVFLOW_GATE_DIR must be absolute for lane leases')
   if (named === undefined) mkdirSync(gates, { recursive: true, mode: 0o700 })
   if (!statSync(gates, { throwIfNoEntry: false })?.isDirectory()) throw new Refusal('lane gate directory is unavailable')
@@ -423,7 +427,13 @@ function gone(owner, identity) {
   if (superseded(file, owner.admin, ownedRecord(file), owner)) return true
   if (main) return false
   const root = linkedRoot(owner.admin)
-  return root !== undefined && !entry(root)
+  if (!root || entry(root)) return false
+  // Git can rename a live checkout before updating its backlink. Commands
+  // hold the admin lock first, so never wait for it while holding the pool.
+  try {
+    return lockedDirectory(owner.admin, false, () =>
+      !entry(join(owner.admin, 'locked')) && linkedRoot(owner.admin) === root && !entry(root), true)
+  } catch { return false }
 }
 
 // Keep private evidence OUTSIDE worktrees/<id> so stale admin records
