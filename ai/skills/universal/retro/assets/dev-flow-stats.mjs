@@ -20,6 +20,7 @@
 // payload is ever trusted to name its own author — see "Trust" below.
 
 import { spawnSync } from "node:child_process";
+import { originRepository, repository, resolveEvidenceDestination, Refusal, UsageError } from "../../dev-flow-support/assets/run-record.mjs";
 import { authorizedCeiling } from "../../dev-flow-support/assets/lib/cap-authorizations.mjs";
 import { isAutomaticCapture } from "../../dev-flow-support/assets/lib/integrator-review-authority.mjs";
 import { createHash } from "node:crypto";
@@ -2306,6 +2307,7 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
     // Check only the containers we must unpack for canonical validation.
     // Validate nested values before reconstruction or timestamp coercion.
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new EvidenceError(`${runFile} must contain a run object`);
+    if (typeof body.run_id !== "string") throw new EvidenceError(`${runFile} must declare a string run_id`);
     if (body.run_id !== runId) throw new EvidenceError(`${runFile} declares run_id ${JSON.stringify(body.run_id)}, expected ${runId}`);
     // Raw, un-trust-bearing directory listings — see the block comment above
     // readLocalJsonEntries. Read once, used both to feed the engine CLI below
@@ -3097,164 +3099,200 @@ function discoverAllRuns(repo, options, coverage = null, summarize = (runs) => r
   return result;
 }
 
-// Inventory registrations, never attribution values. Only a complete scan
-// may exclude issues. A truncated prefix depends on directory order.
-function retainedRegistrations(options, candidates, destinations, cutoff) {
-  const registrations = [];
-  let bytes = MAX_SYNC_BUFFER_BYTES;
-  let remaining = 1024;
+// A failed read has one unknown scope. Otherwise each missing or damaged
+// comment needs its own binding, even when another run shares the PR.
+function recordGap(target, commentId, issues = []) {
+  const key = target.unread ? null : commentId;
+  if (!target.gaps.has(key)) target.gaps.set(key, new Set());
+  for (const issue of issues) target.gaps.get(key).add(issue);
+}
+
+function inventoryFile(root, file) {
+  const source = resolveContainedPath(root, file, file);
+  const info = statSync(source);
+  if (!info.isFile() || info.size > MAX_SYNC_BUFFER_BYTES) throw new EvidenceError("invalid inventory file");
+  return readJsonFile(source);
+}
+
+function matchesRegistration(seen, reg) {
+  if (!seen || seen.actor !== reg.author_actor_id) return false;
+  const { marker, body } = seen;
+  const listed = reg.marker;
+  const payload = marker.grammar === "dev-flow-v2-evidence" ? body : fencedPayloadText(body);
+  return marker.runId === listed.run_id && marker.dest === listed.destination &&
+    marker.stage === listed.stage && marker.round === listed.round && marker.seq === listed.sequence &&
+    payload !== null && payloadDigest(payload) === reg.payload_digest;
+}
+
+// Stream the archive one record at a time. Inventory may disqualify an
+// observation or expose a deletion, but never selects a run for counting.
+function reconcileRegistrations(repo, options, candidates, destinations, coverage) {
   let dir;
+  let conductorRepo;
   try {
     const root = realpathSync(options.recordDir);
     dir = opendirSync(root);
     for (let entry; (entry = dir.readSync());) {
-      if (--remaining < 0) return null;
       if (!entry.isDirectory()) continue;
       const id = entry.name;
-      const observed = candidates.get(id)?.issues;
-      const issue = issueNumberFromRunId(id) ?? (observed?.size === 1 ? [...observed][0] : null);
-      const file = path.join(root, id, "run.json");
-      if (!existsSync(file)) continue;
+      const runDir = path.join(root, id);
+      const file = path.join(runDir, "run.json");
+      const candidate = candidates.get(id);
+      let issue = issueNumberFromRunId(id);
+      let relevant = !!candidate || destinations.get(issue)?.dest === "issue";
       try {
-        const source = resolveContainedPath(root, file, id);
-        const info = statSync(source);
-        if (!info.isFile()) continue;
-        bytes -= info.size;
-        if (bytes < 0) return null;
-        const body = readJsonFile(source);
-        if (body?.run_id !== id || !Array.isArray(body.evidence_registrations)) continue;
-        const pr = body.pr?.number;
-        if (!destinations.has(pr) && !destinations.has(issue)) continue;
-        // A flat PR number is not a binding. Require matching chained
-        // projections and a trusted registration at that destination.
+        if (!statSync(file, { throwIfNoEntry: false })) continue;
+        const branchFile = path.join(runDir, "branch.json");
+        const binding = existsSync(branchFile) ? inventoryFile(root, branchFile) : null;
+        if (binding) {
+          if (binding.version !== 1 || binding.run_id !== id || !binding.branch) throw new EvidenceError("invalid branch binding");
+          const owner = binding.repo === undefined ? (conductorRepo ??= originRepository(options.repoRoot)) : repository(binding.repo);
+          if (owner !== repo.toLowerCase()) {
+            if (candidate) candidate.invalid = true;
+            continue;
+          }
+          relevant = true;
+        }
+        const body = inventoryFile(root, file);
+        const pr = body?.pr?.number;
+        relevant ||= destinations.get(pr)?.dest === "pr";
+        if (!relevant && (issue !== null || pr != null) && !binding) continue;
+        if (body?.run_id !== id) throw new EvidenceError("invalid inventory run ID");
         const { evidence_registrations, pr_bindings, outcome_transitions } = body;
+        if (evidence_registrations == null && body.evidence_comments == null) continue;
+        if (Array.isArray(evidence_registrations) && !evidence_registrations.length && !body.evidence_comments?.length) continue;
+        relevant = true;
         const chains = verifyRunRecordChains({ evidence_registrations, pr_bindings, outcome_transitions });
         verifyProjections(body, chains);
+        if (binding || existsSync(path.join(runDir, "owner-slate"))) {
+          issue = resolveEvidenceDestination({ runDir, conductorRoot: options.repoRoot, runId: id, branch: binding?.branch, repo }).issue;
+          // A planned issue can scope a gap, but cannot stand in for
+          // the observed issue marker required by a noncanonical run.
+          if (candidate && !candidate.issues.has(issue)) {
+            candidate.invalid = true;
+            if (destinations.get(issue)?.dest === "issue") candidate.issues.add(issue);
+          }
+        } else if (issue === null && candidate?.issues.size === 1) {
+          [issue] = candidate.issues;
+        }
+        const scoped = destinations.get(issue)?.dest === "issue";
         for (const reg of chains.evidence_registrations) {
+          if (!options.trustedActorIds.has(reg.author_actor_id)) continue;
           const dest = reg.marker?.destination;
+          if (reg.marker?.run_id !== id || !["pr", "issue"].includes(dest)) throw new EvidenceError("invalid registration");
           const number = dest === "pr" ? pr : issue;
-          if (!destinations.has(number) || destinations.get(number).dest !== dest ||
-              reg.marker.run_id !== id || !options.trustedActorIds.has(reg.author_actor_id) ||
-              typeof reg.registered_at !== "string" || !(Date.parse(reg.registered_at) <= cutoff)) continue;
-          registrations.push({ number, issue, id, comment: reg.id });
+          const target = destinations.get(number);
+          if (target?.dest !== dest) {
+            if (number == null || target) coverage.partial = true;
+            continue;
+          }
+          const key = String(reg.id);
+          const seen = target.comments.get(key);
+          // Recovery can register an old comment later. Only GitHub's
+          // creation time proves that it was absent at the cutoff.
+          if (seen === null || matchesRegistration(seen, reg)) continue;
+          recordGap(target, key, scoped ? [issue] : []);
+          if (!scoped) coverage.unscoped.add(number);
         }
       } catch (error) {
-        if (!(error instanceof EvidenceError || error instanceof RangeError || error.syscall)) throw error;
+        if (!(error instanceof EvidenceError || error instanceof Refusal || error instanceof UsageError ||
+              error instanceof RangeError || error.syscall)) throw error;
+        if (relevant) coverage.partial = true;
       }
     }
-    return registrations;
   } catch (error) {
     if (!error.syscall) throw error;
-    return null;
+    coverage.partial = true;
   } finally {
     dir?.closeSync();
   }
 }
 
-// Reconcile in both directions. An absent registration target and an
-// unidentified observation are gaps. Neither can create a candidate.
-function reconcileDestinations(options, candidates, destinations, cutoff, coverage) {
-  const inventory = retainedRegistrations(options, candidates, destinations, cutoff);
-  coverage.unscoped = new Set();
-  coverage.partial = inventory === null;
-  for (const { number, issue, id, comment } of inventory ?? []) {
-    const target = destinations.get(number);
-    const seen = target.comments.get(comment);
-    if (seen === null) continue; // GitHub creation time is after the cutoff.
-    if (issue !== null) target.issues.add(issue);
-    if (seen !== id) target.gap = true;
-  }
-  for (const [number, target] of destinations) {
-    if (!target.gap) continue;
-    if (target.dest === "issue") {
-      coverage.issues.add(number);
-      continue;
-    }
-    coverage.prs.add(number);
-    for (const issue of target.issues) coverage.issues.add(issue);
-    if (target.issues.size !== 1) coverage.unscoped.add(number);
-  }
-}
-
 function discoverEscapes(repo, issues, options, coverage) {
   const candidates = new Map();
-  const issueNumbers = new Set();
-  const destinations = new Map();
+  const destinations = new Map(issues.map(({ number, pull_request }) => [number, {
+    dest: pull_request ? "pr" : "issue", comments: new Map(), gaps: new Map(), unread: false,
+  }]));
+  coverage.unscoped = new Set();
+  coverage.partial = false;
   const cutoff = options.asOf ? Date.parse(options.asOf) : Infinity;
-  for (const { number, pull_request } of issues) {
-    const dest = pull_request ? "pr" : "issue";
-    if (!pull_request) issueNumbers.add(number);
-    const target = { dest, comments: new Map(), issues: new Set(), gap: false };
-    destinations.set(number, target);
+  for (const [number, target] of destinations) {
+    const { dest } = target;
     let comments;
     try {
       comments = options.commentsFor(number);
     } catch (error) {
       if (!(error instanceof GhError)) throw error;
-      target.gap = true;
+      target.unread = true;
+      recordGap(target, null);
       continue;
     }
     for (const comment of comments) {
+      const key = String(comment.id);
       if (Date.parse(comment.created_at) > cutoff) {
-        target.comments.set(String(comment.id), null);
+        target.comments.set(key, null);
         continue;
       }
-      if (!options.trustedActorIds.has(commentActorId(comment))) continue;
-      // The comment existed then, but its current text cannot identify its
-      // historical run. Scope uncertainty by the actual destination only.
+      const actor = commentActorId(comment);
+      if (!options.trustedActorIds.has(actor)) continue;
       if (!isCommentVisibleAsOf(comment, cutoff)) {
-        target.gap = true;
+        recordGap(target, key);
         continue;
       }
-      const marker = parseEvidenceSummaryMarker(comment.body);
-      if (!marker && !EVIDENCE_SUMMARY_PREFIX_RE.test(comment.body)) {
-        // A first-line legacy segment can satisfy a mixed registration,
-        // but cannot select a run or mask a malformed current marker.
-        const legacy = parseMarker((comment.body || "").split(/\r?\n/, 1)[0]);
-        if (legacy?.kind === "evidence" && legacy.dest === dest) target.comments.set(String(comment.id), legacy.runId);
+      const body = comment.body || "";
+      const marker = parseEvidenceSummaryMarker(body);
+      if (!marker && !EVIDENCE_SUMMARY_PREFIX_RE.test(body)) {
+        const legacy = parseMarker(body.split(/\r?\n/, 1)[0]);
+        if (legacy?.kind === "evidence" && legacy.dest === dest) target.comments.set(key, { marker: legacy, actor, body });
         continue;
       }
-      const id = marker?.runId ?? malformedEvidenceSummaryRunId(comment.body);
+      const id = marker?.runId ?? malformedEvidenceSummaryRunId(body);
       const invalid = marker?.dest !== dest;
-      if (invalid) target.gap = true;
-      else target.comments.set(String(comment.id), id);
+      if (invalid) recordGap(target, key);
+      else target.comments.set(key, { marker, actor, body });
       if (!id) continue;
-      if (!candidates.has(id)) candidates.set(id, { issues: new Set(), prs: new Set(), invalid: false });
+      if (!candidates.has(id)) candidates.set(id, { issues: new Set(), prs: [], invalid: false });
       const candidate = candidates.get(id);
       const canonical = issueNumberFromRunId(id);
-      if (canonical !== null) candidate.issues.add(canonical);
-      (pull_request ? candidate.prs : candidate.issues).add(number);
+      if (canonical !== null) {
+        if (destinations.get(canonical)?.dest === "issue") candidate.issues.add(canonical);
+        else candidate.invalid = true;
+      }
+      if (dest === "pr") candidate.prs.push({ number, key });
+      else candidate.issues.add(number);
       candidate.invalid ||= invalid;
     }
   }
 
+  reconcileRegistrations(repo, options, candidates, destinations, coverage);
   for (const [requestedRunId, candidate] of candidates) {
     const [number] = candidate.issues;
-    // A visible issue binding also scopes a missing local record.
-    for (const pr of candidate.prs) {
-      for (const issue of candidate.issues) destinations.get(pr).issues.add(issue);
-    }
-    if (candidate.invalid || candidate.issues.size !== 1 || !issueNumbers.has(number)) {
-      for (const issue of candidate.issues) coverage.issues.add(issue);
-      for (const pr of candidate.prs) destinations.get(pr).gap = true;
-      continue;
-    }
     let selected;
-    try {
-      [selected] = harvestRunsForIssue(repo, number, { ...options, requestedRunId, retainedOnly: true }, options.commentsFor(number));
-    } catch (error) {
-      if (!(error instanceof EvidenceError || error instanceof GhError)) throw error;
-    }
-    for (const pr of candidate.prs) {
-      if (selected?.record?.body.pr?.number !== pr) {
-        destinations.get(pr).gap = true;
-        coverage.issues.add(number);
+    if (!candidate.invalid && candidate.issues.size === 1) {
+      try {
+        [selected] = harvestRunsForIssue(repo, number, { ...options, requestedRunId, retainedOnly: true }, options.commentsFor(number));
+      } catch (error) {
+        if (!(error instanceof EvidenceError || error instanceof GhError)) throw error;
       }
     }
-    if (selected?.status !== "ok") coverage.issues.add(number);
-    else if (selected.state.escape) coverage.runs.push({ issueNumber: number, entry: selected.state.escape });
+    for (const { number: pr, key } of candidate.prs) {
+      if (selected?.record?.body.pr?.number !== pr) recordGap(destinations.get(pr), key, candidate.issues);
+    }
+    if (selected?.status !== "ok") {
+      for (const issue of candidate.issues) coverage.issues.add(issue);
+    } else if (selected.state.escape) coverage.runs.push({ issueNumber: number, entry: selected.state.escape });
   }
-  reconcileDestinations(options, candidates, destinations, cutoff, coverage);
+  for (const [number, target] of destinations) {
+    if (!target.gaps.size) continue;
+    if (target.dest === "issue") coverage.issues.add(number);
+    else {
+      coverage.prs.add(number);
+      for (const scopes of target.gaps.values()) {
+        for (const issue of scopes) coverage.issues.add(issue);
+        if (scopes.size !== 1) coverage.unscoped.add(number);
+      }
+    }
+  }
 }
 
 function discoverRunsForId(repo, runId, options) {
