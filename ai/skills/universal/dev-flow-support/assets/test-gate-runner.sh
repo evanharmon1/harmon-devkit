@@ -513,6 +513,14 @@ EOF
 status_json | jq -e --arg dir "$gates" '.mode == "reserved" and .directory.path == $dir and
     .machine.keep_mb == 4096 and .machine.capacity == {cores:2,memory_mb:4096}' >/dev/null ||
     fail "host settings missing from status"
+DEVFLOW_GATE_PROBE_ROOT="$machine_root" node --input-type=module - "$runner" "$gates" <<'JS'
+import assert from 'node:assert/strict'
+import { pathToFileURL } from 'node:url'
+const listeners = process.stderr.listenerCount('error')
+const { namedGateDirectory } = await import(pathToFileURL(process.argv[2]))
+assert.equal(process.stderr.listenerCount('error'), listeners)
+assert.equal(namedGateDirectory(), process.argv[3])
+JS
 expect 0 run verify --wait-max 0
 said err "reserved mode in $gates" || fail "run ignored machine directory"
 TASK_CONCURRENCY=1 expect 0 run verify --wait-max 0

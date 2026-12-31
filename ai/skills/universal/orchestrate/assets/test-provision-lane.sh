@@ -265,6 +265,81 @@ function laneEnvironment(result, tree) {
   return { start, end, sandbox: env.DEVFLOW_SANDBOX }
 }
 
+{
+  const home = join(temporary, 'lane home')
+  const dir = join(temporary, 'host pool')
+  const settings = join(home, '.config/dev-flow/machine.toml')
+  mkdirSync(dirname(settings), { recursive: true })
+  mkdirSync(dir)
+  const env = { ...process.env, HOME: home }
+  delete env.DEVFLOW_GATE_DIR
+  delete env.DEVFLOW_GATE_PROBE_ROOT
+  const lease = (cwd, extra = {}) => spawnSync(process.execPath, [command, 'lease', '.'],
+    { cwd, env: { ...env, ...extra }, encoding: 'utf8' })
+  const first = fixture().repo
+  const second = fixture().repo
+  const own = join(home, '.local/state/dev-flow/gates')
+  writeFileSync(settings, 'gate_dir = ' + JSON.stringify(dir) + '\n')
+  assert.equal(lease(first).status, 0)
+  assert.ok(existsSync(join(dir, 'lane-0.json')), 'ignored machine gate_dir')
+  assert.ok(!existsSync(own))
+  assert.equal(lease(second, { DEVFLOW_GATE_DIR: own }).status, 1, 'created an unavailable named pool')
+  assert.equal(lease(second, { DEVFLOW_GATE_DIR: dir }).status, 0)
+  assert.ok(existsSync(join(dir, 'lane-1.json')))
+  writeFileSync(settings, 'gate_dir = "relative"\n')
+  assert.match(lease(second, { DEVFLOW_GATE_DIR: dir }).stderr, /gate_dir must be an absolute/)
+  writeFileSync(settings, 'gate_dir = ' + JSON.stringify(own) + '\n')
+  assert.equal(lease(first).status, 1, 'missing host pool fell back to a private one')
+  assert.equal(lease(first, { DEVFLOW_GATE_DIR: dir }).status, 0)
+  rmSync(settings)
+  assert.equal(lease(fixture().repo).status, 0)
+  assert.ok(existsSync(join(own, 'lane-0.json')))
+  console.log('PASS: lane pools honor validated machine settings, explicit overrides and the private default')
+}
+
+// Between a worktree rename and Git's backlink update the old path is
+// absent. A command still using its resources holds the admin lock.
+{
+  const { repo } = fixture()
+  const tree = join(temporary, 'in-transit')
+  git(repo, 'worktree', 'add', '-q', '--detach', tree)
+  const dir = join(temporary, 'move pool')
+  mkdirSync(dir)
+  const env = { ...process.env, DEVFLOW_GATE_DIR: dir }
+  const lease = cwd => execFileSync(process.execPath, [command, 'lease', '.'], { cwd, env, encoding: 'utf8', timeout: 10000 }).trim()
+  const prefix = lease(tree)
+  const slot = join(dir, 'lane-0.json')
+  const owner = () => JSON.parse(readFileSync(slot)).id
+  const held = owner()
+  const tools = join(temporary, 'without-flock')
+  mkdirSync(tools)
+  for (const tool of ['git', 'perl']) {
+    symlinkSync(execFileSync('which', [tool], { encoding: 'utf8' }).trim(), join(tools, tool))
+  }
+  const child = spawn('bash', ['-c', prefix + ' bash -c "echo ready; read -r line"'], { cwd: tree, env })
+  const ended = new Promise(resolve => child.once('close', resolve))
+  try {
+    const ready = new Promise(resolve => child.stdout.once('data', data => resolve(String(data).trim())))
+    assert.equal(await Promise.race([ready, ended]), 'ready')
+    renameSync(tree, tree + '-moved')
+    lease(repo)
+    assert.equal(owner(), held, 'reclaimed resources of a running command')
+    assert.ok(existsSync(join(dir, 'lane-1.json')))
+    // Probe the same locked admin through the portable Perl fallback.
+    env.PATH = tools
+    lease(fixture().repo)
+    assert.equal(owner(), held, 'portable probe reclaimed an active lease')
+  } finally {
+    child.stdin.end('done\n')
+    await ended
+  }
+  assert.equal(await ended, 0)
+  rmSync(tree + '-moved', { recursive: true })
+  lease(fixture().repo)
+  assert.notEqual(owner(), held, 'orphaned lease was not reclaimed')
+  console.log('PASS: a missing backlink target is reclaimable only after the command lets go')
+}
+
 // Neither an ordinary replacement nor one first leased in another pool
 // should keep its predecessor's slot occupied in the original pool.
 {

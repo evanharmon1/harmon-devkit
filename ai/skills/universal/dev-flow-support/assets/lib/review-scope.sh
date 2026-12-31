@@ -1403,6 +1403,14 @@ try {
   trustedExecutable(receiver, 'finder executable')
   const runPath = join(dir, 'run.json')
   const runBytes = readFileSync(runPath)
+  const branchPath = join(dir, 'branch.json')
+  function readBinding() {
+    const stat = lstatSync(branchPath, { throwIfNoEntry: false })
+    if (!stat) return null
+    if (!stat.isFile()) throw new Refusal('invalid bound branch record')
+    return readFileSync(branchPath, 'utf8')
+  }
+  const branchBytes = readBinding()
   const run = JSON.parse(runBytes)
   const { receipts = [], stage_transitions: transitions = [], slot_failures: failures = [] } = run
   if (run.run_id !== runId || run.initiated_by !== initiator || Object.hasOwn(run, 'receipts_partial') ||
@@ -1659,7 +1667,25 @@ try {
       '--initiated-by', initiator, '--known-ids', ids, '--receipt'], { stdio: 'ignore' })
     if (result.status !== 0) throw new Refusal('envelope failed receipt validation; no pass published')
   }
+  // A detached checkout can stay fixed while the run's branch points
+  // elsewhere. Check the live tip after validation on both reads. The
+  // captured writer resolves foreign lanes from the conductor's plan.
+  if (branchBytes !== null) {
+    try {
+      const binding = JSON.parse(branchBytes)
+      if (binding.version !== 1 || binding.run_id !== runId || typeof binding.branch !== 'string') throw Error()
+      git('check-ref-format', 'refs/heads/' + binding.branch)
+      const runDir = realpathSync(dir)
+      // Records live under <common>/dev-flow-v2/runs/<id>. The conductor
+      // can be a different repository from the checkout under review.
+      const bound = writer.branchHead(runDir, join(runDir, '../../..'))
+      if (bound.branch !== binding.branch || bound.head !== head || git('rev-parse', 'HEAD').toString().trim() !== head) throw Error()
+    } catch {
+      throw new Refusal('cannot verify the bound branch at the captured head')
+    }
+  }
   // Re-read after the last subprocess, including the new answer's validator.
+  if (readBinding() !== branchBytes) throw new Refusal('bound branch changed during validation')
   if (!readFileSync(runPath).equals(runBytes) ||
       (policyBytes ? !readFileSync(policyPath).equals(policyBytes) : existsSync(policyPath))) {
     throw new Refusal('run or policy changed during validation')
@@ -1667,7 +1693,7 @@ try {
   // Bind publication to the same stage entry even with empty history. A
   // sibling receipt leaves this prefix unchanged. Only the JSON is shown.
   const start = starts.at(-1)
-  const entry = JSON.stringify([transitions.length, transitions.at(-1), start, receipts[start]])
+  const entry = JSON.stringify([transitions.length, transitions.at(-1), start, receipts[start], branchBytes])
   const binding = legacy ? writer.chainDigest({ entry }, null) : writer.receiptDigest(entry)
   console.log(binding + ' ' + json.replace(/[\u0085\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')))
 } catch (error) {
