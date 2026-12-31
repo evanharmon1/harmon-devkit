@@ -4745,7 +4745,8 @@ jq -s '.[0] as $legacy | .[1] as $current | $legacy | .issues += $current.issues
     .comments += $current.comments' "$tmp/scenarios/happy.json" "$DFSTATS_DB" >"$tmp/combined.json"
 baseline="$(DFSTATS_DB="$tmp/combined.json" node "$stats" --repo o/r --trusted-actor-id 9001 --json)"
 out="$(DFSTATS_GH_LOG="$tmp/combined-reads" DFSTATS_DB="$tmp/combined.json" "${escape_stats[@]}" --json)"
-grep -m1 '/comments?' "$tmp/combined-reads" | grep -qv '9188/comments' || fail "optional PR read preceded regular cohort"
+first_read="$(grep -m1 '/comments?' "$tmp/combined-reads")" || fail "missing comment read"
+[[ "$first_read" != *9188/comments* ]] || fail "optional PR read preceded regular cohort"
 jq -e --argjson baseline "$baseline" '.escapes.total == 1 and .unattended_success_count == 1 and
     del(.escapes) == ($baseline | del(.escapes))' <<<"$out" >/dev/null || fail "escape changed cohort: $out"
 
