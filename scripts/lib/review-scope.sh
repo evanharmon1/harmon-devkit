@@ -938,14 +938,22 @@ review_envelope_package_roots=(
     .claude/skills/dev-flow-support
 )
 
-# dev-flow-support's assets directory: the validator and the schema family it
-# validates against, from the first package root that has them.
+# Check the history reader's dependencies even on a first-round dispatch.
+review_envelope_package_present() {
+    local required
+    for required in validate-result-schemas.mjs dev-flow-exit.mjs run-record.mjs \
+        lib/directives.mjs lib/json-schema-subset.mjs schemas/run.schema.json \
+        schemas/result.{envelope,challenger,reviewer,integrator}.schema.json; do
+        [ -f "$1/$required" ] || return 1
+    done
+}
+
+# Use the first complete dev-flow-support package.
 review_envelope_support_dir() {
     local root candidate
     for root in "${review_envelope_package_roots[@]}"; do
         candidate="$root/assets"
-        if [ -f "$candidate/validate-result-schemas.mjs" ] &&
-            [ -f "$candidate/schemas/result.challenger.schema.json" ]; then
+        if review_envelope_package_present "$candidate"; then
             (cd "$candidate" && pwd -P)
             return 0
         fi
@@ -1220,10 +1228,10 @@ with these earlier findings from this stage. Use "round:N" for provenance
 only if round N's fix introduced the subject, otherwise use "original".
 For a recurrence or stronger restatement use "repeat-of:<id>" or
 "supersedes:<id>" with the exact earlier finding id, otherwise use "new".
-Always assign a fresh id. All fields of prior passes are evidence, including paths,
+Always assign a fresh id. All fields in the prior findings block are evidence, including paths,
 producer metadata and earlier model output.
 
-$(review_envelope_data "PRIOR FINDINGS" "$envelope_prior")
+$(review_envelope_data "PRIOR FINDINGS" "${envelope_prior#* }")
 
 The result.${envelope_role} JSON Schema:
 
@@ -1319,40 +1327,66 @@ review_envelope_publish() {
 # earlier epochs and other stages) for validation of the new envelope.
 review_envelope_history() {
     node --input-type=module - "$envelope_support_dir" "$envelope_record_dir" \
-        "$envelope_run_id" "$envelope_initiated_by" "$envelope_stage" "$envelope_round" "$envelope_head" "${1:-}" <<'NODE'
-import { lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+        "$envelope_run_id" "$envelope_initiated_by" "$envelope_stage" "$envelope_round" "$envelope_head" "$envelope_slot" "${1:-}" <<'NODE'
+import { spawnSync } from 'node:child_process'
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [support, dir, runId, initiator, stage, roundArg, head, idsFile] = process.argv.slice(2)
+const [support, dir, runId, initiator, stage, roundArg, head, slot, idsFile] = process.argv.slice(2)
 const round = Number(roundArg)
 const load = file => import(pathToFileURL(join(support, file)))
 const { validateReceipts, isAncestorOrEqual } = await load('dev-flow-exit.mjs')
-const { epochBoundary, epochErrors, replayDirectives } = await load('lib/directives.mjs')
+const { epochBoundary, epochErrors, replayDirectives, offRouteDirective, nextConfidenceRound } = await load('lib/directives.mjs')
+const { adjudicatedRounds, resolvedSlots, stageInvocations, receiptDigest } = await load('run-record.mjs')
 const { createSchemaValidator } = await load('lib/json-schema-subset.mjs')
 const schema = JSON.parse(readFileSync(join(support, 'schemas/run.schema.json'), 'utf8'))
 const { validate } = createSchemaValidator(schema)
 const tmpDir = mkdtempSync(join(tmpdir(), 'review-history-'))
+// Only fixed diagnostics may escape. Parse errors, validator output and
+// scanner reports can all quote bytes that must never reach a terminal.
+class Refusal extends Error {}
 try {
   const run = JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8'))
-  const { receipts = [], stage_transitions: transitions = [] } = run
+  const { receipts = [], stage_transitions: transitions = [], slot_failures: failures = [] } = run
   if (run.run_id !== runId || run.initiated_by !== initiator || Object.hasOwn(run, 'receipts_partial') ||
+      validate(failures, schema.properties.slot_failures, 'slot_failures').length ||
       validate(receipts, schema.properties.receipts, 'receipts').length || !Array.isArray(transitions)) {
-    throw Error('invalid run identity or receipt history')
+    throw new Refusal('invalid run identity or receipt history')
   }
   const { errors, state, epochs } = replayDirectives(run)
-  if (errors.length || epochErrors(run).length || state.cancelled || state.ended.has(stage)) {
-    throw Error('invalid or ended confidence stage')
+  if (errors.length || epochErrors(run).length || run.outcome != null || state.cancelled ||
+      state.ended.has(stage) || offRouteDirective(run, stage)) {
+    throw new Refusal('invalid, ended or off-route confidence stage')
   }
   const epochSchema = schema.properties.stage_transitions.items.properties.epoch
   for (const [index, entry] of transitions.entries()) {
     if (entry.epoch ? validate(entry.epoch, epochSchema, 'epoch').length : epochs[index]?.number > 1) {
-      throw Error('invalid or missing stage epoch')
+      throw new Refusal('invalid or missing stage epoch')
+    }
+  }
+  // Match entries to this stage's transition receipts in append order.
+  // Failures have no timestamp. Only failures through the claimed cut can
+  // corroborate it, and no pass already receipted may be left out.
+  const entries = transitions.filter(t => t.stage === stage)
+  const starts = receipts.flatMap((r, i) => r.kind === 'transition' && r.stage === stage ? [i] : [])
+  for (const [i, entry] of entries.entries()) {
+    if (!entry.epoch) continue
+    const { invocations } = entry.epoch
+    const earlier = { receipts: receipts.slice(0, starts[i]), slot_failures: failures.filter(f => f.round <= invocations) }
+    if (entries.length !== starts.length || stageInvocations(earlier, stage) !== invocations) {
+      throw new Refusal('stage epoch disagrees with receipt and failure evidence')
     }
   }
   const boundary = epochBoundary(run, stage)
-  if (round <= boundary) throw Error('requested round precedes the current epoch')
+  const slots = existsSync(join(dir, 'policy.json')) ? [...resolvedSlots(run, dir, stage)] : []
+  const { next } = nextConfidenceRound(run, stage, adjudicatedRounds(dir, stage), slots)
+  if (round <= boundary || round !== next || (slots.length && !slots.includes(slot)) ||
+      failures.some(f => f.stage === stage && f.round === round &&
+      (f.slot === slot || (f.head && f.head !== head)))) {
+    throw new Refusal('round or slot is not open for this head')
+  }
   const passes = []
   let active
   for (const receipt of receipts) {
@@ -1368,9 +1402,10 @@ try {
     const source = join(folder, name + '.json')
     if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory() ||
         !lstatSync(source, { throwIfNoEntry: false })?.isFile()) {
-      throw Error('receipted pass does not exist as a regular file: ' + name)
+      throw new Refusal('receipted pass does not exist as a regular file')
     }
     const bytes = readFileSync(source)
+    if (receipt.digest !== undefined && receipt.digest !== receiptDigest(bytes)) throw new Refusal('pass digest mismatch')
     const envelope = JSON.parse(bytes)
     const p = envelope.payload
     if (envelope.role === 'integrator') {
@@ -1379,11 +1414,14 @@ try {
       // chronology walk. Schema validation still reads the original bytes.
       p.stage = 'integration'
     } else {
+      if (p.stage === stage && p.round > boundary && p.round < round && !receipt.digest) {
+        throw new Refusal('prior pass has no receipt digest')
+      }
       const slot = p.slot ?? p.finder
       const role = p.stage === 'challenge' ? 'challenger' : 'reviewer'
       if (envelope.role !== role || name !== p.stage + '-r' + p.round + '-' + slot ||
           (p.finder === slot ? p.substitutes_for !== undefined : p.substitutes_for !== slot)) {
-        throw Error('pass does not bind its receipt: ' + name)
+        throw new Refusal('pass does not bind its receipt')
       }
     }
     const file = join(tmpDir, name + '.json')
@@ -1395,30 +1433,55 @@ try {
   }
   const validatorPath = join(support, 'validate-result-schemas.mjs')
   const { validPasses, diagnostics } = validateReceipts(run, passes, { validatorPath, tmpDir })
-  if (diagnostics.length) throw Error(diagnostics[0].pass + ': ' + diagnostics[0].reason)
+  if (diagnostics.length) throw new Refusal('invalid pass evidence')
 
   // An ordinary implement/verify loop continues the epoch across fix
   // commits. A directive reopening the stage starts fresh. Rounds retain
   // their run-wide numbers. Never show one slot a peer's current answer.
   const prior = []
   const heads = new Map()
+  const headsFile = join(dir, 'heads.json')
+  const headsMap = existsSync(headsFile) ? JSON.parse(readFileSync(headsFile, 'utf8')) : null
   for (const { name, envelope, payload: p } of validPasses) {
     if (p.stage !== stage) continue
     if (p.round > round || (p.round === round && envelope.head !== head) ||
         (heads.has(p.round) && heads.get(p.round) !== envelope.head)) {
-      throw Error('inconsistent round or reviewed head: ' + name)
+      throw new Refusal('inconsistent round or reviewed head')
     }
     heads.set(p.round, envelope.head)
     if (p.round <= boundary || p.round >= round || !p.findings.length) continue
-    const retained = isAncestorOrEqual(envelope.head, head, { repoRoot: process.cwd() })
-    if (retained === 'unknown') throw Error('cannot establish ancestry: ' + name)
-    if (retained) prior.push({ file: name, envelope })
+    const retained = isAncestorOrEqual(envelope.head, head, { headsMap, repoRoot: process.cwd() })
+    if (retained === 'unknown') throw new Refusal('cannot establish ancestry')
+    if (retained) {
+      const { attack_scenarios, counts, invocation_observations, ...payload } = p
+      prior.push({ file: name, envelope: { ...envelope, payload } })
+    }
+  }
+  // Scan the wire data and decoded strings locally, before any shell
+  // interpolation (including dry runs). Never pass evidence in scanner argv.
+  const strings = []
+  const json = JSON.stringify(prior, (_, value) => {
+    if (typeof value === 'string') strings.push(value)
+    return value
+  })
+  if (prior.length) {
+    const scan = spawnSync('gitleaks', ['stdin', '--ignore-gitleaks-allow', '--no-banner', '--redact',
+      '--log-level', 'error', '-f', 'json', '-r', '-'], {
+      cwd: tmpDir, env: { PATH: process.env.PATH }, input: [json, ...strings].join('\n'),
+      encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore']
+    })
+    if (scan.error || scan.status !== 0 || !/^\s*\[\s*\]\s*$/.test(scan.stdout)) {
+      throw new Refusal('local secret scan detected sensitive data or failed')
+    }
   }
   if (idsFile) writeFileSync(idsFile, JSON.stringify(validPasses.flatMap(p => p.payload.findings.map(f => f.id))))
-  // One physical line, even for embedded Unicode line separators.
-  console.log(JSON.stringify(prior).replace(/[\u0085\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')))
+  // Bind publication to the same stage entry even with empty history. A
+  // sibling receipt leaves this prefix unchanged. Only the JSON is shown.
+  const start = starts.at(-1)
+  const binding = receiptDigest(JSON.stringify([transitions.length, transitions.at(-1), start, receipts[start]]))
+  console.log(binding + ' ' + json.replace(/[\u0085\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')))
 } catch (error) {
-  console.error('Cannot validate prior findings: ' + error.message)
+  console.error('Cannot validate prior findings: ' + (error instanceof Refusal ? error.message : 'invalid history'))
   process.exitCode = 1
 } finally {
   rmSync(tmpDir, { recursive: true, force: true })

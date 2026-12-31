@@ -172,7 +172,12 @@
             "required": ["kind", "file"],
             "properties": {
               "kind": { "const": "pass" },
-              "file": { "type": "string", "minLength": 1 }
+              "file": { "type": "string", "minLength": 1 },
+              "digest": {
+                "description": "SHA-256 of the exact pass bytes validated at receipt. Required for prior confidence history in finder prompts. Legacy and integration receipts may omit it.",
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              }
             }
           }
         ]
