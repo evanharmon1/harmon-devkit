@@ -3043,12 +3043,15 @@ function writeScenario(name, db) {
   delete recovered.digest;
   delete recovered.prev_digest;
   writeFileSync(path.join("${tmp}", "late-registration.json"), JSON.stringify({ ...retry, evidence_registrations: chain([recovered]) }));
-  const plan = JSON.parse(readFileSync("ai/schemas/fixtures/plan/valid/input-single.json"));
-  const revision = plan.revisions.at(-1);
-  revision.plan.lanes[0].run_id = "evidence-run-arbitrary";
-  const { seq, at: plannedAt, reason } = revision;
-  revision.digest = entryDigest({ seq, at: plannedAt, reason, plan: revision.plan }, revision.prev_digest);
-  writeFileSync(path.join("${tmp}", "noncanonical-plan.json"), JSON.stringify(plan));
+  const foreign = { ...retry, pr: { number: 9901, url: "https://github.com/other/repo/pull/9901" } };
+  delete foreign.pr_bindings;
+  writeFileSync(path.join("${tmp}", "foreign-retry.json"), JSON.stringify({ ...foreign, ...deriveDefaultChains(foreign) }));
+  const history = JSON.parse(readFileSync("ai/schemas/fixtures/plan/valid/lane-profiles-adoption.json"));
+  history.revisions = chain(history.revisions.map(({ seq, at, reason, plan }) => {
+    for (const lane of plan.lanes) if (lane.run_id === "run-935-plan") lane.run_id = "evidence-run-arbitrary";
+    return { seq, at, reason, plan };
+  }));
+  writeFileSync(path.join("${tmp}", "noncanonical-plan.json"), JSON.stringify(history));
   writeScenario("escapes", aggregate);
 
   const unverifiedRunId = "run-189-unverified-pr";
@@ -4528,6 +4531,15 @@ out="$("${escape_stats[@]}" --since 2026-09-01T00:03:00Z --json)"
 jq -e '.escapes.total == 0' <<<"$out" >/dev/null || fail "escape outside window counted"
 echo "== each unknown observation needs its own binding =="
 failed_cases=()
+out="$(node "$stats" --repo o/r --trusted-actor-id 9001 --json)"
+jq -e '.escapes | .unavailable == "no-record-dir" and has("recurring_classes") and .recurring_classes == null' \
+    <<<"$out" >/dev/null || failed_cases+=(no-archive)
+out="$(node "$stats" --repo o/r --trusted-actor-id 9001)"
+grep -Fq 'recurring escape classes: unavailable' <<<"$out" || failed_cases+=(no-archive-text)
+jq 'del(.issues[] | select(.number == 9901))' "$DFSTATS_DB" >"$tmp/missing-pr.json"
+out="$(DFSTATS_DB="$tmp/missing-pr.json" "${escape_stats[@]}" --json)"
+jq -e '.escapes | .incomplete_issues == [801] and .incomplete_prs == [9901] and .total == 2' <<<"$out" >/dev/null ||
+    failed_cases+=(missing-pr)
 for id in arbitrary run-777-absent run-9801-pr; do
     jq --arg id "$id" '.comments["9802"] += [(.comments["9802"][0] | .id += 10000 | .body |= sub("run-802-1";$id))]' \
         "$DFSTATS_DB" >"$tmp/independent.json"
@@ -4551,6 +4563,9 @@ node -e 'const pad = " ".repeat(1024 * 1024);
 out="$(DFSTATS_DB="$tmp/deleted.json" "${escape_stats[@]}" --json)"
 jq -e '.escapes | .incomplete_inventory and .provisional and .recurring_classes == null' <<<"$out" >/dev/null ||
     failed_cases+=(oversized)
+out="$("${escape_stats[@]}" --json)"
+jq -e '.escapes | .provisional and .incomplete_issues == [801] and .total == 2' <<<"$out" >/dev/null ||
+    failed_cases+=(oversized-visible)
 cp "$tmp/pr-retry" "$retry"
 jq '.comments["9901"][0].body = "<!-- devflow:evidence v2 run_id=run-801-2 stage=integration dest=pr round=- seq=1 -->"' \
     "$DFSTATS_DB" >"$tmp/bare-legacy.json"
@@ -4558,9 +4573,16 @@ out="$(DFSTATS_DB="$tmp/bare-legacy.json" "${escape_stats[@]}" --json)"
 jq -e '.escapes.incomplete_issues == [801]' <<<"$out" >/dev/null || failed_cases+=(bare-legacy)
 printf '%s\n' '{"version":1,"run_id":"run-801-2","branch":"other","repo":"other/repo","repo_root":"/other"}' >"${retry%/*}/branch.json"
 out="$(DFSTATS_DB="$tmp/deleted.json" "${escape_stats[@]}" --json)"
+jq -e '.escapes | .provisional and .recurring_classes == null' <<<"$out" >/dev/null || failed_cases+=(conflict)
+cp "$tmp/foreign-retry.json" "$retry"
+out="$(DFSTATS_DB="$tmp/deleted.json" "${escape_stats[@]}" --json)"
 jq -e '.escapes | .incomplete_issues == [] and .by_finder.old == 1 and (.provisional | not)' <<<"$out" >/dev/null ||
     failed_cases+=(foreign)
 mv "${retry%/*}/branch.json" "$tmp/foreign.json"
+out="$(DFSTATS_DB="$tmp/deleted.json" "${escape_stats[@]}" --json)"
+jq -e '.escapes | .incomplete_issues == [] and .by_finder.old == 1 and (.provisional | not)' <<<"$out" >/dev/null ||
+    failed_cases+=(foreign-url)
+cp "$tmp/pr-retry" "$retry"
 
 echo "== noncanonical deleted issue registration uses its validated owner plan =="
 conductor="$tmp/conductor"
@@ -4569,7 +4591,8 @@ git -C "$conductor" remote add origin https://github.com/example/repo.git
 state="$conductor/.git/dev-flow-v2"
 lane="$state/runs/evidence-run-arbitrary"
 mkdir -p "$state/slates/milestone-8" "$lane"
-cp "$tmp/evidence-run-arbitrary/run.json" "$lane/run.json"
+cp .devflow.toml "$conductor/"
+cp -R "$tmp/evidence-run-arbitrary/." "$lane/"
 printf '%s\n' '{"issues":[{"number":935}],"comments":{"935":[]}}' >"$tmp/planned.json"
 planned=(node "$stats" --repo example/repo --trusted-actor-id 9001 --record-dir "$state/runs" --repo-root "$conductor" --json)
 out="$(DFSTATS_DB="$tmp/planned.json" "${planned[@]}")"
@@ -4579,6 +4602,35 @@ echo milestone-8 >"$lane/owner-slate"
 printf '%s\n' '{"version":1,"run_id":"evidence-run-arbitrary","branch":"935-plan"}' >"$lane/branch.json"
 out="$(DFSTATS_DB="$tmp/planned.json" "${planned[@]}")"
 jq -e '.escapes | .incomplete_issues == [935] and (.provisional | not)' <<<"$out" >/dev/null || failed_cases+=(owner)
+printf '%s\n' '{"issues":[],"comments":{}}' >"$tmp/missing-issue.json"
+out="$(DFSTATS_DB="$tmp/missing-issue.json" "${planned[@]}")"
+jq -e '.escapes.provisional' <<<"$out" >/dev/null || failed_cases+=(missing-issue)
+jq '.repo = "other/repo"' "$lane/branch.json" >"$tmp/conflicting-branch"
+mv "$tmp/conflicting-branch" "$lane/branch.json"
+out="$(DFSTATS_DB="$tmp/planned.json" "${planned[@]}")"
+jq -e '.escapes.provisional' <<<"$out" >/dev/null || failed_cases+=(plan-conflict)
+echo broken >"$lane/branch.json"
+out="$(DFSTATS_DB="$tmp/planned.json" "${planned[@]}")"
+jq -e '.escapes.provisional' <<<"$out" >/dev/null || failed_cases+=(unreadable-owner)
+
+echo "== retired and copied runs remain measurable independently of live clones =="
+printf '%s\n' '{"version":1,"run_id":"evidence-run-arbitrary","branch":"935-plan"}' >"$lane/branch.json"
+jq '.issues[0].number = 935 | .comments = {"935":.comments["187"]}' "$tmp/scenarios/arbitrary-evidence-run.json" >"$tmp/retired.json"
+out="$(DFSTATS_DB="$tmp/retired.json" "${planned[@]}")"
+jq -e '.escapes | .total == 1 and (.provisional | not)' <<<"$out" >/dev/null || failed_cases+=(retired)
+cp -R "$state/runs" "$tmp/copied"
+copied=(node "$stats" --repo example/repo --trusted-actor-id 9001 --record-dir "$tmp/copied" --repo-root "$conductor" --json)
+git -C "$conductor" remote set-url origin https://github.com/fork/repo.git
+out="$(DFSTATS_DB="$tmp/retired.json" "${copied[@]}")"
+jq -e '.escapes | .total == 1 and (.provisional | not)' <<<"$out" >/dev/null || failed_cases+=(fork)
+git -C "$conductor" remote remove origin
+jq -s '.[0] as $old | .[1] | .issues += $old.issues | .comments += $old.comments' \
+    "$tmp/scenarios/happy.json" "$tmp/retired.json" >"$tmp/missing-origin.json"
+out="$(DFSTATS_DB="$tmp/missing-origin.json" "${copied[@]}")" &&
+    jq -e '.unattended_success_count == 1 and .escapes.total == 1' <<<"$out" >/dev/null || failed_cases+=(missing-origin)
+jq '.repo = "example/repo" | .repo_root = "/removed-clone"' "$lane/branch.json" >"$tmp/copied/evidence-run-arbitrary/branch.json"
+out="$(DFSTATS_DB="$tmp/retired.json" "${copied[@]}")"
+jq -e '.escapes | .total == 1 and (.provisional | not)' <<<"$out" >/dev/null || failed_cases+=(removed-clone)
 [ "${#failed_cases[@]}" = 0 ] || fail "incorrect registration scope: ${failed_cases[*]}"
 
 echo "== reconcile missing, malformed and unbound evidence before counting retries =="
