@@ -2757,13 +2757,25 @@ EOF
     if owner_push branch >"$root/branch.log" 2>&1; then fail 'owner trusted a branch launcher'; fi
     grep -q 'cannot load the lane launcher from the feature worktree' "$root/branch.log" || fail "branch lookup: $(cat "$root/branch.log")"
     ln -sf "$asset_dir/../../orchestrate/assets/provision-lane.mjs" "$lease_tool"
+    if GIT_DIR="$root/work/.git" GIT_WORK_TREE="$root" owner_push conflict >"$root/conflict.log" 2>&1; then
+        fail 'owner ignored conflicting Git selectors'
+    fi
+    grep -q 'inherited Git selectors conflict' "$root/conflict.log" || fail "selector check: $(cat "$root/conflict.log")"
+    cp ../.git/index "$root/clean-index"
+    git -C .. update-index --chmod=+x Taskfile.yml
+    if GIT_INDEX_FILE="$root/clean-index" owner_push dirty >"$root/dirty.log" 2>&1; then
+        fail 'owner checked the inherited clean index'
+    fi
+    grep -q 'commit changes before pushing' "$root/dirty.log" || fail "index check: $(cat "$root/dirty.log")"
+    git -C .. restore --staged Taskfile.yml
     mkdir "$test_tmp/lost"
     if DEVFLOW_GATE_DIR="$test_tmp/lost" owner_push missing --fix-test fixture-test >"$root/missing.log" 2>&1; then
         fail 'owner ran without its leased pool'
     fi
     grep -qi 'lease' "$root/missing.log" && [ ! -e "$OWNER_GATE_MARKER" ] || fail "missing lease reached the gate: $(cat "$root/missing.log")"
     [ ! -e "$owner_state" ] || jq -e '(.actions // []) | length == 0' "$owner_state" >/dev/null || fail 'lease refusal reserved a push'
-    owner_push leased --fix-test fixture-test >"$root/leased.log" 2>&1 || fail "leased push: $(cat "$root/leased.log")"
+    GIT_DIR="$root/work/.git" GIT_WORK_TREE="$root/work" owner_push leased --fix-test fixture-test >"$root/leased.log" 2>&1 ||
+        fail "leased push: $(cat "$root/leased.log")"
     [ "$(cat "$OWNER_GATE_MARKER")" = "$expected" ] || fail 'named test missed leased resources'
     # With no run binding a stale linked marker belongs to the previous
     # checkout. The ordinary replacement must work even on an older install.
@@ -2772,6 +2784,22 @@ EOF
     git switch -q --detach
     git worktree add -q "$root/reused" topic
     node "$lease_tool" lease "$root/reused" >/dev/null
+    marker="$PWD/.git/dev-flow-lease-linked-reused.json"
+    refuse_marker() {
+        if (cd "$root/reused" && owner_push "$1") >"$root/$1.log" 2>&1; then fail "accepted $1"; fi
+        grep -qi 'lease' "$root/$1.log" && [ ! -e "$OWNER_GATE_MARKER" ] || fail "$1: $(cat "$root/$1.log")"
+    }
+    mv "$marker" "$marker.saved"
+    ln -s absent "$marker"
+    refuse_marker dangling
+    mv -f "$marker.saved" "$marker"
+    mv "$marker.anchor" "$marker.saved"
+    ln -s "$marker" "$marker.anchor"
+    refuse_marker symlink
+    unlink "$marker.anchor"
+    ln "$marker" "$marker.anchor"
+    refuse_marker ambiguous
+    mv -f "$marker.saved" "$marker.anchor"
     git worktree remove "$root/reused"
     git worktree add -q "$root/reused" topic
     cd "$root/reused"

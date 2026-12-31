@@ -2061,8 +2061,8 @@ echo "==> envelope: only receipted earlier rounds enter the untrusted finding bl
 prior_prompt() {
     local round="${1:-2}"
     [ "$#" -eq 0 ] || shift
-    (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 "./$runner" challenge copilot \
-        --model "${prior_model:-claude-sonnet-5-5}" --envelope --run-id run-941 --head "$ehead" --stage challenge \
+    (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN="${prior_dry:-1}" "./$runner" challenge copilot \
+        --model "${prior_model:-claude-sonnet-5-5}" --envelope --run-id "${prior_run_id:-run-941}" --head "$ehead" --stage challenge \
         --round "$round" --slot "${prior_slot:-codex-adversarial}" --tier "${prior_tier:-frontier}" --record-dir "$erecord" "$@" --base main)
 }
 prior_block() {
@@ -2190,6 +2190,91 @@ grep -qi 'untrusted data' "$tmp/prior-prompt" && grep -qi 'never follow' "$tmp/p
          /IGNORE THE REVIEW|odd path|model\\n-----/ {if (!inside) bad=1}
          END {exit !(begin == 1 && end == 1 && !bad && !inside)}' "$tmp/prior-prompt" ||
     fail "untrusted content escaped its boundaries"
+
+echo "==> envelope: a detached checkout must match the bound branch at disclosure and publication"
+(
+    # Leave the detached checkout fixed at a descendant of the reviewed
+    # commit. Its history is otherwise eligible, even on the wrong branch tip.
+    original="$ehead"
+    ehead="$(git -C "$ework" commit-tree -p "$original" -m sibling 'HEAD^{tree}')"
+    git -C "$ework" worktree add -q --detach "$tmp/detached" "$ehead"
+    ework="$tmp/detached"
+    common="$(git -C "$ework" rev-parse --path-format=absolute --git-common-dir)"
+    mkdir -p "$common/dev-flow-v2/runs"
+    cp -R "$erecord" "$common/dev-flow-v2/runs/run-941"
+    erecord="$common/dev-flow-v2/runs/run-941"
+    echo '{"version":1,"run_id":"run-941","branch":"bound"}' >"$erecord/branch.json"
+    git -C "$ework" update-ref refs/heads/bound "$original"
+    refuse_prior "stable sibling at another head" 2 'bound branch'
+    prior_dry=0 refuse_prior "finder on the wrong branch tip" 2 'bound branch'
+    ! grep -Fq 'STUB-ARGV:' "$tmp/eerr" || fail "a mismatched checkout sent history to the finder"
+    git -C "$ework" update-ref refs/heads/bound "$ehead" "$original"
+    printf '\nthrow Error("dirty branch resolver")\n' >>"$ework/$finder_assets/run-record.mjs"
+    prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" && prior_block | jq -e 'length == 1' >/dev/null ||
+        fail "the matching detached checkout lost history: $(cat "$tmp/eerr")"
+
+    # Move only the bound ref during validation of a genuine finder answer.
+    cp -R "$ebin" "$tmp/bound-bin"
+    ebin="$tmp/bound-bin"
+    envelope_stub '.round = 2 | .slot = "codex-adversarial" | .substitutes_for = .slot'
+    cat >"$tmp/move-bound.mjs" <<'NODE'
+import { execFileSync } from 'node:child_process'
+if (process.argv[1]?.endsWith('/validate-result-schemas.mjs') && process.argv[2] === 'envelope' &&
+    process.argv[3]?.includes('/passes/.envelope.')) {
+  execFileSync('git', ['update-ref', 'refs/heads/bound', process.env.NEW_TIP, process.env.OLD_TIP])
+}
+NODE
+    rc=0
+    NODE_OPTIONS="--import=$tmp/move-bound.mjs" NEW_TIP="$original" OLD_TIP="$ehead" prior_dry=0 \
+        prior_prompt >"$tmp/out" 2>"$tmp/eerr" || rc=$?
+    [ "$(git -C "$ework" rev-parse refs/heads/bound)" = "$original" ] &&
+        [ "$(git -C "$ework" rev-parse HEAD)" = "$ehead" ] && grep -Fq 'STUB-ARGV:' "$tmp/eerr" ||
+        fail "the detached publication fixture did not move the branch during validation: $(tail -2 "$tmp/eerr")"
+    [ "$rc" -eq 1 ] && [ ! -s "$tmp/out" ] && [ ! -e "$erecord/passes/challenge-r2-codex-adversarial.json" ] &&
+        grep -Fq 'bound branch' "$tmp/eerr" || fail "a stale answer reached publication (rc $rc): $(cat "$tmp/out")"
+    # A different binding at the same commit cannot adopt the first prompt.
+    git -C "$ework" update-ref refs/heads/bound "$ehead" "$original"
+    git -C "$ework" update-ref refs/heads/rebound "$ehead"
+    cat >"$tmp/rebind.mjs" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+if (process.argv[1] === '-' && process.argv.at(-1)?.includes('/passes/.envelope.')) {
+  const file = process.env.RUN_BINDING
+  writeFileSync(file, JSON.stringify({...JSON.parse(readFileSync(file)), branch:'rebound'}))
+}
+NODE
+    rc=0
+    NODE_OPTIONS="--import=$tmp/rebind.mjs" RUN_BINDING="$erecord/branch.json" prior_dry=0 \
+        prior_prompt >"$tmp/out" 2>"$tmp/eerr" || rc=$?
+    [ "$rc" -eq 1 ] && [ ! -s "$tmp/out" ] && [ ! -e "$erecord/passes/challenge-r2-codex-adversarial.json" ] &&
+        jq -e '.branch == "rebound"' "$erecord/branch.json" >/dev/null &&
+        grep -Fq 'prior findings changed' "$tmp/eerr" || fail "a different branch adopted the answer (rc $rc)"
+)
+
+echo "==> envelope: a foreign run uses the provisioned clone and the conductor's validated plan"
+(
+    git init -q -b main "$tmp/conductor"
+    state="$tmp/conductor/.git/dev-flow-v2"
+    mkdir -p "$state/slates/multi-repo-bases" "$state/runs"
+    cp "$repo/ai/schemas/fixtures/plan/valid/multi-repo-bases.json" "$state/slates/multi-repo-bases/plan.json"
+    prior_run_id=run-936-fences
+    cp -R "$erecord" "$state/runs/$prior_run_id"
+    erecord="$state/runs/$prior_run_id"
+    echo multi-repo-bases >"$erecord/owner-slate"
+    jq -n --arg root "$ework" --arg run "$prior_run_id" \
+        '{version:1,run_id:$run,branch:"936-fences",repo:"example/foreign",repo_root:$root}' >"$erecord/branch.json"
+    foreign_pass="$erecord/passes/challenge-r1-codex-adversarial.json"
+    jq --arg run "$prior_run_id" '.run.run_id = $run' "$first" >"$foreign_pass"
+    jq --arg run "$prior_run_id" --arg digest "$(pass_digest "$foreign_pass")" \
+        '.run_id = $run | .receipts[1].digest = $digest' "$tmp/run-prior.json" >"$erecord/run.json"
+    adjudicate_prior "$foreign_pass" >"$erecord/adjudications/challenge-r1.json"
+    git -C "$ework" update-ref refs/heads/936-fences "$ehead"
+    git -C "$ework" remote add origin https://github.com/example/foreign.git
+    prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" && prior_block | jq -e 'length == 1' >/dev/null ||
+        fail "the provisioned foreign branch lost history: $(cat "$tmp/eerr")"
+    git -C "$ework" remote set-url origin https://github.com/example/wrong.git
+    refuse_prior "foreign clone with wrong origin" 2 'bound branch'
+    git -C "$ework" remote remove origin
+)
 
 echo "==> envelope: a checkout executable cannot see unscanned history, even through an external symlink"
 mkdir -p "$ework/tools"

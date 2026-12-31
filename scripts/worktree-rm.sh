@@ -931,19 +931,46 @@ if [ -d "$tree" ]; then
     fi
 fi
 
+# The configured installation is authoritative. Keep this lookup identical
+# in both standalone worktree commands, which may be installed separately.
+lane_helper() {
+    local manifest="$main_root/.skills-sync.yaml" skills candidate
+    if [ -e "$manifest" ] || [ -L "$manifest" ]; then
+        [ -f "$manifest" ] && [ ! -L "$manifest" ] || return 1
+        skills="$(yq -o=json 'to_entries | .[] | select(.key == "dest") | .value' "$manifest" |
+            jq -ers 'select(length == 1) | .[0] | strings
+                | select((startswith("/") or test("[[:cntrl:]]")) | not)
+                | split("/") | map(select(. != "" and . != "."))
+                | select(length > 0 and index("..") == null) | join("/")')" || return 1
+        candidate="$(node -p 'require("node:fs").realpathSync(process.argv[1])' \
+            "$main_root/$skills/orchestrate/assets/provision-lane.mjs" 2>/dev/null)" || return 1
+        case "$candidate" in
+        "$main_root"/.worktrees/* | "$main_root"/.git/*) return 1 ;;
+        "$main_root"/*/orchestrate/assets/provision-lane.mjs) ;;
+        *) return 1 ;;
+        esac
+        set -- "$candidate"
+    else
+        set -- "$main_root"/{.agents/skills,.claude/skills,ai/skills/universal}/orchestrate/assets/provision-lane.mjs
+    fi
+    for candidate in "$@"; do
+        if [ -f "$candidate" ] && grep -Fxq '// dev-flow lane lease protocol v3' "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Only compatible helpers may release. A foreign or older installation can
 # leave this to reclamation at the next allocation in the original pool.
 if [ -n "$lease_admin" ] && command -v node >/dev/null; then
-    for marker in "${lease_admin%/worktrees/*}"/dev-flow-lease-*.json; do
-        [ -f "$marker" ] || continue
-        for skills in .agents/skills .claude/skills ai/skills/universal; do
-            helper="$main_root/$skills/orchestrate/assets/provision-lane.mjs"
-            [ -f "$helper" ] && grep -Fxq '// dev-flow lane lease protocol v3' "$helper" || continue
-            node "$helper" release "$lease_admin" || echo "worktree:rm: removed checkout; lane lease cleanup deferred" >&2
-            break
-        done
-        break
-    done
+    marker="${lease_admin%/worktrees/*}/dev-flow-lease-linked-${lease_admin##*/}.json"
+    if [ -f "$marker" ]; then
+        if ! helper="$(lane_helper)" || ! node "$helper" release "$lease_admin"; then
+            echo "worktree:rm: removed checkout; lane lease cleanup deferred" >&2
+        fi
+    fi
 fi
 
 # Empty leftovers are noise. A slash-delimited name like `feat/foo` leaves an

@@ -303,11 +303,13 @@ function loadRunDir(dir) {
     ? readdirSync(passesDir)
       .filter((f) => f.endsWith(".json"))
       .map((f) => {
-        const envelope = loadJson(path.join(passesDir, f));
+        const file = path.join(passesDir, f);
+        const bytes = readFileSync(file);
+        const envelope = JSON.parse(bytes);
         if (envelope === null || typeof envelope !== "object" || Array.isArray(envelope)) {
           throw new ExitIndeterminate(`pass file "${f}" does not contain a JSON object — it cannot be read as a result envelope`);
         }
-        return { name: f.replace(/\.json$/, ""), file: path.join(passesDir, f), envelope };
+        return { name: f.replace(/\.json$/, ""), file, envelope, byteDigest: passDigest(bytes) };
       })
     : [];
 
@@ -399,6 +401,23 @@ function receiptTransitions(runRecord, receiptsPartial = false) {
   return transitions;
 }
 
+function passDigest(bytes) {
+  return "sha256:" + createHash("sha256").update(bytes).digest("hex");
+}
+
+function validatePassDigests(receipts, passes) {
+  const byName = new Map(passes.map(pass => [pass.name, pass]));
+  for (const receipt of receipts) {
+    if (receipt?.kind !== "pass" || receipt.digest === undefined) continue;
+    const pass = byName.get(receipt.file);
+    if (!pass) throw new ExitIndeterminate(`receipt without evidence for pass "${receipt.file}"`);
+    // loadRunDir hashes the same bytes it parses. Finder history supplies
+    // a frozen file and may annotate its in-memory envelope for chronology.
+    const actual = pass.byteDigest ?? passDigest(readFileSync(pass.file));
+    if (actual !== receipt.digest) throw new ExitIndeterminate(`pass digest mismatch for "${pass.name}"`);
+  }
+}
+
 function validateReceipts(runRecord, passes, { validatorPath, tmpDir, receiptsPartial = false }) {
   // A run record with no trusted identity of its own cannot bind anything
   // to it — every pass's run/initiated_by check below would otherwise
@@ -413,6 +432,7 @@ function validateReceipts(runRecord, passes, { validatorPath, tmpDir, receiptsPa
   const diagnostics = [];
   const receipts = Array.isArray(runRecord.receipts) ? runRecord.receipts : [];
   const transitionsInOrder = receiptTransitions(runRecord, receiptsPartial);
+  validatePassDigests(receipts, passes);
   const passSeqByName = new Map();
   receipts.forEach((r, idx) => {
     if (r.kind !== "pass") return;
@@ -3228,6 +3248,7 @@ function isGatingEntry(entry) {
 function validatedIntegrationPasses(runDir, validatorPath = DEFAULT_VALIDATOR, receiptsPartial = false) {
   const { runRecord } = runDir;
   receiptTransitions(runRecord, receiptsPartial);
+  validatePassDigests(runRecord.receipts ?? [], runDir.passes);
   if (typeof runRecord.run_id !== "string" || !runRecord.run_id) {
     throw integrationIndeterminate("run.json has no run_id — cannot bind any integrator pass to an active run identity", "run-unbound");
   }
