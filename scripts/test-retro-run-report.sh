@@ -2747,12 +2747,14 @@ mkdirSync(`${dir}/records/${run_id}/passes`)
 writeFileSync(`${dir}/records/${run_id}/passes/integration-r1.json`, JSON.stringify(envelope))
 NODE
 GH_ISSUES_JSON="$d/issues.json" GH_PR_JSON="$d/pr.json" GH_COMMENTS_DIR="$d/comments" \
-    run_report "$d" --repo o/r --pr "$PR" --run run-retained-remediation --record-dir "$d/records"
+    run_report "$d" --repo o/r --pr "$PR" --run run-retained-remediation --record-dir "$d/records" --as-of 2026-12-01T00:00:00Z
 [ "$RC" -eq 0 ] && contains "$OUT" 'Remediation pushes: 1 / cap 4 (disclosed, unverified)' &&
     ok "real retained-record remediation count reaches the current-harvester report" ||
     bad "retained remediation count missing: $RC $ERR $OUT"
 
 contains "$OUT" 'Escaped defect from PR #123 · missed stage: challenge · finder: codex-cli · class: stale-cache' &&
+    contains "$OUT" 'recorded at 2026-09-01T00:00:00Z' &&
+    contains "$OUT" 'selected through 2026-12-01T00:00:00Z' &&
     ok "retained attribution reaches Markdown independently of the integration pass" ||
     bad "escape attribution missing: $RC $ERR $OUT"
 

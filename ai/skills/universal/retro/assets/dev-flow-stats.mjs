@@ -1552,26 +1552,6 @@ function verifyProjections(body, chains) {
 
 const ESCAPE_FIELDS = ["introducing_pr", "missed_stage", "finder", "class", "at"];
 
-// Only a validated retained run can supply attribution. Check the complete
-// history before projecting it, even when a correction is past the cutoff.
-function recordedEscape(body, cutoff) {
-  let latest = null;
-  let previous = -Infinity;
-  const history = verifyChain(body.escaped_defects ?? [], ESCAPE_FIELDS);
-  if (!history.ok) throw new EvidenceError(`invalid escaped defect chain: ${history.reason}`);
-  const terminal = body.outcome_transitions?.[0]?.at;
-  const end = terminal ? Date.parse(terminal) : Infinity;
-  for (const entry of history.entries) {
-    const at = Date.parse(entry.at);
-    if (!parseIsoDateArg("at", entry.at).ok || at < Date.parse(body.started_at) || at > end || at <= previous) {
-      throw new EvidenceError("invalid escaped defect chronology");
-    }
-    if (at <= cutoff) latest = entry;
-    previous = at;
-  }
-  return latest;
-}
-
 // `--as-of` reconstruction: validate the COMPLETE chain first (a break
 // after the cutoff still means nothing before it can be trusted, since the
 // break could be a rewrite of earlier history too — ai/schemas/README.md),
@@ -1802,7 +1782,7 @@ function buildRunDirectory(runRecord, roundEvidence, destDir) {
 // record disqualifies only THAT one run — never the whole harvest. Every
 // return here carries `status: "ok" | "indeterminate"`; a caller iterating
 // many issues keeps going past an indeterminate one rather than aborting.
-function harvestOneRunRecord(repo, issueNumber, record, { asOf, issueComments, withinCutoff, effectiveTrustAt }) {
+function harvestOneRunRecord(repo, issueNumber, record, { asOf, issueComments, withinCutoff, effectiveTrustAt, commentsFor }) {
   try {
     const state = reconstructAsOf(record.body, asOf, record.recordCreatedAt);
     // The LIVE pr (record.body.pr), never the as-of-filtered state.pr:
@@ -1818,7 +1798,7 @@ function harvestOneRunRecord(repo, issueNumber, record, { asOf, issueComments, w
     // deleted-entry tampering, even though nothing was deleted. The
     // as-of exclusion of those later entries from the ASSEMBLED
     // trajectory still happens correctly downstream, via withinCutoff.
-    const allPrComments = record.body.pr ? fetchPrComments(repo, record.body.pr.number) : [];
+    const allPrComments = record.body.pr ? commentsFor(record.body.pr.number) : [];
     // Tagged with the API endpoint each comment actually came from —
     // shepherd round 1, Codex-confirmed (P2): assembleListedEvidence below
     // only checked the marker's OWN self-declared dest against the run
@@ -1950,7 +1930,7 @@ function probeLocalPrEvidence(repo, recordRoot, runId, options) {
   // unreadable local candidate is swallowed. Once that binding selects a
   // real PR, however, trusted remote evidence is authoritative: a malformed
   // marker must propagate as indeterminate rather than masquerade as absence.
-  return collectTrustedEvidenceSummaries(fetchPrComments(repo, prNumber), runId, { ...options, fetchedFrom: "pr" });
+  return collectTrustedEvidenceSummaries(options.commentsFor(prNumber), runId, { ...options, fetchedFrom: "pr" });
 }
 
 function markerFacts(markers) {
@@ -2252,7 +2232,7 @@ function invokeExitScriptVerificationOnly(exitScriptPath, { runDir, stage, polic
   return { verification: parsed };
 }
 
-function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComments, markers, untrustedMarkers, asOf, trustedActorIds, effectiveTrustAt, legacyAlsoPresent = false, repoRoot = process.cwd(), exitScriptPath = DEFAULT_EXIT_SCRIPT) {
+function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComments, markers, untrustedMarkers, asOf, trustedActorIds, effectiveTrustAt, legacyAlsoPresent = false, repoRoot = process.cwd(), exitScriptPath = DEFAULT_EXIT_SCRIPT, commentsFor) {
   const root = realpathSync(recordRoot);
   const runDir = resolveContainedPath(root, path.join(root, runId), `local run directory for ${JSON.stringify(runId)}`, { allowMissing: true });
   const runFileCandidate = path.join(runDir, "run.json");
@@ -2320,21 +2300,60 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
       }
     }
 
-    // Reconstruction reads these entries before the full run validator.
+    // Check only the containers we must unpack for canonical validation.
+    // Validate nested values before reconstruction or timestamp coercion.
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new EvidenceError(`${runFile} must contain a run object`);
-    for (const key of [...Object.keys(CHAIN_FIELDS), "evidence_comments"]) {
-      const entries = body[key];
-      if (entries !== undefined && (!Array.isArray(entries) ||
-          entries.some((entry) => !entry || typeof entry !== "object" || Array.isArray(entry)))) {
-        throw new EvidenceError(`${runFile} contains malformed ${key}`);
-      }
-    }
     if (body.run_id !== runId) throw new EvidenceError(`${runFile} declares run_id ${JSON.stringify(body.run_id)}, expected ${runId}`);
-    if (!Array.isArray(body.evidence_comments)) throw new EvidenceError(`${runFile} does not contain an evidence_comments array`);
+    // Raw, un-trust-bearing directory listings — see the block comment above
+    // readLocalJsonEntries. Read once, used both to feed the engine CLI below
+    // and for artifact coverage across every role afterward. Sourced from the
+    // frozen snapshot (harmon-devkit#1001 challenge round 5/7), not runDir.
+    const localPasses = readLocalJsonEntries(path.join(engineSnapshotDir, "passes"));
+    const localAdjudications = readLocalJsonEntries(path.join(engineSnapshotDir, "adjudications"));
+    const localPassFileByName = new Map(localPasses.map((p) => [p.name, p.file]));
+
+    // Canonical run-record schema validation is unchanged from before this
+    // lane: it spawns validate-result-schemas.mjs directly (a different
+    // script from the exit engine) and was never part of the imported-helper
+    // trajectory assembly this redesign replaces.
+    const engineTmp = mkdtempSync(path.join(tmpdir(), "dev-flow-stats-exit-"));
+    try {
+      const canonicalRunFile = path.join(engineTmp, "run-record.json");
+      const { receipts: _receipts, slot_failures: _slotFailures, ...canonicalRun } = body;
+      for (const field of ["stage_transitions", "interventions", "settlements"]) {
+        if (!Array.isArray(canonicalRun[field]) || canonicalRun[field].some((entry) => !entry || typeof entry !== "object" || Array.isArray(entry))) {
+          throw new EvidenceError(`${runFile} contains malformed ${field}`);
+        }
+        canonicalRun[field] = canonicalRun[field].map(({ seq: _seq, digest: _digest, prev_digest: _previous, ...entry }) => entry);
+      }
+      writeFileSync(canonicalRunFile, `${JSON.stringify(canonicalRun, null, 2)}\n`);
+      const runValidationArgs = ["run", canonicalRunFile];
+      // --receipts now requires the bound file to carry a receipts array
+      // (harmon-devkit#1000): bind strictly only when this record actually has
+      // one, and fall back to the validator's plain-run mode otherwise, same as
+      // any other caller that omits --receipts.
+      if (Array.isArray(body.receipts)) runValidationArgs.push("--receipts", path.join(engineSnapshotDir, "run.json"));
+      runValidationArgs.push("--receipt");
+      if (localAdjudications.length === 0) {
+        runValidationArgs.push("--no-adjudications");
+      } else {
+        for (const adjudication of localAdjudications) {
+          runValidationArgs.push("--adjudication", adjudication.file);
+        }
+      }
+      runExitValidator(runValidationArgs, `${runId}/run.json`);
+    } finally {
+      rmSync(engineTmp, { recursive: true, force: true });
+    }
+
     // A retained local directory has no historical snapshot semantics. GitHub
     // marker visibility still selects/authenticates the run at the requested
     // cutoff, but once selected its local state is explicitly current-state.
     const state = reconstructAsOf(body, null, body.started_at);
+    // The shared validator has verified the complete chain and chronology,
+    // including corrections after the requested reporting cutoff.
+    const cutoff = asOf ? Date.parse(asOf) : Infinity;
+    state.escape = body.escaped_defects?.findLast((entry) => Date.parse(entry.at) <= cutoff) ?? null;
     const fetchedDestinations = new Set(["issue"]);
     const fetchedComments = issueComments.map((comment) => ({ ...comment, _fetchedFrom: "issue" }));
     const allMarkers = markers.map((observed) => ({ ...observed, comment: { ...observed.comment, _fetchedFrom: "issue" } }));
@@ -2349,14 +2368,13 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
       if (!isActuallyPullRequest(repo, body.pr.number)) {
         throw new EvidenceError(`local run record's pr.number ${body.pr.number} does not name a pull request in ${repo} — the generic issue-comments endpoint would otherwise accept a plain issue's comments as PR evidence`);
       }
-      const prComments = fetchPrComments(repo, body.pr.number);
+      const prComments = commentsFor(body.pr.number);
       fetchedComments.push(...prComments.map((comment) => ({ ...comment, _fetchedFrom: "pr" })));
       const prSummaries = collectTrustedEvidenceSummaries(prComments, runId, { trustedActorIds, asOf: null, fetchedFrom: "pr" });
       allMarkers.push(...prSummaries.trusted.map((observed) => ({ ...observed, comment: { ...observed.comment, _fetchedFrom: "pr" } })));
       allUntrustedMarkers.push(...prSummaries.untrusted.map((observed) => ({ ...observed, comment: { ...observed.comment, _fetchedFrom: "pr" } })));
       fetchedDestinations.add("pr");
     }
-    const cutoff = asOf ? Date.parse(asOf) : Infinity;
     const visitedStages = new Set((state.stage_transitions || []).map((transition) => transition.stage));
     const authenticatedMarkers = allMarkers.filter((observed) => visitedStages.has(observed.marker.stage));
     // Demoted for naming a stage this run never transitioned into — a
@@ -2439,46 +2457,6 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
     }
     assertEvidenceMarkerSequenceContiguity(body.evidence_comments, `${runId} registered evidence`);
     assertEvidenceMarkerSequenceContiguity(visibleMarkers, `${runId} visible evidence`);
-
-    // Raw, un-trust-bearing directory listings — see the block comment above
-    // readLocalJsonEntries. Read once, used both to feed the engine CLI below
-    // and for artifact coverage across every role afterward. Sourced from the
-    // frozen snapshot (harmon-devkit#1001 challenge round 5/7), not runDir.
-    const localPasses = readLocalJsonEntries(path.join(engineSnapshotDir, "passes"));
-    const localAdjudications = readLocalJsonEntries(path.join(engineSnapshotDir, "adjudications"));
-    const localPassFileByName = new Map(localPasses.map((p) => [p.name, p.file]));
-
-    // Canonical run-record schema validation is unchanged from before this
-    // lane: it spawns validate-result-schemas.mjs directly (a different
-    // script from the exit engine) and was never part of the imported-helper
-    // trajectory assembly this redesign replaces.
-    const engineTmp = mkdtempSync(path.join(tmpdir(), "dev-flow-stats-exit-"));
-    try {
-      const canonicalRunFile = path.join(engineTmp, "run-record.json");
-      const { receipts: _receipts, slot_failures: _slotFailures, ...canonicalRun } = body;
-      for (const field of ["stage_transitions", "interventions", "settlements"]) {
-        canonicalRun[field] = (canonicalRun[field] || []).map(({ seq: _seq, digest: _digest, prev_digest: _previous, ...entry }) => entry);
-      }
-      writeFileSync(canonicalRunFile, `${JSON.stringify(canonicalRun, null, 2)}\n`);
-      const runValidationArgs = ["run", canonicalRunFile];
-      // --receipts now requires the bound file to carry a receipts array
-      // (harmon-devkit#1000): bind strictly only when this record actually has
-      // one, and fall back to the validator's plain-run mode otherwise, same as
-      // any other caller that omits --receipts.
-      if (Array.isArray(body.receipts)) runValidationArgs.push("--receipts", path.join(engineSnapshotDir, "run.json"));
-      runValidationArgs.push("--receipt");
-      if (localAdjudications.length === 0) {
-        runValidationArgs.push("--no-adjudications");
-      } else {
-        for (const adjudication of localAdjudications) {
-          runValidationArgs.push("--adjudication", adjudication.file);
-        }
-      }
-      runExitValidator(runValidationArgs, `${runId}/run.json`);
-      state.escape = recordedEscape(body, cutoff);
-    } finally {
-      rmSync(engineTmp, { recursive: true, force: true });
-    }
 
     // ONE dev-flow-exit.mjs CLI invocation per confidence stage, unconditionally,
     // whenever this run directory exists at all (harmon-devkit#1001 ruling 1) —
@@ -2991,7 +2969,8 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
 function harvestRunsForIssue(repo, issueNumber, {
   trustedActorIds, asOf, recordDir = null, requestedRunId = null, retainedOnly = false,
   repoRoot = process.cwd(), exitScriptPath = DEFAULT_EXIT_SCRIPT,
-}, issueComments = fetchIssueComments(repo, issueNumber)) {
+  commentsFor = commentReader(repo),
+}, issueComments = commentsFor(issueNumber)) {
   const cutoffEpoch = asOf ? Date.parse(asOf) : Infinity;
   const withinCutoff = (comment) => Date.parse(comment.created_at) <= cutoffEpoch;
 
@@ -3019,7 +2998,7 @@ function harvestRunsForIssue(repo, issueNumber, {
     }
   } else if (requestedRunId && recordDir) {
     const prSelection = summaries.trusted.length === 0
-      ? probeLocalPrEvidence(repo, recordDir, requestedRunId, { trustedActorIds, asOf })
+      ? probeLocalPrEvidence(repo, recordDir, requestedRunId, { trustedActorIds, asOf, commentsFor })
       : { trusted: [], untrusted: [] };
     const selectedByCurrentEvidence = summaries.trusted.length > 0 || prSelection.trusted.length > 0;
     if (!selectedByCurrentEvidence) {
@@ -3028,7 +3007,7 @@ function harvestRunsForIssue(repo, issueNumber, {
     } else {
       try {
         const effectiveTrustAt = createRegistryTrustResolver(repo, trustedActorIds);
-        const loaded = loadLocalEvidenceRun(repo, recordDir, requestedRunId, issueNumber, issueComments, liveSummaries.trusted, liveSummaries.untrusted, asOf, trustedActorIds, effectiveTrustAt, false, repoRoot, exitScriptPath);
+        const loaded = loadLocalEvidenceRun(repo, recordDir, requestedRunId, issueNumber, issueComments, liveSummaries.trusted, liveSummaries.untrusted, asOf, trustedActorIds, effectiveTrustAt, false, repoRoot, exitScriptPath, commentsFor);
         if (loaded.status !== "no-current-evidence" && (loaded.status !== "record-missing" || summaries.trusted.length > 0)) currentRun = loaded;
       } catch (err) {
         if (err instanceof EvidenceError) return [{ status: "indeterminate", runId: requestedRunId, issueNumber, reason: err.message }];
@@ -3067,92 +3046,98 @@ function harvestRunsForIssue(repo, issueNumber, {
   return records.map((record) =>
     record.status === "indeterminate"
       ? { status: "indeterminate", runId: record.runId, issueNumber, reason: record.reason, kickoffCreatedAt: record.kickoffCreatedAt }
-      : harvestOneRunRecord(repo, issueNumber, record, { asOf, issueComments, withinCutoff, effectiveTrustAt }),
+      : harvestOneRunRecord(repo, issueNumber, record, { asOf, issueComments, withinCutoff, effectiveTrustAt, commentsFor }),
   );
 }
 
-// Visit each remote destination once for discovery. A marker is only a
-// candidate. Loading it still requires the normal single-run trust checks.
-function escapeCandidates(comments, destination, number, options, coverage) {
-  const ids = new Set();
-  for (const comment of comments) {
-    if (!options.trustedActorIds.has(commentActorId(comment)) ||
-        !isCommentVisibleAsOf(comment, Date.parse(options.asOf))) continue;
-    const marker = parseEvidenceSummaryMarker(comment.body);
-    if (marker?.dest === destination) ids.add(marker.runId);
-    if (!marker && EVIDENCE_SUMMARY_PREFIX_RE.test(comment.body)) {
-      (destination === "issue" ? coverage.issues : coverage.prs).add(number);
-      // A scoped malformed retry can invalidate an older attribution, never supply one.
-      if (destination === "pr") {
-        const issue = issueNumberFromRunId(malformedEvidenceSummaryRunId(comment.body));
-        if (issue !== null) coverage.issues.add(issue);
-      }
-    }
-  }
-  return ids;
-}
-
-function discoverAllRuns(repo, options, coverage = null) {
-  const issues = fetchIssueList(repo, Boolean(coverage));
-  const runs = [];
-  const prCandidates = new Map();
-  const unbound = new Map();
-  if (coverage) {
-    for (const pr of issues.filter((item) => item.pull_request)) {
+// Issues and PRs share the same comments endpoint. Reuse one observation
+// per destination through discovery, binding probes and authentication.
+function commentReader(repo) {
+  const observations = new Map();
+  return (number) => {
+    if (!observations.has(number)) {
       try {
-        const ids = escapeCandidates(fetchPrComments(repo, pr.number), "pr", pr.number, options, coverage);
-        for (const id of ids) {
-          const number = issueNumberFromRunId(id);
-          if (number === null) {
-            if (!unbound.has(id)) unbound.set(id, new Set());
-            unbound.get(id).add(pr.number);
-            continue;
-          }
-          if (!prCandidates.has(number)) prCandidates.set(number, new Set());
-          prCandidates.get(number).add(id);
-        }
+        observations.set(number, fetchIssueComments(repo, number));
       } catch (error) {
         if (!(error instanceof GhError)) throw error;
-        coverage.prs.add(pr.number);
+        observations.set(number, error);
       }
     }
-  }
-  const bindings = new Map();
+    const result = observations.get(number);
+    if (result instanceof GhError) throw result;
+    return result;
+  };
+}
+
+function discoverAllRuns(repo, options, coverage = null, summarize = (runs) => runs) {
+  const issues = fetchIssueList(repo, Boolean(coverage));
+  const commentsFor = commentReader(repo);
+  const runs = [];
   for (const issue of issues) {
     if (issue.pull_request) continue;
-    const number = issue.number;
-    const comments = fetchIssueComments(repo, number);
-    runs.push(...harvestRunsForIssue(repo, number, options, comments));
-    if (!coverage) continue;
-    const ids = escapeCandidates(comments, "issue", number, options, coverage);
-    for (const id of prCandidates.get(number) ?? []) ids.add(id);
-    prCandidates.delete(number);
-    for (const requestedRunId of ids) {
-      const canonical = issueNumberFromRunId(requestedRunId);
-      if (canonical !== null && canonical !== number) {
-        coverage.issues.add(number);
-        continue;
-      }
-      if (bindings.has(requestedRunId)) {
-        coverage.issues.add(bindings.get(requestedRunId));
-        coverage.issues.add(number);
-        continue;
-      }
-      bindings.set(requestedRunId, number);
-      unbound.delete(requestedRunId);
-      try {
-        const [selected] = harvestRunsForIssue(repo, number, { ...options, requestedRunId, retainedOnly: true }, comments);
-        if (selected?.status !== "ok") coverage.issues.add(number);
-        else if (selected.state.escape) coverage.runs.push({ issueNumber: number, entry: selected.state.escape });
-      } catch (error) {
-        if (!(error instanceof EvidenceError || error instanceof GhError)) throw error;
+    runs.push(...harvestRunsForIssue(repo, issue.number, { ...options, commentsFor }, commentsFor(issue.number)));
+  }
+  // Post-ready checks can also require API calls. Finish those before
+  // spending any of the remaining quota on optional PR-only discovery.
+  const result = summarize(runs);
+  if (coverage) discoverEscapes(repo, issues, { ...options, commentsFor }, coverage);
+  return result;
+}
+
+function discoverEscapes(repo, issues, options, coverage) {
+  const candidates = new Map();
+  const issueNumbers = new Set();
+  const cutoff = options.asOf ? Date.parse(options.asOf) : Infinity;
+  for (const { number, pull_request } of issues) {
+    const dest = pull_request ? "pr" : "issue";
+    if (!pull_request) issueNumbers.add(number);
+    let comments;
+    try {
+      comments = options.commentsFor(number);
+    } catch (error) {
+      if (!(error instanceof GhError)) throw error;
+      coverage.prs.add(number);
+      continue;
+    }
+    for (const comment of comments) {
+      if (!options.trustedActorIds.has(commentActorId(comment)) || !isCommentVisibleAsOf(comment, cutoff)) continue;
+      const marker = parseEvidenceSummaryMarker(comment.body);
+      if (!marker && !EVIDENCE_SUMMARY_PREFIX_RE.test(comment.body)) continue;
+      const id = marker?.runId ?? malformedEvidenceSummaryRunId(comment.body);
+      const invalid = marker?.dest !== dest;
+      if (invalid) (pull_request ? coverage.prs : coverage.issues).add(number);
+      if (!id) continue;
+      if (!candidates.has(id)) candidates.set(id, { issues: new Set(), prs: new Set(), invalid: false });
+      const candidate = candidates.get(id);
+      const canonical = issueNumberFromRunId(id);
+      if (canonical !== null) candidate.issues.add(canonical);
+      (pull_request ? candidate.prs : candidate.issues).add(number);
+      candidate.invalid ||= invalid;
+    }
+  }
+
+  for (const [requestedRunId, candidate] of candidates) {
+    const [number] = candidate.issues;
+    if (candidate.invalid || candidate.issues.size !== 1 || !issueNumbers.has(number)) {
+      for (const issue of candidate.issues) coverage.issues.add(issue);
+      for (const pr of candidate.prs) coverage.prs.add(pr);
+      continue;
+    }
+    let selected;
+    try {
+      [selected] = harvestRunsForIssue(repo, number, { ...options, requestedRunId, retainedOnly: true }, options.commentsFor(number));
+    } catch (error) {
+      if (!(error instanceof EvidenceError || error instanceof GhError)) throw error;
+    }
+    for (const pr of candidate.prs) {
+      if (selected?.record?.body.pr?.number !== pr) {
+        coverage.prs.add(pr);
         coverage.issues.add(number);
       }
     }
+    if (selected?.status !== "ok") coverage.issues.add(number);
+    else if (selected.state.escape) coverage.runs.push({ issueNumber: number, entry: selected.state.escape });
   }
-  for (const number of prCandidates.keys()) coverage.issues.add(number);
-  for (const numbers of unbound.values()) for (const number of numbers) coverage.prs.add(number);
-  return runs;
 }
 
 function discoverRunsForId(repo, runId, options) {
@@ -4303,14 +4288,14 @@ function cliMetrics(args) {
   const paths = retainedPaths(args);
   if (!paths) return 2;
   const coverage = paths.recordDir ? { runs: [], issues: new Set(), prs: new Set() } : null;
-  let runs;
+  let metric;
   try {
-    runs = discoverAllRuns(args.repo, { trustedActorIds, asOf: effectiveAsOf, ...paths }, coverage);
+    metric = discoverAllRuns(args.repo, { trustedActorIds, asOf: effectiveAsOf, ...paths }, coverage,
+      (runs) => computeClosedCohortMetric(args.repo, groupRunsByIssue(runs), { staleAfterDays, asOf: effectiveAsOf, since }));
   } catch (err) {
     console.error(`dev-flow-stats: ${err.message}`);
     return err instanceof EvidenceError ? 3 : 2;
   }
-  const metric = computeClosedCohortMetric(args.repo, groupRunsByIssue(runs), { staleAfterDays, asOf: effectiveAsOf, since });
 
   metric.escapes = summarizeEscapes(coverage, since);
   if (args.json) {

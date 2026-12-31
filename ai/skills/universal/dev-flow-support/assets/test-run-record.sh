@@ -714,6 +714,10 @@ for flag in missed-stage finder class; do
     esac
     expect_usage "missing $flag" "--$flag" rr alice escaped-defect --run-id run-a --introducing-pr 123 "${rest[@]}"
 done
+expect_usage "unknown stage before binding" "missed-stage" rr alice escaped-defect --run-id unbound \
+    --introducing-pr 123 --missed-stage deploy --finder bot --class test
+expect_usage "future attribution" "future" rr alice "${escape_args[@]}" --at 2999-01-01T00:00:00Z
+expect_usage "sub-millisecond attribution" "millisecond" rr alice "${escape_args[@]}" --at 2026-01-01T00:03:41.0001Z
 jq '.interventions' "$run" >"$tmp/before-escape"
 rr alice "${escape_args[@]}" --at 2026-01-01T00:03:41Z >/dev/null
 rr alice "${escape_args[@]}" --at 2026-01-01T00:03:42Z >/dev/null
@@ -727,6 +731,11 @@ expect_usage "unsafe PR" "introducing-pr" rr alice escaped-defect --run-id run-a
     --missed-stage review --finder bot --class test
 jq -e '.escaped_defects | length == 2 and .[1].class == "cache-race"' "$run" >/dev/null ||
     fail "correction history lost or invalid write persisted"
+cp "$run" "$tmp/escape-clean"
+jq '.escaped_defects[0].class = "tampered"' "$tmp/escape-clean" >"$run"
+expect_refused "tampered retry" "escaped_defects" rr alice "${escape_args[@]:0:9}" --class cache-race
+expect_refused "tampered correction" "escaped_defects" rr alice "${escape_args[@]}"
+cp "$tmp/escape-clean" "$run"
 expect_refused "early close" "attribution" rr alice close --run-id run-a --outcome abandoned \
     --exit early --at 2026-01-01T00:03:42Z
 node --input-type=module - "$asset_dir/../../retro/assets/dev-flow-stats.mjs" "$run" <<'NODE'
@@ -1030,6 +1039,9 @@ printf 'dispatch\n' >"$state/slates/s1/orchestrator/run-a/a1/dispatch.md"
 mkdir -p "$state/slates/s1/orchestrator/run-a/a2"
 printf '{}\n' >"$state/slates/s1/orchestrator/run-a/a2/watch.json"
 rr alice close --run-id run-a >/dev/null
+expect_usage "closed run bad date" "calendar" rr alice "${escape_args[@]}" --at 2026-02-30T00:03:43Z
+expect_usage "closed run bad PR" "introducing-pr" rr alice escaped-defect --run-id run-a \
+    --introducing-pr 0 --missed-stage challenge --finder bot --class test
 [ ! -e "$state/slates/s1/orchestrator/run-a" ] || fail "orchestrator files left in the slate directory"
 for archived in a1/dispatch.md a1/ruling-1.md a2/watch.json; do
     [ -f "$state/runs/run-a/orchestrator/$archived" ] || fail "orchestrator file $archived not archived into the run directory"

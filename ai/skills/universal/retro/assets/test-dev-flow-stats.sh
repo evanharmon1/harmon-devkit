@@ -73,6 +73,10 @@ repos/*/issues\?state=all\&per_page=100)
     ;;
 repos/*/issues/*/comments\?per_page=100)
     n="$(echo "$endpoint" | sed -E 's#.*/issues/([0-9]+)/comments.*#\1#')"
+    if [ "${DFSTATS_FAIL_COMMENTS:-}" = "$n" ]; then
+        echo 'API rate limit exceeded' >&2
+        exit 1
+    fi
     jq --arg n "$n" '[(.comments[$n] // [])]' "$db"
     ;;
 repos/*/issues/[0-9]*)
@@ -2996,6 +3000,7 @@ function writeScenario(name, db) {
   }
   // Valid digests isolate time, schema and tie failures from chain corruption.
   const versions = {
+    precision: [{ ...defect, at: "2026-09-01T00:00:00.0001Z" }],
     unsafe: [{ ...defect, introducing_pr: 9007199254740992 }],
     invalid: [{ ...defect, at: "2026-09-31T00:00:00Z" }],
     backwards: [{ ...defect, at: "2026-09-01T00:00:01Z" }, defect],
@@ -3007,8 +3012,14 @@ function writeScenario(name, db) {
   for (const [name, entries] of Object.entries(versions)) {
     writeFileSync(path.join("${tmp}", name + "-retry.json"), JSON.stringify({ ...retry, escaped_defects: chain(entries) }));
   }
+  const closedStages = retry.stage_transitions.map(({ stage, entered_at, exit }) => ({ stage, entered_at, exit: exit ?? "done" }));
   writeFileSync(path.join("${tmp}", "ended-retry.json"), JSON.stringify({
-    ...retry, outcome: "abandoned", outcome_transitions: chain([{ at, outcome: "abandoned" }]),
+    ...retry, stage_transitions: chain(closedStages), outcome: "abandoned", outcome_transitions: chain([{ at, outcome: "abandoned" }]),
+  }));
+  writeFileSync(path.join("${tmp}", "promoted-retry.json"), JSON.stringify({
+    ...retry, stage_transitions: chain(closedStages), outcome: "ready-for-review",
+    promotion: { head: "1".repeat(40), promoted_at: at, gate_fingerprint: "abc" },
+    outcome_transitions: chain([{ at: "2026-09-01T00:05:00Z", outcome: "ready-for-review" }]),
   }));
   writeScenario("escapes", aggregate);
 
@@ -3358,7 +3369,7 @@ function writeScenario(name, db) {
     const ev = evidenceSummaryComment(TRUSTED_ORCHESTRATOR, "orchestrator", runId, "review", "issue", 1, 1, at);
     const runBody = {
       schema: 2, run_id: runId, initiated_by: "human", started_at: at,
-      stage_transitions: lifecycleTo("review", at),
+      stage_transitions: lifecycleTo("integration", at),
       interventions: chain([]), settlements: chain([]), outcome: null,
       pr: { number: 9214, url: "https://github.com/o/r/pull/9214" },
       evidence_comments: [{ id: String(ev.id), author_actor_id: TRUSTED_ORCHESTRATOR, login: "orchestrator", digest: payloadDigest(ev.body), marker: { run_id: runId, stage: "review", destination: "issue", round: 1, sequence: 1 } }],
@@ -4470,6 +4481,13 @@ jq -e '.escapes.total == 0' <<<"$out" >/dev/null || fail "legacy run produced an
 echo "== escaped defects count once per issue across retries, independent of passes =="
 export DFSTATS_DB="$tmp/scenarios/escapes.json"
 escape_stats=(node "$stats" --repo o/r --trusted-actor-id 9001 --record-dir "$tmp/local-records")
+DFSTATS_GH_LOG="$tmp/escape-reads" node --input-type=module - "$PWD/$stats" "$tmp/local-records" <<'NODE'
+const { discoverAllRuns } = await import(process.argv[2])
+const coverage = { issues: new Set(), prs: new Set(), runs: [] }
+discoverAllRuns("o/r", { trustedActorIds: new Set([9001]), asOf: null, recordDir: process.argv[3] }, coverage)
+if (coverage.runs.length !== 4) throw Error("null cutoff lost PR-only candidates")
+NODE
+[ "$(grep -c 'issues/9901/comments' "$tmp/escape-reads")" = 1 ] || fail "PR comments fetched more than once"
 out="$("${escape_stats[@]}" --json)"
 jq -e '.cohort_size == 0 and .escapes == {total:3, by_stage:{review:2,challenge:1}, by_finder:{bot:2,other:1},
     recurring_classes:{"stale-cache":2}, incomplete_issues:[]}' <<<"$out" >/dev/null || fail "escape aggregation: $out"
@@ -4491,9 +4509,20 @@ jq '(.comments["9901"][0].body, .comments["9801"][0].body) |= sub("run-801-[12]"
 out="$(DFSTATS_DB="$tmp/two-unbound.json" "${escape_stats[@]}" --json)"
 jq -e '.escapes.incomplete_prs == [9801,9901]' <<<"$out" >/dev/null || fail "lost unbound PR: $out"
 
+for damage in extra-pr wrong-destination other-issue; do
+    jq --arg damage "$damage" '
+        if $damage == "wrong-destination" then .comments["9901"][0].body |= (sub("pr";"issue") | sub("null";"1"))
+        elif $damage == "other-issue" then .comments["802"] = .comments["9901"] | .comments["802"][0].body |= (sub("pr";"issue") | sub("null";"1"))
+        else .issues += [{number:9902,pull_request:{}}] | .comments["9902"] = .comments["9901"] end' \
+        "$DFSTATS_DB" >"$tmp/conflict-db.json"
+    out="$(DFSTATS_DB="$tmp/conflict-db.json" "${escape_stats[@]}" --json)"
+    jq -e --arg damage "$damage" '.escapes | if $damage == "other-issue" then .incomplete_issues == [801,802] and .total == 1
+        else .incomplete_issues == [801] and .total == 2 and (.incomplete_prs | index(if $damage == "extra-pr" then 9902 else 9901 end) != null) end' \
+        <<<"$out" >/dev/null || fail "lost conflicting destination ($damage): $out"
+done
 retry="$tmp/local-records/run-801-2/run.json"
 cp "$retry" "$tmp/original-retry.json"
-for version in tie conflict unsafe invalid backwards ended; do
+for version in tie conflict precision unsafe invalid backwards ended promoted; do
     cp "$tmp/$version-retry.json" "$retry"
     out="$("${escape_stats[@]}" --json)"
     if [ "$version" = tie ]; then
@@ -4504,6 +4533,9 @@ for version in tie conflict unsafe invalid backwards ended; do
             fail "invalid retry ($version) left a stale issue attribution: $out"
     fi
 done
+rc=0
+"${escape_stats[@]}" --run run-801-2 --json >"$tmp/promoted-result" 2>&1 || rc=$?
+[ "$rc" = 3 ] && grep -Fq 'within the run lifetime' "$tmp/promoted-result" || fail "promotion did not bound attribution: $(cat "$tmp/promoted-result")"
 rc=0
 cp "$tmp/unsafe-retry.json" "$retry"
 "${escape_stats[@]}" --run run-801-2 --json >"$tmp/unsafe-result" 2>&1 || rc=$?
@@ -4575,6 +4607,10 @@ echo "$out" | jq -e --arg run "$run_id" --argjson wrong "$(meta evidence-grammar
 
 echo "== repository retro includes the retained fix once across current and legacy evidence =="
 out="$(node "$stats" --repo o/r --record-dir "$tmp/local-records" --trusted-actor-id 9002 --json)"
+jq -e '.escapes.incomplete_issues == [186] and .escapes.total == 0' <<<"$out" >/dev/null ||
+    fail "wrong destination on issue was ignored: $out"
+jq '.meta as $meta | .comments["186"] |= map(select(.id != $meta.wrongDestinationId and .id != $meta.unvisitedStageId))' "$DFSTATS_DB" >"$tmp/clean-binding.json"
+out="$(DFSTATS_DB="$tmp/clean-binding.json" node "$stats" --repo o/r --record-dir "$tmp/local-records" --trusted-actor-id 9002 --json)"
 jq -e '.escapes == {total:1, by_stage:{challenge:1}, by_finder:{bot:1}, recurring_classes:{}, incomplete_issues:[]}' <<<"$out" >/dev/null ||
     fail "retained escape missing or duplicated: $out"
 
@@ -4598,7 +4634,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { entryDigest, GENESIS } from "./ai/skills/universal/retro/assets/dev-flow-stats.mjs";
 const [source, destination] = process.argv.slice(2);
 const body = JSON.parse(readFileSync(source, "utf8"));
-body.evidence_comments.push({ id: "999999", author_actor_id: 9002, login: "other-orchestrator", digest: "missing", marker: { run_id: body.run_id, stage: "review", destination: "issue", round: 2, sequence: 2 } });
+body.evidence_comments.push({ id: "999999", author_actor_id: 9002, login: "other-orchestrator", digest: "sha256:" + "0".repeat(64), marker: { run_id: body.run_id, stage: "review", destination: "issue", round: 2, sequence: 1 } });
 let previous = GENESIS;
 body.evidence_registrations = body.evidence_comments.map((entry, seq) => {
     const content = { id: entry.id, author_actor_id: entry.author_actor_id, login: entry.login, payload_digest: entry.digest, marker: entry.marker, registered_at: body.started_at };
@@ -4672,6 +4708,11 @@ echo "$out" | jq -e '.status == "evidence-only" and (.marker_facts | length) == 
 echo "== duplicate issue bindings make attribution incomplete =="
 out="$("${escape_stats[@]}" --json)"
 jq -e '.escapes.total == 1' <<<"$out" >/dev/null || fail "single binding must contribute before duplication: $out"
+jq '.issues += [{number:9999,pull_request:{}}] | .comments["9999"] = .comments["187"] |
+    .comments["9999"][0].body |= sub("issue";"pr")' "$DFSTATS_DB" >"$tmp/extra-pr.json"
+out="$(DFSTATS_DB="$tmp/extra-pr.json" "${escape_stats[@]}" --json)"
+jq -e '.escapes.incomplete_issues == [187] and .escapes.incomplete_prs == [9999] and .escapes.total == 0' <<<"$out" >/dev/null ||
+    fail "issue binding hid conflicting PR: $out"
 jq '.issues += [{number:188,pull_request:null}] | .comments["188"] = .comments["187"]' "$DFSTATS_DB" >"$tmp/ambiguous.json"
 out="$(DFSTATS_DB="$tmp/ambiguous.json" "${escape_stats[@]}" --json)"
 jq -e '.escapes.incomplete_issues == [187,188] and .escapes.total == 0' <<<"$out" >/dev/null ||
@@ -4703,9 +4744,14 @@ echo "== measuring a retained escape leaves the existing success cohort unchange
 jq -s '.[0] as $legacy | .[1] as $current | $legacy | .issues += $current.issues |
     .comments += $current.comments' "$tmp/scenarios/happy.json" "$DFSTATS_DB" >"$tmp/combined.json"
 baseline="$(DFSTATS_DB="$tmp/combined.json" node "$stats" --repo o/r --trusted-actor-id 9001 --json)"
-out="$(DFSTATS_DB="$tmp/combined.json" "${escape_stats[@]}" --json)"
+out="$(DFSTATS_GH_LOG="$tmp/combined-reads" DFSTATS_DB="$tmp/combined.json" "${escape_stats[@]}" --json)"
+grep -m1 '/comments?' "$tmp/combined-reads" | grep -qv '9188/comments' || fail "optional PR read preceded regular cohort"
 jq -e --argjson baseline "$baseline" '.escapes.total == 1 and .unattended_success_count == 1 and
     del(.escapes) == ($baseline | del(.escapes))' <<<"$out" >/dev/null || fail "escape changed cohort: $out"
+
+out="$(DFSTATS_FAIL_COMMENTS=9188 DFSTATS_DB="$tmp/combined.json" "${escape_stats[@]}" --json)"
+jq -e --argjson baseline "$baseline" '.escapes.incomplete_prs == [9188] and
+    del(.escapes) == ($baseline | del(.escapes))' <<<"$out" >/dev/null || fail "optional PR failure suppressed cohort: $out"
 
 echo "== every correction must authenticate before applying a cutoff =="
 run_file="$tmp/local-records/$run_id/run.json"
@@ -4725,9 +4771,11 @@ jq -s '.[0] as $legacy | .[1] as $current | $legacy | .issues += $current.issues
 baseline="$(DFSTATS_DB="$tmp/combined-issue.json" node "$stats" --repo o/r --trusted-actor-id 9001 --json)"
 run_file="$tmp/local-records/$(meta arbitrary-evidence-run .meta.runId)/run.json"
 cp "$run_file" "$tmp/issue-original"
-for damage in null nested directory; do
+for damage in null nested marker timestamp directory; do
     case "$damage" in
     null) echo null >"$run_file" ;;
+    marker) jq '.evidence_comments[0].marker = null' "$tmp/issue-original" >"$run_file" ;;
+    timestamp) jq '.stage_transitions[0].entered_at = {"toString":null}' "$tmp/issue-original" >"$run_file" ;;
     nested) jq '.stage_transitions = [null]' "$tmp/issue-original" >"$run_file" ;;
     directory)
         mv "$run_file" "$tmp/bad-input"
@@ -4825,7 +4873,7 @@ for scenario in evidence-sequence-two-only evidence-sequence-gap; do
     out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --run "$run_id" --record-dir "$tmp/local-records" --trusted-actor-id 9001 --json 2>&1)"
     rc=$?
     set -e
-    [ "$rc" -eq 3 ] && grep -Fq 'unique contiguous sequences starting at 1' <<<"$out" ||
+    [ "$rc" -eq 3 ] && grep -Fq 'sequences must start at 1 and be contiguous' <<<"$out" ||
         fail "evidence sequence: expected indeterminate contiguous-sequence refusal, got rc=$rc: $out"
     set +e
     out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --run "$run_id" --trusted-actor-id 9001 --json 2>&1)"
@@ -5093,7 +5141,7 @@ set +e
 out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --run "$run_id" --record-dir "$tmp/local-records" --trusted-actor-id 9001 --json 2>&1)"
 rc=$?
 set -e
-[ "$rc" -eq 3 ] && grep -Fq 'does not authenticate evidence comment' <<<"$out" ||
+[ "$rc" -eq 3 ] && grep -Fq 'evidence_comments[0].author_actor_id' <<<"$out" ||
     fail "strict actor id: a string author_actor_id was coerced into authenticating, rc=$rc: $out"
 
 echo "== a marker edited (updated_at) after an --as-of cutoff is not admitted from its present body (harmon-devkit#1001 item 5) =="
@@ -5422,7 +5470,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { entryDigest, GENESIS } from "./ai/skills/universal/retro/assets/dev-flow-stats.mjs";
 const [source, destination] = process.argv.slice(2);
 const body = JSON.parse(readFileSync(source, "utf8"));
-body.evidence_comments.push({ ...body.evidence_comments[0] });
+const original = body.evidence_comments[0];
+body.evidence_comments.push({ ...original, marker: { ...original.marker, sequence: 2 } });
 let previous = GENESIS;
 body.evidence_registrations = body.evidence_comments.map((entry, seq) => {
   const content = { id: entry.id, author_actor_id: entry.author_actor_id, login: entry.login, payload_digest: entry.digest, marker: entry.marker, registered_at: body.started_at };
@@ -5437,7 +5486,7 @@ set +e
 out="$(node ai/skills/universal/retro/assets/dev-flow-stats.mjs --repo o/r --run "$run_id" --record-dir "$tmp/local-records" --trusted-actor-id 9002 --json 2>&1)"
 rc=$?
 set -e
-[ "$rc" -eq 3 ] && grep -Fq 'repeats evidence comment id' <<<"$out" ||
+[ "$rc" -eq 3 ] && grep -Fq 'duplicate comment id' <<<"$out" ||
     fail "duplicate evidence-comment id: expected indeterminate, got rc=$rc: $out"
 mv "$tmp/local-records/$run_id/run.json.saved" "$tmp/local-records/$run_id/run.json"
 
