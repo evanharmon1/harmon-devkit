@@ -2272,36 +2272,25 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
     // whatever later reads it (this function's own `localPasses`/
     // `localAdjudications`, or the per-stage engine snapshots built from
     // this copy below) unchanged, so it fails closed instead of vanishing.
-    const passesDir = path.join(runDir, "passes");
-    mkdirSync(path.join(engineSnapshotDir, "passes"), { recursive: true });
-    if (existsSync(passesDir)) {
-      for (const file of readdirSync(passesDir).filter((f) => f.endsWith(".json"))) {
-        copyFileSync(path.join(passesDir, file), path.join(engineSnapshotDir, "passes", file));
+    function copySnapshotInput(relative, source = path.join(runDir, relative)) {
+      if (retainedOnly) source = archiveFile(runDir, source);
+      copyFileSync(source, path.join(engineSnapshotDir, relative));
+    }
+    for (const directory of ["passes", "adjudications"]) {
+      const source = path.join(runDir, directory);
+      mkdirSync(path.join(engineSnapshotDir, directory), { recursive: true });
+      if (!existsSync(source)) continue;
+      for (const file of readdirSync(source)) {
+        if (file.endsWith(".json")) copySnapshotInput(path.join(directory, file));
       }
     }
-    const adjudicationsDir = path.join(runDir, "adjudications");
-    mkdirSync(path.join(engineSnapshotDir, "adjudications"), { recursive: true });
-    if (existsSync(adjudicationsDir)) {
-      for (const file of readdirSync(adjudicationsDir).filter((f) => f.endsWith(".json"))) {
-        copyFileSync(path.join(adjudicationsDir, file), path.join(engineSnapshotDir, "adjudications", file));
-      }
-    }
-    // recordedRigorLevel's own policy.json sibling, frozen alongside
-    // everything else it is read next to.
-    const policyJsonPath = path.join(runDir, "policy.json");
-    if (existsSync(policyJsonPath)) {
-      copyFileSync(policyJsonPath, path.join(engineSnapshotDir, "policy.json"));
-    }
-    // Optional provenance evidence belongs to the same frozen record as
-    // the passes. Never synthesize an empty ledger when one is absent, and
-    // copy present bytes unchanged so the engine reports malformed evidence.
-    // Stage-less history.json has no stage binding and is never consumed.
-    for (const file of ["history.challenge.json", "history.review.json", "heads.json"]) {
+    // Freeze policy and optional provenance with the snapshot. Stage-less
+    // history.json has no stage binding and is never consumed.
+    for (const file of ["policy.json", "history.challenge.json", "history.review.json", "heads.json"]) {
       const candidate = path.join(runDir, file);
-      if (existsSync(candidate)) {
-        const source = resolveContainedPath(runDir, candidate, `${runId}/${file} (selected run)`);
-        copyFileSync(source, path.join(engineSnapshotDir, file));
-      }
+      if (!existsSync(candidate)) continue;
+      const source = file === "policy.json" ? candidate : resolveContainedPath(runDir, candidate, `${runId}/${file} (selected run)`);
+      copySnapshotInput(file, source);
     }
 
     // Check only the containers we must unpack for canonical validation.
@@ -2366,6 +2355,13 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
     // including corrections after the requested reporting cutoff.
     const cutoff = asOf ? Date.parse(asOf) : Infinity;
     state.escape = body.escaped_defects?.findLast((entry) => Date.parse(entry.at) <= cutoff) ?? null;
+    // Aggregate discovery already reconciled this run against the archive.
+    if (state.escape && !retainedOnly) {
+      const owner = archiveOwner(root, runId, body.pr, new Map());
+      if ((owner.repo && owner.repo !== repo.toLowerCase()) || (owner.issue && owner.issue !== issueNumber)) {
+        throw new EvidenceError("escape ownership conflicts with the requested repository or issue");
+      }
+    }
     const fetchedDestinations = new Set(["issue"]);
     const fetchedComments = issueComments.map((comment) => ({ ...comment, _fetchedFrom: "issue" }));
     const allMarkers = markers.map((observed) => ({ ...observed, comment: { ...observed.comment, _fetchedFrom: "issue" } }));
@@ -2966,6 +2962,7 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
       unverifiedEvidenceDestinations: [...unverifiedEvidenceDestinations],
     };
   } catch (err) {
+    if (err instanceof Refusal || err instanceof UsageError) throw new EvidenceError("invalid escape ownership");
     // A read failure in this retained run is local to its evidence. Propagate
     // failures in the temporary workspace, tools and unrelated code.
     if (err.syscall && err.path?.startsWith(runDir + path.sep) &&
@@ -3095,7 +3092,15 @@ function discoverAllRuns(repo, options, coverage = null, summarize = (runs) => r
   // Post-ready checks can also require API calls. Finish those before
   // spending any of the remaining quota on optional PR-only discovery.
   const result = summarize(runs);
-  if (coverage) discoverEscapes(repo, issues, { ...options, commentsFor }, coverage);
+  // Publish only a complete optional calculation. A failed snapshot must
+  // neither leak partial totals nor suppress the ordinary cohort above.
+  if (coverage) {
+    try {
+      Object.assign(coverage, discoverEscapes(repo, issues, { ...options, commentsFor }));
+    } catch {
+      coverage.unavailable = "discovery-failed";
+    }
+  }
   return result;
 }
 
@@ -3130,15 +3135,23 @@ function archiveOwner(root, id, pr, plans) {
   const branch = path.join(root, id, "branch.json");
   const owner = path.join(root, id, "owner-slate");
   const binding = existsSync(branch) ? readJsonFile(archiveFile(root, branch)) : undefined;
-  if (binding !== undefined && (binding?.version !== 1 || binding.run_id !== id || !binding.branch)) throw new EvidenceError("invalid branch binding");
+  if (binding !== undefined && (binding?.version !== 1 || binding.run_id !== id ||
+      typeof binding.branch !== "string" || !binding.branch || (binding.repo !== undefined && typeof binding.repo !== "string"))) {
+    throw new EvidenceError("invalid branch binding");
+  }
   const repos = new Set();
   if (binding?.repo !== undefined) repos.add(repository(binding.repo));
   function checkUrl(url, kind, number) {
+    if (typeof url !== "string") throw new EvidenceError("invalid destination URL");
     const match = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/(issues|pull)\/(\d+)\/?$/.exec(url);
-    if (!match || match[2] !== kind || Number(match[3]) !== number) throw new EvidenceError("invalid destination URL");
+    if (!match) return; // Legacy links without a repository path assert no ownership.
+    if (match[2] !== kind || Number(match[3]) !== number) throw new EvidenceError("invalid destination URL");
     repos.add(repository(match[1]));
   }
-  if (pr) checkUrl(pr.url, "pull", pr.number);
+  if (pr) {
+    if (!Number.isSafeInteger(pr.number) || pr.number < 1) throw new EvidenceError("invalid PR number");
+    checkUrl(pr.url, "pull", pr.number);
+  }
   let issue = issueNumberFromRunId(id);
   if (existsSync(owner)) {
     const slate = requireId("slate", readFileSync(archiveFile(root, owner), "utf8").trim());
@@ -3186,45 +3199,48 @@ function reconcileRegistrations(repo, options, candidates, destinations, coverag
         const body = readJsonFile(archiveFile(root, file));
         if (body?.run_id !== id) throw new EvidenceError("invalid inventory run ID");
         const { evidence_registrations, pr_bindings, outcome_transitions } = body;
-        if (!evidence_registrations && !body.evidence_comments) continue;
-        const pr = body.pr?.number;
-        const canonical = issueNumberFromRunId(id);
-        // Loose records with no destination in this scan and no ownership metadata.
-        if (!candidate && (canonical || pr) && !destinations.has(canonical) && !destinations.has(pr) &&
-            !existsSync(path.join(runDir, "branch.json")) && !existsSync(path.join(runDir, "owner-slate"))) continue;
+        if (![body.evidence_comments, evidence_registrations, pr_bindings, outcome_transitions].every(Array.isArray)) {
+          throw new EvidenceError("missing registration or binding history");
+        }
         const chains = verifyRunRecordChains({ evidence_registrations, pr_bindings, outcome_transitions });
         verifyProjections(body, chains);
+        const registrations = chains.evidence_registrations.filter(reg => options.trustedActorIds.has(reg.author_actor_id));
+        if (!registrations.length) continue;
         const owner = archiveOwner(root, id, body.pr, plans);
         if (owner.repo && owner.repo !== repo.toLowerCase()) {
           if (candidate) candidate.invalid = true;
           continue;
         }
         const issue = owner.issue ?? (candidate?.issues.size === 1 ? [...candidate.issues][0] : null);
+        // A matching registered comment corroborates a copied archive even
+        // without its original plan. A number alone cannot scope a deletion.
+        let corroborated = Boolean(owner.repo);
+        const gaps = [];
+        for (const reg of registrations) {
+          const dest = reg.marker?.destination;
+          if (reg.marker?.run_id !== id || !["pr", "issue"].includes(dest) || typeof reg.id !== "string" || !reg.id) {
+            throw new EvidenceError("invalid registration");
+          }
+          const number = dest === "pr" ? body.pr?.number : issue;
+          const target = destinations.get(number);
+          const seen = target?.dest === dest ? target.comments.get(reg.id) : undefined;
+          if (dest === "pr" && !number) throw new EvidenceError("missing PR binding");
+          if (seen === null) continue; // GitHub creation time is after the cutoff.
+          if (matchesRegistration(seen, reg)) corroborated = true;
+          else gaps.push({ dest, number, target, key: reg.id });
+        }
+        const scoped = corroborated && destinations.get(issue)?.dest === "issue";
         if (candidate && issue && !candidate.issues.has(issue)) {
           candidate.invalid = true;
-          if (destinations.get(issue)?.dest === "issue") candidate.issues.add(issue);
+          if (scoped) candidate.issues.add(issue);
         }
-        const scoped = destinations.get(issue)?.dest === "issue";
-        for (const reg of chains.evidence_registrations) {
-          if (!options.trustedActorIds.has(reg.author_actor_id)) continue;
-          const dest = reg.marker?.destination;
-          if (reg.marker?.run_id !== id || !["pr", "issue"].includes(dest)) throw new EvidenceError("invalid registration");
-          const number = dest === "pr" ? pr : issue;
-          const target = destinations.get(number);
-          if (target?.dest !== dest) {
-            if (scoped && dest === "pr" && number) {
-              coverage.issues.add(issue);
-              coverage.prs.add(number);
-            } else coverage.partial = true;
-            continue;
-          }
-          const key = String(reg.id);
-          const seen = target.comments.get(key);
-          // Recovery can register an old comment later. Only GitHub's
-          // creation time proves that it was absent at the cutoff.
-          if (seen === null || matchesRegistration(seen, reg)) continue;
-          recordGap(target, key, scoped ? [issue] : []);
+        for (const { dest, number, target, key } of gaps) {
+          if (scoped) coverage.issues.add(issue);
+          else coverage.partial = true;
+          if (dest !== "pr") continue;
+          coverage.prs.add(number);
           if (!scoped) coverage.unscoped.add(number);
+          else if (target?.dest === "pr") recordGap(target, key, [issue]);
         }
       } catch (error) {
         if (!(error instanceof EvidenceError || error instanceof Refusal || error instanceof UsageError ||
@@ -3241,13 +3257,12 @@ function reconcileRegistrations(repo, options, candidates, destinations, coverag
   }
 }
 
-function discoverEscapes(repo, issues, options, coverage) {
+function discoverEscapes(repo, issues, options) {
+  const coverage = { runs: [], issues: new Set(), prs: new Set(), unscoped: new Set(), partial: false };
   const candidates = new Map();
   const destinations = new Map(issues.map(({ number, pull_request }) => [number, {
     dest: pull_request ? "pr" : "issue", comments: new Map(), gaps: new Map(), unread: false,
   }]));
-  coverage.unscoped = new Set();
-  coverage.partial = false;
   const cutoff = options.asOf ? Date.parse(options.asOf) : Infinity;
   for (const [number, target] of destinations) {
     const { dest } = target;
@@ -3326,6 +3341,7 @@ function discoverEscapes(repo, issues, options, coverage) {
       }
     }
   }
+  return coverage;
 }
 
 function discoverRunsForId(repo, runId, options) {
@@ -3553,6 +3569,7 @@ function firstKickoffEpoch(issueRuns) {
 // The fix issue identifies the defect across retries, passes and evidence
 // formats. A later explicit attribution supersedes the earlier one.
 function summarizeEscapes(coverage, since) {
+  if (coverage?.unavailable) return { unavailable: coverage.unavailable, total: null, recurring_classes: null };
   const byIssue = new Map();
   for (const { issueNumber, entry } of coverage?.runs ?? []) {
     if (coverage.issues.has(issueNumber) || (since && Date.parse(entry.at) < Date.parse(since))) continue;
@@ -4480,7 +4497,7 @@ function cliMetrics(args) {
   const effectiveAsOf = asOf ?? new Date().toISOString();
   const paths = retainedPaths(args);
   if (!paths) return 2;
-  const coverage = paths.recordDir ? { runs: [], issues: new Set(), prs: new Set() } : null;
+  const coverage = paths.recordDir ? {} : null;
   let metric;
   try {
     metric = discoverAllRuns(args.repo, { trustedActorIds, asOf: effectiveAsOf, ...paths }, coverage,
@@ -4499,17 +4516,21 @@ function cliMetrics(args) {
     console.log(`answered-prompts: ${metric.answered_prompts_count} (reported separately; excluded from success metric)`);
     console.log(`asked: ${metric.asked_count}`);
     const formatCounts = (counts) => Object.entries(counts).map(([key, n]) => `${key}=${n}`).join(", ") || "none";
-    if (!coverage) console.log("escape coverage unavailable: supply --record-dir");
-    else if (coverage.issues.size || coverage.prs.size) {
-      console.log(`escape coverage incomplete: issues [${metric.escapes.incomplete_issues}], PRs [${metric.escapes.incomplete_prs ?? []}]`);
+    if (coverage?.unavailable) {
+      console.log("escape coverage unavailable: discovery failed, recurrence unavailable");
+    } else {
+      if (!coverage) console.log("escape coverage unavailable: supply --record-dir");
+      else if (coverage.issues.size || coverage.prs.size) {
+        console.log(`escape coverage incomplete: issues [${metric.escapes.incomplete_issues}], PRs [${metric.escapes.incomplete_prs ?? []}]`);
+      }
+      console.log(`recorded escapes: ${metric.escapes.total}`);
+      console.log(`escapes by missed stage: ${formatCounts(metric.escapes.by_stage)}`);
+      console.log(`escapes by finder: ${formatCounts(metric.escapes.by_finder)}`);
+      if (metric.escapes.provisional) {
+        const reason = coverage.partial ? "incomplete retained inventory" : `unscoped PRs [${metric.escapes.unscoped_prs}]`;
+        console.log(`escape counts provisional, recurrence unavailable: ${reason}`);
+      } else console.log(`recurring escape classes: ${coverage ? formatCounts(metric.escapes.recurring_classes) : "unavailable"}`);
     }
-    console.log(`recorded escapes: ${metric.escapes.total}`);
-    console.log(`escapes by missed stage: ${formatCounts(metric.escapes.by_stage)}`);
-    console.log(`escapes by finder: ${formatCounts(metric.escapes.by_finder)}`);
-    if (metric.escapes.provisional) {
-      const reason = coverage.partial ? "incomplete retained inventory" : `unscoped PRs [${metric.escapes.unscoped_prs}]`;
-      console.log(`escape counts provisional, recurrence unavailable: ${reason}`);
-    } else console.log(`recurring escape classes: ${coverage ? formatCounts(metric.escapes.recurring_classes) : "unavailable"}`);
     console.log(`post-ready human fixes: ${metric.post_ready_fix_count}`);
     // shepherd round 3, Codex-confirmed (P2): computeClosedCohortMetric
     // explicitly preserves post-ready-fix uncertainty as its own count
