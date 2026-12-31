@@ -566,6 +566,9 @@ on with the inline procedure.
    issue another session holds — and a step that still fails afterwards undoes
    everything the call created. A refusal is a stop for recording, never
    something to work around. Re-running it is idempotent.
+
+   After `solo-init` succeeds for a fix, the solo lock owner follows
+   `track-work` § Escaped defects before advancing the run.
 2. **Walk to the stage.** **A solo run enters only the confidence stages
    whose recorded cap is above 0, in order** — the run's `policy.json`
    `rounds.challenge` and `rounds.review`; a cap-0 stage never opens and the

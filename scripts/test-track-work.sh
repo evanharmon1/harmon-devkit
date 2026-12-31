@@ -26,6 +26,30 @@ fail() {
     exit 1
 }
 
+echo "==> fix run owners capture verified provenance at startup"
+python3 - <<'PY_ESCAPE_STARTUP'
+from pathlib import Path
+
+skills = Path("ai/skills/universal")
+missing = []
+for skill, start, end, owner in [
+    ("orchestrate", "The command composes `run-record.mjs lane-init`", "`--policy` is the complete", "slate owner"),
+    ("orchestrate", "Where integrate §6 requires a fresh run", "**Keep the session's live slate.", "slate owner"),
+    ("implement", "solo-init --session", "2. **Walk to the stage.", "solo lock owner"),
+]:
+    text = (skills / skill / "SKILL.md").read_text()
+    begin = text.index(start)
+    section = " ".join(text[begin:text.index(end, begin)].split())
+    if owner not in section or "`track-work` § Escaped defects" not in section:
+        missing.append(f"{skill} after {start}")
+guide = (skills / "track-work/SKILL.md").read_text().split("### Escaped defects", 1)[1].split("\n### ", 1)[0]
+recipe = 'dev-flow-stats.mjs --repo "$repo" --trusted-actor-id "$actor" --record-dir "$runs" --repo-root "$policy_root"'
+if recipe not in guide or ".devflow.toml" not in guide:
+    missing.append("retained archive policy checkout")
+if missing:
+    raise SystemExit("TEST FAIL: missing escape guidance for " + ", ".join(missing))
+PY_ESCAPE_STARTUP
+
 # Keep checker calls and receipt-path references confined to the test fixtures.
 python3 - scripts/test-track-work.sh <<'PY_RECEIPT_ISOLATION'
 import re
