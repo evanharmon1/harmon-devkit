@@ -585,6 +585,46 @@ if node "$asset_dir/validate-result-schemas.mjs" run "$tmp/bad-digest.json" --no
 fi
 pass "legacy and digested confidence receipts validate, malformed digests do not"
 
+# A directive reopens challenge after a pass in round 1 and a failure without
+# a pass in round 2. The receipt must locate the failure before the reopening.
+(
+    repo="$tool_root"
+    state="$repo/.git/dev-flow-v2"
+    git -C "$repo" branch fixture-run-cut HEAD
+    new_run run-cut
+    write_plan s-cut 900955:run-cut
+    acquire s-cut alice
+    dir="$state/runs/run-cut"
+    head="$(git -C "$repo" rev-parse HEAD)"
+    echo '{"branch":"fixture-run-cut"}' >"$dir/branch.json"
+    echo '{"stages":{"challenge":{"finders":["codex-adversarial"]}}}' >"$dir/policy.json"
+    cut_write() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-cut)" node "$writer" "$@" --slate s-cut --session alice --run-id run-cut) >/dev/null; }
+    for stage in claim implement verify challenge; do
+        cut_write transition --stage "$stage" --exit fixture --at 2026-01-01T00:01:00Z
+    done
+    jq --arg head "$head" '.run.run_id = "run-cut" | .head = $head | .payload.reviewed_head = $head |
+        .produced_at = "2026-01-01T00:02:00Z"' \
+        "$repo/ai/schemas/fixtures/result.challenger.schema/valid/empty-findings.json" >"$tmp/cut-pass.json"
+    cut_write receipt --pass "$tmp/cut-pass.json"
+    jq -n --arg head "$head" '{schema:2,run_id:"run-cut",stage:"challenge",round:1,reviewed_head:$head,adjudications:[]}' >"$tmp/cut-adj.json"
+    cut_write adjudicate --file "$tmp/cut-adj.json"
+    jq --arg head "$head" '.slot_failures = [{stage:"challenge",round:2,slot:"codex-adversarial",reason:"finder_unavailable",head:$head}]' \
+        "$dir/run.json" >"$tmp/cut-run.json"
+    cp "$tmp/cut-run.json" "$dir/run.json"
+    cut_write directive --kind stop-stage --to-stage review --actor maintainer --source session --instruction 'Stop challenge' --head "$head"
+    advance_bound run-cut challenge cut_write transition --stage review --exit 'ended by directive #0'
+    cut_write directive --kind move-to-stage --to-stage challenge --actor maintainer --source session --instruction 'Reopen challenge' --head "$head"
+    for stage in implement verify challenge; do
+        cut_write transition --stage "$stage" --exit fixture
+    done
+    jq -e '.stage_transitions[-1].epoch == {number:2,round:1,invocations:2} and
+        .receipts[-1].stage == "challenge" and .receipts[-1].slot_failure_count == 1 and
+        all(.receipts[:-1][]; has("slot_failure_count") | not)' "$dir/run.json" >/dev/null ||
+        fail "the reopening receipt did not anchor exactly the preceding slot failures"
+    (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-cut)" node "$writer" lock release --slate s-cut --session alice) >/dev/null
+    pass "a failure-only round has an ordered receipt boundary on directed reopening"
+)
+
 cp "$run" "$tmp/before.json"
 expect_refused "edge outside the allowed set" "not a valid transition from claim" \
     rr alice transition --run-id run-a --stage security --exit claimed --at 2026-01-01T00:02:00Z

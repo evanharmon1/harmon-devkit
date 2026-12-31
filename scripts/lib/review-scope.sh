@@ -1207,7 +1207,7 @@ review_envelope_context() {
     if [ "$envelope_round" -gt 1 ] && [ "$2" != agent ]; then
         finder_binding_check agent-registry.json "$envelope_finder" "$envelope_stage" "$2"
     fi
-    envelope_prior="$(review_envelope_history)" || exit "$?"
+    envelope_prior="$(review_envelope_history "$3")" || exit "$?"
     envelope_data_token="$(node -p 'require("node:crypto").randomUUID()')" || exit 1
     manifest="$(review_envelope_data MANIFEST "$manifest")"
 }
@@ -1298,7 +1298,7 @@ review_envelope_publish() {
     # Other slots can be receipted during the model call. Reserve their IDs,
     # but refuse a result if the earlier evidence in its prompt changed.
     local current_prior
-    current_prior="$(review_envelope_history "$tmp_envelope")" || exit 1
+    current_prior="$(review_envelope_history "$model" "$tmp_envelope")" || exit 1
     [ "$current_prior" = "$envelope_prior" ] || {
         echo "prior findings changed during the review; no pass published" >&2
         exit 1
@@ -1324,14 +1324,15 @@ review_envelope_publish() {
 review_envelope_history() {
     node --input-type=module - "$envelope_support_dir" "$envelope_record_dir" \
         "$envelope_run_id" "$envelope_initiated_by" "$envelope_stage" "$envelope_round" "$envelope_head" "$envelope_merge_base" \
-        "$envelope_slot" "$envelope_finder" "$envelope_receiver" "$(type -P gitleaks || true)" "${1:-}" <<'NODE'
+        "$envelope_slot" "$envelope_finder" "$envelope_harness" "$1" "$envelope_tier" \
+        "$envelope_receiver" "$(type -P gitleaks || true)" "${2:-}" <<'NODE'
 import { spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [support, dir, runId, initiator, stage, roundArg, head, base, slot, finder, receiver, scanner, answer] = process.argv.slice(2)
+const [support, dir, runId, initiator, stage, roundArg, head, base, slot, finder, harness, model, tier, receiver, scanner, answer] = process.argv.slice(2)
 const round = Number(roundArg)
 const load = file => import(pathToFileURL(join(support, file)))
 const tmpDir = mkdtempSync(join(tmpdir(), 'review-history-'))
@@ -1351,13 +1352,13 @@ try {
   // every filename but lack an export or a transitive dependency.
   const { validateReceipts, validateAdjudicationSchema, assembleLogicalRounds, isAncestorOrEqual, confidenceFinderPlan } = await load('dev-flow-exit.mjs')
   const { epochBoundary, epochErrors, replayDirectives, offRouteDirective, nextConfidenceRound, exhaustedRounds } = await load('lib/directives.mjs')
-  const { adjudicatedRounds, resolvedSlots, stageInvocations, receiptDigest } = await load('run-record.mjs')
+  const { adjudicatedRounds, resolvedSlots, stageInvocations, receiptDigest, producerRefusal } = await load('run-record.mjs')
   const { createSchemaValidator } = await load('lib/json-schema-subset.mjs')
   const schema = JSON.parse(readFileSync(join(support, 'schemas/run.schema.json'), 'utf8'))
   const { validate } = createSchemaValidator(schema)
   if (![validate, validateReceipts, validateAdjudicationSchema, assembleLogicalRounds, isAncestorOrEqual,
         epochBoundary, epochErrors, replayDirectives, offRouteDirective, nextConfidenceRound, exhaustedRounds,
-        adjudicatedRounds, resolvedSlots, stageInvocations, receiptDigest].every(fn => typeof fn === 'function')) {
+        adjudicatedRounds, resolvedSlots, stageInvocations, receiptDigest, producerRefusal].every(fn => typeof fn === 'function')) {
     throw Error()
   }
   compatible = true
@@ -1382,31 +1383,45 @@ try {
       throw new Refusal('invalid or missing stage epoch')
     }
   }
-  // Only pass receipts have a position in the transition log. Undated
-  // failures alone cannot tell which side of a reopening they belong to.
-  const entries = transitions.filter(t => t.stage === stage)
-  const starts = receipts.flatMap((r, i) => r.kind === 'transition' && r.stage === stage ? [i] : [])
-  for (const [i, entry] of entries.entries()) {
-    if (!entry.epoch) continue
-    const { invocations } = entry.epoch
-    const earlier = { receipts: receipts.slice(0, starts[i]) }
-    if (entries.length !== starts.length || stageInvocations(earlier, stage) !== invocations) {
-      throw new Refusal('stage epoch lacks corroborating pass receipts')
-    }
-  }
-  const boundary = epochBoundary(run, stage)
   // A legacy first-round primary has no prior evidence to disclose.
   const policyPath = join(dir, 'policy.json')
   const policyBytes = existsSync(policyPath) ? readFileSync(policyPath) : null
   if (!policyBytes && (round > 1 || finder !== slot)) throw new Refusal('missing run policy')
   const policy = policyBytes && JSON.parse(policyBytes)
+  if (policy?.policy_schema_version === 3 && typeof confidenceFinderPlan !== 'function') {
+    compatible = false
+    throw Error()
+  }
   const slots = policy ? [...resolvedSlots(run, dir, stage, policy)] : []
   const fallbacks = policy?.stages?.[stage]?.finder_fallbacks ?? []
   if (policyBytes && (!policy || !slots.includes(slot))) throw new Refusal('slot is not selected by run policy')
   if (!Array.isArray(fallbacks) || (finder !== slot && !fallbacks.includes(finder))) {
     throw new Refusal('finder is not an authorized fallback')
   }
+  if (policy && producerRefusal(policy, slots, { stage, slot, finder, producer: { harness, model, tier } })) {
+    throw new Refusal('finder producer is not admitted by run policy')
+  }
   const adjudicated = adjudicatedRounds(dir, stage)
+  // Only the failures recorded by the time of this transition may
+  // corroborate a cutoff beyond the last pass in the receipt log.
+  const entries = transitions.filter(t => t.stage === stage)
+  const starts = receipts.flatMap((r, i) => r.kind === 'transition' && r.stage === stage ? [i] : [])
+  for (const [i, entry] of entries.entries()) {
+    if (!entry.epoch) continue
+    const { invocations } = entry.epoch
+    const earlier = { receipts: receipts.slice(0, starts[i]) }
+    const count = receipts[starts[i]]?.slot_failure_count
+    if (count !== undefined) {
+      earlier.slot_failures = failures.slice(0, count)
+      if (count > failures.length || !exhaustedRounds(earlier, stage, adjudicated, slots).includes(invocations)) {
+        throw new Refusal('stage epoch lacks corroborating slot failures')
+      }
+    }
+    if (entries.length !== starts.length || stageInvocations(earlier, stage) !== invocations) {
+      throw new Refusal('stage epoch lacks corroborating receipts')
+    }
+  }
+  const boundary = epochBoundary(run, stage)
   const { next } = nextConfidenceRound(run, stage, adjudicated, slots)
   if (round <= boundary || round !== next ||
       failures.some(f => f.stage === stage && f.round === round &&

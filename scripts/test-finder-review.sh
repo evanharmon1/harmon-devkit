@@ -1999,7 +1999,7 @@ echo "==> envelope: only receipted earlier rounds enter the untrusted finding bl
 prior_prompt() {
     (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 "./$runner" challenge copilot \
         --model claude-sonnet-5-5 --envelope --run-id run-941 --head "$ehead" --stage challenge \
-        --round "${1:-2}" --slot "${prior_slot:-codex-adversarial}" --tier frontier --record-dir "$erecord" --base main)
+        --round "${1:-2}" --slot "${prior_slot:-codex-adversarial}" --tier "${prior_tier:-frontier}" --record-dir "$erecord" --base main)
 }
 prior_block() {
     awk '/^----- BEGIN PRIOR FINDINGS / {getline; print}' "$tmp/prior-prompt"
@@ -2062,8 +2062,26 @@ refuse_prior "unconfigured receiving substitute" 2 'fallback'
 jq '.stages.challenge.finders += ["coderabbit-adversarial"]' "$tmp/prior-policy.json" >"$tmp/two-slots.json"
 cp "$tmp/two-slots.json" "$erecord/policy.json"
 refuse_prior "a valid adjudication missing the other configured slot" 2 'incomplete'
+echo "==> envelope: a CLI fallback must meet the writer's tier floor before seeing history"
+jq '.tier_order = ["micro","economy","standard","frontier","apex"] | .roles.challenger.tier = "frontier"' \
+    "$tmp/prior-policy.json" >"$erecord/policy.json"
+prior_tier=standard refuse_prior "below-floor CLI fallback" 2 'producer'
+prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "at-floor fallback refused: $(cat "$tmp/eerr")"
+jq '.tier_order = ["micro","economy","standard","frontier","apex"] | .roles.challenger.tier = "micro"' \
+    "$tmp/prior-policy.json" >"$erecord/policy.json"
+prior_tier=local prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "bottom-tier alias refused: $(cat "$tmp/eerr")"
+echo "==> envelope: only a v3 policy needs the confidence finder plan export"
+exit_module="$ework/$finder_assets/dev-flow-exit.mjs"
+mv "$exit_module" "$exit_module.saved.mjs"
+printf '%s\n' 'export * from "./dev-flow-exit.mjs.saved.mjs"' 'export const confidenceFinderPlan = undefined' >"$exit_module"
+jq '.policy_schema_version = 3' "$tmp/prior-policy.json" >"$erecord/policy.json"
+rc=0
+prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || rc=$?
+[ "$rc" -eq 2 ] && [ ! -s "$tmp/prior-prompt" ] && grep -Fq 'upgrade dev-flow-support' "$tmp/eerr" ||
+    fail "missing v3 finder plan did not require an upgrade (rc $rc): $(cat "$tmp/eerr")"
 cp "$tmp/prior-policy.json" "$erecord/policy.json"
 prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "valid fallback refused: $(cat "$tmp/eerr")"
+mv "$exit_module.saved.mjs" "$exit_module"
 prior_block | jq -se --slurpfile pass "$first" '. == [[{file:"challenge-r1-codex-adversarial",
     envelope:($pass[0] | del(.payload.attack_scenarios,.payload.counts))}]]' >/dev/null ||
     fail "missing or rewritten fallback pass"
@@ -2210,6 +2228,20 @@ for cut in 0 2; do
     jq --argjson cut "$cut" '.stage_transitions[-1].epoch.invocations = $cut' "$tmp/reopened.json" >"$erecord/run.json"
     refuse_prior "uncorroborated epoch boundary $cut"
 done
+echo "==> envelope: a pass, a failure-only round and a directed reopening permit round three"
+jq --arg head "$ehead" '.slot_failures = [{stage:"challenge",round:2,slot:"codex-adversarial",reason:"finder_unavailable",head:$head}]
+    | .stage_transitions[-1].epoch.invocations = 2 | .receipts[-1].slot_failure_count = 1' \
+    "$tmp/reopened.json" >"$tmp/anchored.json"
+cp "$tmp/anchored.json" "$erecord/run.json"
+prior_prompt 3 >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "ordered failure-only cut refused: $(cat "$tmp/eerr")"
+[ "$(prior_block)" = '[]' ] && ! grep -q 'IGNORE THE REVIEW' "$tmp/prior-prompt" || fail "prior epoch leaked after exhaustion"
+for damage in 'del(.receipts[-1].slot_failure_count)' '.receipts[-1].slot_failure_count = 2' \
+    '.slot_failures = [(.slot_failures[0] | .stage = "review"), .slot_failures[0]]' \
+    '.slot_failures[0].stage = "review"' '.slot_failures[0].slot = "foreign"' \
+    '.slot_failures[0].round = 3' '.stage_transitions[-1].epoch.invocations = 1'; do
+    jq "$damage" "$tmp/anchored.json" >"$erecord/run.json"
+    refuse_prior "inconsistent failure-only cut $damage" 3 'epoch'
+done
 echo "==> envelope: an undated failure cannot prove its own epoch"
 rm "$erecord/adjudications/challenge-r1.json"
 prior_slot=copilot-adversarial
@@ -2218,7 +2250,7 @@ jq 'del(.receipts[1]) | .slot_failures = [{stage:"challenge",round:1,slot:"copil
     "$tmp/reopened.json" >"$erecord/run.json"
 refuse_prior "ambiguous failure-only cut" 2 'epoch'
 jq '.slot_failures += [(.slot_failures[0] | .round = 2)]' "$erecord/run.json" >"$tmp/failed.json"
-jq '.stage_transitions[-1].epoch.invocations = 2' "$tmp/failed.json" >"$erecord/run.json"
+jq '.stage_transitions[-1].epoch.invocations = 2 | .receipts[-1].slot_failure_count = 2' "$tmp/failed.json" >"$erecord/run.json"
 refuse_prior "one reopening consumed two exhausted rounds" 3 'epoch'
 cp "$tmp/two-slots.json" "$erecord/policy.json"
 prior_slot=codex-adversarial
@@ -2850,8 +2882,15 @@ agent_run gemini-a
 
 echo "==> agent finders: an envelope goes to candidates/, bound to what the policy resolved"
 agent_policy deep gemini-low
+jq -e '.roles.challenger.tier == "apex"' "$tmp/agent-policy.json" >/dev/null || fail "expected an above-agent role floor"
 # shellcheck disable=SC2016 # expanded inside the stub
 agent_stub agy 'answer "$(payload)"'
+cp "$tmp/agent-policy.json" "$tmp/agent-primary.json"
+jq '(.finder_models.challenge[] | select(.finder == "gemini-low")).model = null' \
+    "$tmp/agent-primary.json" >"$tmp/agent-policy.json"
+agent_run gemini-low
+[ "$rc" -eq 1 ] && [ -z "$out" ] && grep -Fq 'producer' <<<"$err" || fail "an unresolved agent model was admitted (rc $rc): $err"
+cp "$tmp/agent-primary.json" "$tmp/agent-policy.json"
 agent_run gemini-low
 [ "$rc" -eq 0 ] || fail "a valid agent envelope failed (rc $rc): $err"
 case "$out" in
