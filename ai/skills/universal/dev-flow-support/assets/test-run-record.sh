@@ -572,6 +572,19 @@ rr alice transition --run-id run-a --stage claim --exit "resolved" --at 2026-01-
     fail "transition did not append its matching receipt"
 pass "transition appends the stage and its receipt, and closes the previous exit"
 
+# A digest is optional for old records, but exact when present (#955).
+receipt_fixture="$repo/ai/schemas/fixtures/run.schema/valid/receipts-transition-pass.json"
+node "$asset_dir/validate-result-schemas.mjs" run "$receipt_fixture" --no-adjudications >/dev/null ||
+    fail "legacy pass receipt was refused"
+jq '.receipts[-1].digest = ("sha256:" + ("a"*64))' "$receipt_fixture" >"$tmp/digested.json"
+node "$asset_dir/validate-result-schemas.mjs" run "$tmp/digested.json" --no-adjudications >/dev/null ||
+    fail "valid receipt digest was refused"
+jq '.receipts[-1].digest = "sha256:abc"' "$receipt_fixture" >"$tmp/bad-digest.json"
+if node "$asset_dir/validate-result-schemas.mjs" run "$tmp/bad-digest.json" --no-adjudications >/dev/null 2>&1; then
+    fail "a truncated pass digest was accepted"
+fi
+pass "legacy and digested confidence receipts validate, malformed digests do not"
+
 cp "$run" "$tmp/before.json"
 expect_refused "edge outside the allowed set" "not a valid transition from claim" \
     rr alice transition --run-id run-a --stage security --exit claimed --at 2026-01-01T00:02:00Z
@@ -6488,6 +6501,20 @@ ROWS
 
     aw receipt --pass "$candidate" >/dev/null || fail 'the agent finder was refused as its own policy resolved it'
     cmp -s "$candidate" "$af_dir/passes/challenge-r1-gemini-low.json" || fail 'the receipt did not publish the candidate unchanged'
+    canonical="$af_dir/passes/challenge-r1-gemini-low.json"
+    [ "$(jq -r '.receipts[-1].digest' "$af_dir/run.json")" = "sha256:$(sha256_file "$candidate")" ] ||
+        fail "challenge receipt did not bind the exact accepted bytes"
+    cp "$af_dir/run.json" "$tmp/digested-run.json"
+    aw receipt --pass "$candidate" >/dev/null
+    printf '\n' >>"$canonical"
+    expect_refused 'modified canonical replay' 'different content' aw receipt --pass "$canonical"
+    cmp -s "$af_dir/run.json" "$tmp/digested-run.json" || fail "receipt replay rewrote the original digest"
+    cp "$candidate" "$canonical"
+    jq 'del(.receipts[-1].digest)' "$tmp/digested-run.json" >"$af_dir/run.json"
+    aw receipt --pass "$candidate" >/dev/null || fail "legacy receipt replay was refused"
+    jq -e '.receipts[-1] | has("digest") | not' "$af_dir/run.json" >/dev/null ||
+        fail "legacy replay minted a digest from unverified bytes"
+    cp "$tmp/digested-run.json" "$af_dir/run.json"
     if dispatch 0 >/dev/null; then fail 'a receipted slot was dispatched again'; fi
     # The other readers of a run directory pass over candidates/.
     jq '.producer = {harness: "codex-cli", model: "gpt-6.3-astra", tier: "apex"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"' \
@@ -6533,6 +6560,8 @@ ROWS
             .producer == {harness: $harness, model: $entry.cli_model, tier: $entry.tier}' "$candidate" >/dev/null || fail "wrong reviewer envelope: $(cat "$candidate")"
         aw receipt --pass "$candidate" >/dev/null || fail "the receipt refused $finder in the review stage"
         cmp -s "$candidate" "$af_dir/passes/review-r1-$finder.json" || fail "the receipt did not publish the pass of $finder"
+        [ "$(jq -r '.receipts[-1].digest' "$af_dir/run.json")" = "sha256:$(sha256_file "$candidate")" ] ||
+            fail "review receipt did not bind the exact accepted bytes"
         rm "$tmp/bin/$tool"
     done <<'ROWS'
 agy antigravity gemini-reviewer
