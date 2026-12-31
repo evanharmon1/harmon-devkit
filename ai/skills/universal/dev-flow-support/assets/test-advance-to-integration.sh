@@ -37,6 +37,18 @@ if [ "$1" = security ] && [ -n "\${STUB_LEASE:-}" ]; then
     printf '%s %s %s\\n' "$DEVFLOW_PORT_START" "$DEVFLOW_PORT_END" "$DEVFLOW_SANDBOX" >"$STUB_LEASE"
     perl -MFcntl=:flock -e 'open(my $d, "<", shift) or die; exit(flock($d, LOCK_EX | LOCK_NB) ? 1 : 0)' "$(git rev-parse --absolute-git-dir)" &&
         echo locked >>"$STUB_LEASE"
+    case "$STUB_SECURITY" in
+        leader-killed|leader-error|leader-success|stop-owner)
+            (sleep 2; echo "$STUB_SECURITY" >>"$STUB_LEASE.late") &
+            echo "started child $!"
+            case "$STUB_SECURITY" in
+                leader-killed) kill -KILL "$$" ;;
+                leader-error) exit 9 ;;
+                leader-success) exit 0 ;;
+                stop-owner) kill -TERM "$PPID"; wait; exit 1 ;;
+            esac
+            ;;
+    esac
 fi
 if [ "$STUB_SECURITY" = descendant ]; then
     (echo "$1 child-started"; echo child-stderr >&2; sleep 2; echo "$1" >>"$STUB_LEASE.late") &
@@ -365,6 +377,33 @@ console.log('PASS: only an advance verdict on the captured head starts the chain
   assert.match(readFileSync(trace, 'utf8'), /locked\n$/)
   assert.deepEqual(lane.record(), beforeTimeout)
   assert.ok(!existsSync(trace + '.late'), 'a direct or nested gate child survived the leased timeout')
+  for (const [mode, diagnostic] of [['leader-killed', /signal SIGKILL/], ['leader-error', /exit 9/], ['stop-owner', /SIGTERM/]]) {
+    resetStubs()
+    const ended = advance(mode)
+    expect(ended, 3, 'terminal-blocker', mode)
+    assert.match(ended.stderr, /started child [1-9]/)
+    assert.match(ended.stderr, diagnostic)
+    assert.equal(readFileSync(trace, 'utf8'), locked)
+    expect(advance(), 3, 'terminal-blocker', 'immediate retry after ' + mode)
+    assert.equal(readFileSync(trace, 'utf8'), locked)
+    assert.equal(calls(), 'task security\ntask security\n')
+    assert.deepEqual(lane.record(), beforeTimeout)
+    assert.ok(!existsSync(trace + '.late'), mode + ' left a gate child running')
+  }
+  // A zero exit cannot authorize publication when group cleanup fails.
+  const denied = join(tmp, 'deny-group-kill.mjs')
+  writeFileSync(denied, `
+const kill = process.kill
+process.kill = (pid, signal) => {
+  if (pid < 0 && signal === 'SIGKILL') throw Object.assign(new Error('fixture denial'), { code: 'EPERM' })
+  return kill(pid, signal)
+}`)
+  resetStubs()
+  const refused = advance('0', lane.repo, { NODE_OPTIONS: '--import="' + denied + '"' })
+  expect(refused, 3, 'terminal-blocker', 'group cleanup denied')
+  assert.match(refused.stderr, /cannot stop gate group: fixture denial/)
+  assert.equal(calls(), 'task security\n')
+  assert.deepEqual(lane.record(), beforeTimeout)
   for (const change of [{ generation: 2 }, { run_id: 'other' }, { id: undefined }, { id: '00000000-0000-4000-8000-000000000000' }]) {
     resetStubs()
     put(binding, { ...lease, ...change })
@@ -400,7 +439,8 @@ exec "${execFileSync('which', ['git'], { encoding: 'utf8' }).trim()}" "$@"
   rmSync(launcher)
   renameSync(launcher + '.trusted', launcher)
   resetStubs([prFor(71, lane.head)])
-  expect(advance('0'), 0, 'progress', 'leased task succeeds on the captured head')
+  expect(advance('leader-success'), 0, 'progress', 'leased task succeeds on the captured head')
+  assert.ok(!existsSync(trace + '.late'), 'successful leader left a gate child running')
   assert.equal(lane.record().pr.number, 71)
   console.log('PASS: external pre_pr owner verifies the generation and holds the checkout lease through the gate')
 }
