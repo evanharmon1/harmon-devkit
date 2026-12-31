@@ -1989,6 +1989,15 @@ legacy_package() {
     writer="$ework/$finder_assets/run-record.mjs"
     exit_module="$ework/$finder_assets/dev-flow-exit.mjs"
     case "$1" in
+    pre-history | missing-history-exports)
+        sed -e '/^export { adjudicatedRounds, resolvedSlots, stageInvocations }/d' \
+            -e 's/^export function receiptDigest/function receiptDigest/' \
+            -e 's/^export function producerRefusal/function producerRefusal/' "$original/$finder_assets/run-record.mjs" >"$writer"
+        if [ "$1" = pre-history ]; then
+            jq 'del(.properties.receipts.items.oneOf[].properties | .digest, .slot_failure_count)' \
+                "$original/$finder_assets/schemas/run.schema.json" >"$ework/$finder_assets/schemas/run.schema.json"
+        fi
+        ;;
     old-exports) sed 's/^export function receiptDigest/function receiptDigest/' "$original/$finder_assets/run-record.mjs" >"$writer" ;;
     transitive-import) printf '\nimport "./missing-dependency.mjs"\n' >>"$writer" ;;
     pre-v3)
@@ -2003,8 +2012,8 @@ legacy_package() {
     git -C "$ework" commit -qam 'test: candidate change'
     ehead="$(git -C "$ework" rev-parse HEAD)"
 }
-echo "==> envelope: an older or incomplete support package needs an upgrade before dispatch"
-for problem in old-exports transitive-import; do
+echo "==> envelope: an incomplete support package needs an upgrade before dispatch"
+for problem in old-exports missing-history-exports transitive-import; do
     (
         legacy_package "$problem"
         rc=0
@@ -2013,6 +2022,21 @@ for problem in old-exports transitive-import; do
             ! grep -Eq 'STUB-ARGV:|ERR_MODULE_NOT_FOUND' "$tmp/eerr" || fail "$problem was not diagnosed before dispatch (rc $rc)"
     )
 done
+echo "==> envelope: an empty run on a pre-history pin still validates the first finder answer"
+(
+    legacy_package pre-history
+    envelope_stub
+    out="$(envelope_finder env RESULT_SCHEMAS_DIR="$tmp/missing-schemas" 2>"$tmp/eerr")" ||
+        fail "pre-history finder refused the first envelope: $(tail -2 "$tmp/eerr")"
+    [ "$out" = "$epass" ] && [ -s "$epass" ] &&
+        [ "$(awk '/^----- BEGIN PRIOR FINDINGS / {getline; print}' "$tmp/eerr")" = '[]' ] ||
+        fail "pre-history finder did not publish with empty history"
+    envelope_stub '.counts.P2 = 1'
+    rc=0
+    envelope_finder env >"$tmp/out" 2>"$tmp/eerr" || rc=$?
+    [ "$rc" -eq 1 ] && [ ! -s "$tmp/out" ] && [ ! -e "$epass" ] && grep -Fq 'STUB-ARGV:' "$tmp/eerr" &&
+        grep -Fq 'envelope failed receipt validation' "$tmp/eerr" || fail "pre-history answer escaped validation (rc $rc)"
+)
 echo "==> envelope: the finder prompt and normalization use the captured payload schema"
 payload_schema="$ework/$finder_assets/schemas/result.challenger.schema.json"
 cp "$payload_schema" "$tmp/base-schema.json"

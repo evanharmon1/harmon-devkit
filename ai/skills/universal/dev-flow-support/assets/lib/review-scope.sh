@@ -1338,7 +1338,7 @@ review_envelope_history() {
         "$envelope_slot" "$envelope_finder" "$envelope_harness" "$1" "$envelope_tier" "$envelope_model_tiers" \
         "$envelope_receiver" "$(type -P gitleaks || true)" "${2:-}" <<'NODE'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -1379,13 +1379,24 @@ try {
   // Older pins can have every filename but lack an export or dependency.
   const { validateReceipts, validateAdjudicationSchema, assembleLogicalRounds, isAncestorOrEqual, confidenceFinderPlan } = await load('dev-flow-exit.mjs')
   const { epochBoundary, epochErrors, replayDirectives, offRouteDirective, nextConfidenceRound, exhaustedRounds } = await load('lib/directives.mjs')
-  const { adjudicatedRounds, resolvedSlots, stageInvocations, receiptDigest, producerRefusal } = await load('run-record.mjs')
+  const writer = await load('run-record.mjs')
   const { createSchemaValidator } = await load('lib/json-schema-subset.mjs')
   const schema = JSON.parse(readFileSync(join(support, 'schemas/run.schema.json'), 'utf8'))
   const { validate } = createSchemaValidator(schema)
+  // The previous envelope writer had none of the history exports and
+  // closed receipt shapes without digests or failure cutoffs. A partial
+  // upgrade (including a modern schema with an old writer) is not that pin.
+  const methods = ['adjudicatedRounds', 'resolvedSlots', 'stageInvocations', 'receiptDigest', 'producerRefusal']
+  const legacy = methods.every(key => !Object.hasOwn(writer, key))
+  if (legacy) {
+    const variants = schema.properties.receipts.items.oneOf
+    if (variants.length !== 2 || !variants.every(v => v.additionalProperties === false) ||
+        !variants.some(({properties: p}) => p.kind.const === 'pass' && p.file && !Object.hasOwn(p, 'digest')) ||
+        !variants.some(({properties: p}) => p.kind.const === 'transition' && p.stage && !Object.hasOwn(p, 'slot_failure_count')) ||
+        typeof writer.chainDigest !== 'function') throw Error()
+  } else if (!methods.every(key => typeof writer[key] === 'function')) throw Error()
   if (![validate, validateReceipts, validateAdjudicationSchema, assembleLogicalRounds, isAncestorOrEqual,
-        epochBoundary, epochErrors, replayDirectives, offRouteDirective, nextConfidenceRound, exhaustedRounds,
-        adjudicatedRounds, resolvedSlots, stageInvocations, receiptDigest, producerRefusal].every(fn => typeof fn === 'function')) {
+        epochBoundary, epochErrors, replayDirectives, offRouteDirective, nextConfidenceRound, exhaustedRounds].every(fn => typeof fn === 'function')) {
     throw Error()
   }
   compatible = true
@@ -1398,6 +1409,17 @@ try {
       validate(failures, schema.properties.slot_failures, 'slot_failures').length ||
       validate(receipts, schema.properties.receipts, 'receipts').length || !Array.isArray(transitions)) {
     throw new Refusal('invalid run identity or receipt history')
+  }
+  // Prove emptiness on both reads. Even another stage's pass reserves
+  // finding IDs, and a failed slot or adjudication can advance the round.
+  if (legacy) {
+    const folder = join(dir, 'adjudications')
+    const stat = lstatSync(folder, { throwIfNoEntry: false })
+    if (round !== 1 || failures.length || receipts.some(r => r.kind !== 'transition') ||
+        (stat && (!stat.isDirectory() || readdirSync(folder).some(name => name.endsWith('.json'))))) {
+      compatible = false
+      throw Error()
+    }
   }
   const { errors, state, epochs } = replayDirectives(run)
   if (errors.length || epochErrors(run).length || run.outcome != null || state.cancelled ||
@@ -1422,7 +1444,31 @@ try {
     compatible = false
     throw Error()
   }
-  const slots = policy ? [...resolvedSlots(run, dir, stage, policy)] : []
+  let slots = []
+  if (policy && legacy) {
+    // The old writer kept its selection and producer checks private.
+    // Use its policy reader's tier vocabulary for the first pass.
+    const selected = (run.finder_selection ?? []).filter(f => f.stage === stage).flatMap(f => f.effective ?? [])
+    slots = [...new Set([...(policy.stages?.[stage]?.finders ?? []), ...selected])]
+    const { canonicalTier } = await load('devflow-policy.mjs')
+    const order = policy.tier_order
+    const own = [policy.finder_models?.[stage]].flat().find(f => f?.finder === finder)
+    const floor = policy.roles?.[stage === 'challenge' ? 'challenger' : 'reviewer']?.tier
+    const rank = value => order.indexOf(canonicalTier(value, order))
+    if (own?.kind === 'agent') {
+      const primary = own.slot === 'primary' && slot === finder
+      const fallback = own.slot === 'fallback' && policy.stages?.[stage]?.finders?.includes(slot)
+      if ((!primary && !fallback) || !Array.isArray(order) || own.model === null || own.harness !== harness ||
+          own.cli_model !== model || canonicalTier(tier, order) !== canonicalTier(own.tier, order)) {
+        throw new Refusal('finder producer is not admitted by run policy')
+      }
+    } else if (Array.isArray(order) && order.includes(floor)) {
+      const resolved = own?.kind === 'cli' && own.harness === harness && [own.model, own.cli_model].includes(model)
+      if (rank(tier) < rank(floor) || (resolved && typeof own.tier === 'string' && rank(own.tier) < rank(floor))) {
+        throw new Refusal('finder producer is not admitted by run policy')
+      }
+    }
+  } else if (policy) slots = [...writer.resolvedSlots(run, dir, stage, policy)]
   const fallbacks = policy?.stages?.[stage]?.finder_fallbacks ?? []
   if (policyBytes && (!policy || !slots.includes(slot))) throw new Refusal('slot is not selected by run policy')
   if (!Array.isArray(fallbacks) || (finder !== slot && !fallbacks.includes(finder))) {
@@ -1430,11 +1476,11 @@ try {
   }
   // Apply the writer's floor and tier aliases to both the label and any
   // known CLI identity, without changing admission for unrelated receipts.
-  if (policy && [tier, ...JSON.parse(modelTiers)].some(candidate =>
-      producerRefusal(policy, slots, { stage, slot, finder, producer: { harness, model, tier: candidate } }))) {
+  if (policy && !legacy && [tier, ...JSON.parse(modelTiers)].some(candidate =>
+      writer.producerRefusal(policy, slots, { stage, slot, finder, producer: { harness, model, tier: candidate } }))) {
     throw new Refusal('finder producer is not admitted by run policy')
   }
-  const adjudicated = adjudicatedRounds(dir, stage)
+  const adjudicated = legacy ? [] : writer.adjudicatedRounds(dir, stage)
   // Only the failures recorded by the time of this transition may
   // corroborate a cutoff beyond the last pass in the receipt log.
   const entries = transitions.filter(t => t.stage === stage)
@@ -1450,7 +1496,7 @@ try {
         throw new Refusal('stage epoch lacks corroborating slot failures')
       }
     }
-    if (entries.length !== starts.length || stageInvocations(earlier, stage) !== invocations) {
+    if (entries.length !== starts.length || (legacy ? 0 : writer.stageInvocations(earlier, stage)) !== invocations) {
       throw new Refusal('stage epoch lacks corroborating receipts')
     }
   }
@@ -1479,7 +1525,7 @@ try {
       throw new Refusal('receipted pass does not exist as a regular file')
     }
     const bytes = readFileSync(source)
-    if (receipt.digest !== undefined && receipt.digest !== receiptDigest(bytes)) throw new Refusal('pass digest mismatch')
+    if (receipt.digest !== undefined && receipt.digest !== writer.receiptDigest(bytes)) throw new Refusal('pass digest mismatch')
     const envelope = JSON.parse(bytes)
     const p = envelope.payload
     if (envelope.role === 'integrator') {
@@ -1621,7 +1667,8 @@ try {
   // Bind publication to the same stage entry even with empty history. A
   // sibling receipt leaves this prefix unchanged. Only the JSON is shown.
   const start = starts.at(-1)
-  const binding = receiptDigest(JSON.stringify([transitions.length, transitions.at(-1), start, receipts[start]]))
+  const entry = JSON.stringify([transitions.length, transitions.at(-1), start, receipts[start]])
+  const binding = legacy ? writer.chainDigest({ entry }, null) : writer.receiptDigest(entry)
   console.log(binding + ' ' + json.replace(/[\u0085\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')))
 } catch (error) {
   if (!compatible) {

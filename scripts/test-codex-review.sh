@@ -2447,6 +2447,67 @@ assert_nothing_published() {
     [ -z "$leftovers" ] || fail "$1 left files behind: $leftovers"
 }
 
+echo "==> envelope: a trusted runner can publish the first pass against a pre-history package"
+(
+    target="$env_root/pre-history"
+    git init -q -b main "$target"
+    assets=ai/skills/universal/dev-flow-support/assets
+    # Reproduce the old public interface and both closed receipt variants
+    # in the fixture's base, including in shallow or exported checkouts.
+    cp -R "$env_root/upstream/ai" "$env_root/upstream/agent-registry.json" "$target/"
+    sed -e '/^export { adjudicatedRounds, resolvedSlots, stageInvocations }/d' \
+        -e 's/^export function receiptDigest/function receiptDigest/' \
+        -e 's/^export function producerRefusal/function producerRefusal/' \
+        "$env_root/upstream/$assets/run-record.mjs" >"$target/$assets/run-record.mjs"
+    jq 'del(.properties.receipts.items.oneOf[].properties | .digest, .slot_failure_count)' \
+        "$env_root/upstream/$assets/schemas/run.schema.json" >"$target/$assets/schemas/run.schema.json"
+    git -C "$target" add -A
+    git_t -C "$target" commit -qm 'test: envelope support before history'
+    git -C "$target" checkout -qb feature
+    echo change >"$target/feature.txt"
+    git -C "$target" add feature.txt
+    git_t -C "$target" commit -qm 'test: feature'
+    env_head="$(git -C "$target" rev-parse HEAD)"
+    # The trusted runner is external. Only the captured package can validate.
+    echo 'throw Error("dirty writer")' >>"$target/$assets/run-record.mjs"
+    reset_record
+    jq '.stage_transitions = [{stage:"challenge",epoch:{number:1,round:1,invocations:0}}]' \
+        "$record/run.json" >"$env_root/empty-run"
+    cp "$env_root/empty-run" "$record/run.json"
+    echo '{"stages":{"challenge":{"finders":["codex-adversarial"]}},
+        "tier_order":["micro","economy","standard","frontier","apex"],"roles":{"challenger":{"tier":"frontier"}}}' >"$record/policy.json"
+    payload "$env_root/legacy-answer" challenge 1 codex-adversarial
+    refuse_legacy() {
+        local rc=0
+        STUB_PROMPT="$env_root/legacy-refused" STUB_PAYLOAD="$env_root/legacy-answer" \
+            envelope_run challenge --repo-root "$target" >"$env_root/out" 2>"$env_root/err" || rc=$?
+        [ "$rc" -eq "$2" ] && [ ! -e "$env_root/legacy-refused" ] && [ ! -s "$env_root/out" ] &&
+            grep -Fq "$3" "$env_root/err" || fail "pre-history $1 was not refused before dispatch (rc $rc): $(cat "$env_root/err")"
+    }
+    ENV_TIER=standard refuse_legacy "below-floor producer" 1 'producer'
+    jq '.stage_transitions = [{stage:"review"}] | .receipts[0].stage = "review"' "$env_root/empty-run" >"$record/run.json"
+    refuse_legacy "inactive stage" 1 'invalid history'
+    for change in '.receipts += [{kind:"pass",file:"challenge-r1-copilot-adversarial"}]' \
+        '.slot_failures = [{stage:"challenge",round:1,slot:"copilot-adversarial",reason:"finder_unavailable"}]'; do
+        jq "$change" "$env_root/empty-run" >"$record/run.json"
+        refuse_legacy "nonempty run" 2 'upgrade dev-flow-support'
+    done
+    cp "$env_root/empty-run" "$record/run.json"
+    mkdir -p "$record/adjudications"
+    echo '{}' >"$record/adjudications/challenge-r1.json"
+    refuse_legacy "orphan adjudication" 2 'upgrade dev-flow-support'
+    rm "$record/adjudications/challenge-r1.json"
+    STUB_PROMPT="$env_root/legacy-prompt" STUB_PAYLOAD="$env_root/legacy-answer" \
+        envelope_run challenge --repo-root "$target" >"$env_root/out" 2>"$env_root/err" ||
+        fail "pre-history base refused a first pass: $(cat "$env_root/err")"
+    pass="$record/passes/challenge-r1-codex-adversarial.json"
+    [ "$(cat "$env_root/out")" = "$pass" ] && [ -s "$pass" ] &&
+        [ "$(awk '/^----- BEGIN PRIOR FINDINGS / {getline; print}' "$env_root/legacy-prompt")" = '[]' ] ||
+        fail "pre-history first pass did not publish with empty history"
+    jq '.receipts += [{kind:"pass",file:"challenge-r1-codex-adversarial"}]' "$env_root/empty-run" >"$record/run.json"
+    ENV_ROUND=2 refuse_legacy "second round" 2 'upgrade dev-flow-support'
+)
+
 echo "==> envelope: a closed or redirected run may no longer dispatch"
 reset_record
 cp "$record/run.json" "$env_root/active.json"
