@@ -505,6 +505,7 @@ tree_created=1
 branch_created=0
 branch_owned=0
 branch_owned_tip=""
+lane_admin=""
 probe_dir=""
 cleanup() {
     status=$?
@@ -551,7 +552,18 @@ cleanup() {
         # `rm -rf` would then destroy a tree whose own command reported success.
         # Refusing to delete anything non-empty makes that impossible without a
         # lock; the leftover is reported and `worktree:rm` clears it.
-        if ! git worktree remove --force "$tree" >/dev/null 2>&1; then
+        if [ "$lane" -eq 1 ]; then
+            # Even an attach-time hook can leave work before lease acquisition.
+            # Git's normal removal protects tracked and untracked changes, but
+            # ignored files need an explicit check. Keep a surviving tree leased.
+            if [ ! -f "$tree/.git" ]; then
+                rmdir "$tree" 2>/dev/null || echo "worktree:new: inspect the remaining path $tree" >&2
+            elif ! checkout="$(git -C "$tree" symbolic-ref -q HEAD)" || [ "$checkout" != "refs/heads/$branch" ] ||
+                ! changes="$(git -C "$tree" status --porcelain --ignored --untracked-files=normal)" ||
+                [ -n "$changes" ] || ! git worktree remove "$tree"; then
+                echo "worktree:new: keeping $tree and its branch — inspect the failed lane setup before removal" >&2
+            fi
+        elif ! git worktree remove --force "$tree" >/dev/null 2>&1; then
             rmdir "$tree" 2>/dev/null ||
                 echo "worktree:new: left $tree in place — it is not empty and is not a registered worktree; inspect it, then 'task worktree:rm -- $name'" >&2
         fi
@@ -559,7 +571,7 @@ cleanup() {
         # repository-WIDE, so a failed create would also drop every OTHER stale
         # record — and such a record can be the only reference to a detached
         # commit, the very metadata this script refuses to provision over a few
-        # lines up. The `git worktree remove --force "$tree"` above is already
+        # lines up. The `git worktree remove` above is already
         # the scoped form for the only record this run can have created, so a
         # prune has nothing left to do that is ours to do. A record surviving
         # both is reported, never swept.
@@ -571,6 +583,10 @@ cleanup() {
         elif grep -xF "worktree $tree" <<<"$rollback_worktree_records" >/dev/null; then
             rollback_tree_gone=0
             echo "worktree:new: $tree is still registered after rollback — clear it with 'task worktree:rm -- $name'" >&2
+        fi
+        if [ "$rollback_tree_gone" -eq 1 ] && [ -n "$lane_admin" ]; then
+            node "$helper" release "$lane_admin" ||
+                echo "worktree:new: lane lease cleanup deferred for $lane_admin" >&2
         fi
         if [ "$branch_owned" -eq 1 ]; then
             # The remote-only path published this branch atomically at a
@@ -623,6 +639,12 @@ cleanup() {
         elif [ "$branch_is_ours" -eq 1 ]; then
             if [ "$rollback_tree_gone" -eq 0 ]; then
                 echo "worktree:new: leaving branch '$branch' alone — its worktree registry state could not be proven clear" >&2
+            elif [ "$lane" -eq 1 ]; then
+                # A hook or another writer may have committed on our branch.
+                if grep -xF "branch refs/heads/$branch" <<<"$rollback_worktree_records" >/dev/null ||
+                    ! LEFTHOOK=0 git update-ref --no-deref -d "refs/heads/$branch" "$branch_owned_tip"; then
+                    echo "worktree:new: leaving branch '$branch' alone — checked out or tip changed" >&2
+                fi
             else
                 LEFTHOOK=0 git branch -D "$branch" >/dev/null 2>&1 || true
             fi
@@ -814,6 +836,11 @@ else
     # (harmon-init#813).
     [ "$base_origin" = "explicit" ] || verify_default_base
     echo "==> Creating branch '$branch' from '$base'"
+    if [ "$lane" -eq 1 ]; then
+        # Pin the exact start point for compare-and-delete on rollback.
+        branch_owned_tip="$(git rev-parse --verify "$base^{commit}")"
+        base="$branch_owned_tip"
+    fi
     branch_created=1
     # --no-track: a NEW branch has no remote counterpart yet, so it must carry
     # no upstream. When $base is a remote-tracking ref (`--base origin/main`),
@@ -824,6 +851,11 @@ else
     # than unsetting afterwards, leaves no window in which the branch is
     # tracked. The first push names its own upstream (`git push -u`).
     LEFTHOOK=0 git worktree add --no-track "$tree" -b "$branch" "$base"
+fi
+
+if [ "$lane" -eq 1 ]; then
+    lane_admin="$(git -C "$tree" rev-parse --absolute-git-dir)"
+    launcher="$(node "$helper" lease "$tree")" || die "could not lease lane resources"
 fi
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -1096,10 +1128,6 @@ if [ "$run_post_checkout" -eq 1 ] && [ -x "$hooks_dir/post-checkout" ]; then
     # stdin payload, so an immediate EOF loses nothing.
     (cd "$tree" && "$hooks_dir/post-checkout" "$null_oid" "$new_head" 1 </dev/null) ||
         die "the repository's post-checkout hook failed in $tree"
-fi
-
-if [ "$lane" -eq 1 ]; then
-    launcher="$(node "$helper" lease "$tree")" || die "could not lease lane resources"
 fi
 
 echo

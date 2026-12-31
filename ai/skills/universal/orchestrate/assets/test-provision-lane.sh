@@ -613,11 +613,15 @@ function laneEnvironment(result, tree) {
     const expire = () => { Date.now = () => Number(process.env.DEADLINE) }
     if (process.env.EXPIRE === 'before') expire()
     cp.execFileSync = (bin, args, options) => {
+      if (bin === 'bash' && args[1] === 'reserve-agent-run' && process.env.EXPIRE === 'monitor') {
+        const clock = process.env.MONITOR_CLOCK
+        return exec(bin, args, { ...options, env: { ...process.env, NODE_OPTIONS: '--require=' + clock } })
+      }
       if (bin !== 'bash' || args[1] !== 'activate') return exec(bin, args, options)
       if (process.env.EXPIRE) {
         const result = exec(bin, args, options)
         process.stderr.write('activation acknowledged\\n')
-        expire()
+        if (process.env.EXPIRE === 'after') expire()
         return result
       }
       if (process.env.FAIL_AFTER_ACTIVATE === '1') exec(bin, args, options)
@@ -655,6 +659,17 @@ function laneEnvironment(result, tree) {
     assert.equal(expired.stderr.includes('activation acknowledged'), after)
     assert.equal(existsSync(active), after)
     assert.ok(!existsSync(join(run, 'monitor.json')))
+    if (after) {
+      const clock = join(temporary, 'monitor-clock.cjs')
+      writeFileSync(clock, 'Date.now = () => Number(process.env.DEADLINE)')
+      const delayed = spawnSync(process.execPath, ['--import', hook, command, ...args], {
+        cwd: f.repo, encoding: 'utf8', env: { ...process.env, EXPIRE: 'monitor', DEADLINE: String(deadline), MONITOR_CLOCK: clock },
+      })
+      assert.equal(delayed.status, 1, 'expired monitor charged the run')
+      assert.match(delayed.stderr, /deadline/)
+      assert.ok(!existsSync(join(run, 'monitor.json')))
+      assert.ok(!existsSync(join(f.root, 'slates/s/orchestrator', f.lane.run_id, 'a1/lane-brief.md')))
+    }
     // Transfer the actual lock. Only the current holder replaying the same
     // dispatch may repair the upstream and finish the original activation.
     node(f.repo, writer, ['lock', 'release', '--slate', 's', '--session', 'successor', '--force',

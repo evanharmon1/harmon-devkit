@@ -26,7 +26,7 @@ Usage:
     [--repo-root DIR]
   dev-flow-monitor.sh reserve-agent-run --state FILE --event ID \
     --max-agent-runs N --writer feature-owner --active-state FILE --run-id ID \
-    --branch BRANCH --generation N [--repo-root DIR] \
+    --branch BRANCH --generation N [--repo-root DIR] [--deadline UTC_TIMESTAMP] \
     [--harness SLUG --model ID --effort LEVEL --role ROLE --stage STAGE]
   dev-flow-monitor.sh reconcile-agent-run --state FILE --event ID \
     --observed FILE --active-state FILE --run-id ID --branch BRANCH \
@@ -315,6 +315,7 @@ expected_generation=""
 expected_predecessor=""
 assembly_plan=""
 max_agent_runs=""
+agent_deadline=""
 agent_harness=""
 agent_model=""
 agent_effort=""
@@ -447,6 +448,12 @@ while [ "$#" -gt 0 ]; do
         ;;
     --max-agent-runs)
         max_agent_runs="${2:-}"
+        shift 2
+        ;;
+    --deadline)
+        [ "$command_name" = reserve-agent-run ] && [ -z "$agent_deadline" ] && [ -n "${2:-}" ] ||
+            die "expected one nonempty --deadline for reserve-agent-run"
+        agent_deadline="$2"
         shift 2
         ;;
     --harness)
@@ -1275,6 +1282,25 @@ NODE
     )" || die "${refusal:-identical retry check failed}"
 }
 
+# Called under the active pointer lock. With a deadline, read the clock
+# and publish the prepared reservation in the same process.
+check_agent_deadline() {
+    if [ -z "$agent_deadline" ]; then
+        if [ -n "${1:-}" ]; then mv "$1" "$state"; fi
+        return
+    fi
+    node --input-type=module - "$agent_deadline" "${1:-}" "$state" <<'NODE' || {
+import { renameSync } from 'node:fs'
+const [deadline, candidate, state] = process.argv.slice(2)
+const end = Date.parse(deadline)
+if (!Number.isFinite(end) || new Date(end).toISOString().replace(/\.000Z$/, 'Z') !== deadline || Date.now() >= end) process.exit(1)
+if (candidate) renameSync(candidate, state)
+NODE
+        if [ -n "${1:-}" ]; then rm -f "$1"; fi
+        die "agent-run deadline invalid, reached or reservation publication failed"
+    }
+}
+
 case "$command_name" in
 reserve-agent-run)
     [ "$writer" = "feature-owner" ] || die "only the feature-branch owner may reserve an agent run"
@@ -1294,6 +1320,7 @@ reserve-agent-run)
         validate_agent_run_stage
         has_tuple=true
     fi
+    check_agent_deadline
     if [ ! -e "$state" ]; then
         init_tmp="${state}.tmp.init.$$"
         jq -n '{version: 1, cursor: null, actions: []}' >"$init_tmp"
@@ -1334,6 +1361,7 @@ reserve-agent-run)
                 (.tuple // null) == null
             ' "$state" >/dev/null || die "agent-run re-arm conflicts with recorded tuple"
         fi
+        check_agent_deadline
         printf 'adopt agent-run %s %s/%s\n' "$event" "$reserved_ordinal" "$max_agent_runs"
         exit 0
     fi
@@ -1368,7 +1396,7 @@ reserve-agent-run)
                 } end
             ]
         ' "$state" >"$tmp"
-    mv "$tmp" "$state"
+    check_agent_deadline "$tmp"
     printf 'reserved agent-run %s %s/%s\n' "$event" "$next_ordinal" "$max_agent_runs"
     ;;
 reconcile-agent-run)
