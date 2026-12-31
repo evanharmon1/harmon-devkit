@@ -840,6 +840,9 @@ stage from a reviewer. Reuse a specific defect class such as `stale-cache`
 across issues. Leave ordinary runs unannotated.
 
 When a fix run opens, the lock owner checks the issue's **Provenance**.
+For a slate lane, capture attribution only after successful activation,
+including a successful retry. If activation fails, leave `run.json` unchanged
+until the retry succeeds because provisioning checks its original hash.
 On startup or retry, skip capture if `escaped_defects` already has entries
 so human corrections stand. Otherwise record verified attribution before
 the run can end. Never create a run for attribution or infer missing details.
