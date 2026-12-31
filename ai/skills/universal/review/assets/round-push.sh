@@ -180,6 +180,9 @@ plan re-derives the diff class between the merge base of --against and
 caller knows which `task <target>` to run before minting a gate token. It
 names the gate of the diff class and does not look at the full-gate budget. It
 touches no marker, scanner, or remote and never pushes.
+Both plan and push verify the physical reader and its lib/toml-lite.mjs
+import against the same installation at --closure-base before running Node.
+Only push needs the gate runner.
 
 --registry and one of --task-targets/--taskfile-dir are not bash-enforced
 as usage errors, but omitting either leaves devflow-policy.mjs's own
@@ -204,8 +207,13 @@ push additionally requires:
     canonical repository path in --closure-base (verified via `git show`,
     always run with replace refs disabled — see GIT_NO_REPLACE_OBJECTS
     near the top of this file) before any of them is read for any other
-    purpose; devflow-policy.mjs's
-    own transitive dependency lib/toml-lite.mjs (resolved the same
+    purpose. The owner (push-fix-round.sh) honors the merge-base skills
+    manifest. Direct callers can select any verified base installation
+    with --devflow-policy-script relative to the directory of --policy.
+    Separate extractions can name a historical layout by its path suffix.
+    A named skills installation must exist at the base. Loose packages
+    without an installation use the historical base paths.
+    The reader's transitive dependency lib/toml-lite.mjs (resolved the same
     way Node resolves it, relative to --devflow-policy-script's own
     directory, and checked against the matching directory at
     --closure-base) is verified the same way, before policy resolution
@@ -717,6 +725,11 @@ resolved_json=
 resolve_policy() {
     local out rc=0 args=(resolve --policy "$policy" --json)
 
+    devflow_policy_script="$(physical_entrypoint "$devflow_policy_script" devflow-policy.mjs)" ||
+        refuse "cannot resolve --devflow-policy-script as devflow-policy.mjs"
+    resolve_policy_canonical
+    verify_policy_closure
+
     [ -z "$rigor" ] || args+=(--rigor "$rigor")
     [ -z "$strategy" ] || args+=(--strategy "$strategy")
     [ -z "$registry" ] || args+=(--registry "$registry")
@@ -738,6 +751,18 @@ required_target_for() {
     docs) jq -r '.gates.round_docs' <<<"$resolved_json" ;;
     code) jq -r '.gates.round_code' <<<"$resolved_json" ;;
     *) die_usage "unknown diff class: $diff_class" ;;
+    esac
+}
+
+# A symlink also has a blob. Its link text is never code, even when a
+# caller materializes those bytes as a regular file.
+base_regular_file() {
+    local entry
+    entry="$(git_with_args --literal-pathspecs ls-tree --full-tree "$closure_base" -- "$1")" ||
+        refuse "could not read $1 from --closure-base (${closure_base})"
+    case "$entry" in
+    100644\ blob\ * | 100755\ blob\ *) return 0 ;;
+    *) return 1 ;;
     esac
 }
 
@@ -779,8 +804,8 @@ verify_closure_member() {
         refuse "${caller_path} is a symlink; a closure-resident path must be a regular file"
     [ -f "$caller_path" ] ||
         refuse "${caller_path} does not exist (expected the closure's ${canonical_path})"
-    git_with_args cat-file -e "${closure_base}:${canonical_path}" 2>/dev/null ||
-        refuse "could not read ${canonical_path} from --closure-base (${closure_base})"
+    base_regular_file "$canonical_path" ||
+        refuse "${canonical_path} is not a regular file at --closure-base (${closure_base})"
     same_as_base "$canonical_path" "$caller_path" ||
         refuse "${caller_path} does not match ${canonical_path} at --closure-base (${closure_base}) — the closure's provenance could not be verified"
 }
@@ -791,32 +816,50 @@ same_as_base() {
     git_with_args show "${closure_base}:$1" 2>/dev/null | cmp -s - "$2"
 }
 
-# resolve_closure_canonical CANDIDATE... — the repository path a closure member
-# lives at is not the same in every tree this broker runs against
-# (harmon-devkit#974): the dev-flow v2 reader is a vendored skill asset now, a
-# consumer's flattened `.claude/skills/` tree puts it somewhere else again, and
-# a --closure-base that predates the relocation still has it under `scripts/`.
-# So the CANONICAL path is resolved against --closure-base itself — the first
-# candidate that commit actually carries wins, in the fixed order given, and
-# the resolution is therefore deterministic.
-#
-# This widens WHERE the trusted blob may sit; it never widens WHOSE blob
-# counts. Every candidate is read out of --closure-base with the same
-# `git show`, so a feature branch cannot introduce one: adding a candidate
-# path to the branch changes nothing here, because the branch's tree is never
-# consulted. The caller-supplied path is still compared byte for byte against
-# whichever candidate resolved. Prints the resolved canonical path; returns
-# non-zero (printing nothing) when the closure base carries none of them, so
-# the caller refuses rather than silently checking against an absent blob.
-resolve_closure_canonical() {
-    local candidate
-    for candidate in "$@"; do
-        if git_with_args show "${closure_base}:${candidate}" >/dev/null 2>&1; then
-            printf '%s\n' "$candidate"
-            return 0
+# Node normalizes ".." lexically before loading an entrypoint. Resolve the
+# parent physically once, leaving the final component for the symlink check.
+physical_entrypoint() {
+    local dir
+    [ "${1##*/}" = "$2" ] || return 1
+    dir="$(CDPATH= cd -P -- "$(dirname -- "$1")" && pwd -P)" || return 1
+    printf '%s/%s\n' "$dir" "$2"
+}
+
+# A supplied install path selects exactly one base directory. The reader,
+# runner and both imports must all match that directory before use.
+resolve_policy_canonical() {
+    local root dir=${devflow_policy_script%/*} candidate
+    local source=ai/skills/universal/dev-flow-support/assets
+    local historical=("$source"
+        .claude/skills/dev-flow-support/assets .agents/skills/dev-flow-support/assets scripts)
+    root="$(CDPATH= cd -P -- "$(dirname -- "$policy")" && pwd -P)" ||
+        refuse "cannot locate the closure root for --policy"
+
+    # Try the archive-relative path first, then named historical suffixes
+    # for separately extracted policies. Bind even a tracked symlink so the
+    # mode check rejects it instead of silently choosing a different copy.
+    for candidate in "${dir#"$root"/}" "${historical[@]}"; do
+        [[ "$candidate" == */dev-flow-support/assets || "$candidate" == scripts ]] || continue
+        [[ "$dir" == */"$candidate" ]] || continue
+        if git_with_args cat-file -e "$closure_base:$candidate/devflow-policy.mjs" 2>/dev/null; then
+            devflow_policy_canonical="$candidate/devflow-policy.mjs"
+            return
         fi
     done
-    return 1
+    # An explicit skills installation cannot borrow another layout's bytes.
+    if [[ "$dir" == */skills/dev-flow-support/assets || "$dir" == */"$source" ]]; then
+        refuse "${dir#"$root"/}/devflow-policy.mjs is not a regular file at --closure-base (${closure_base})"
+    fi
+
+    # Older callers can materialize individual files with git show, losing
+    # the install path. Only then probe the historical layouts in order.
+    for candidate in "${historical[@]}"; do
+        if base_regular_file "$candidate/devflow-policy.mjs"; then
+            devflow_policy_canonical="$candidate/devflow-policy.mjs"
+            return
+        fi
+    done
+    refuse "no reader installation path supplied and no historical devflow-policy.mjs found at --closure-base (${closure_base})"
 }
 
 # Verifies the closure's own .gitleaksignore — the file gitleaks-scan.sh
@@ -859,22 +902,18 @@ verify_scanner_closure() {
     verify_closure_gitleaksignore
 }
 
-# Verifies the policy reader and the gate runner (harmon-devkit#2541) with what
-# they import: a branch may not supply the program that admits and counts its
-# own gate. Node resolves an import relative to the importing file, so each file
-# is checked against the directory at --closure-base that the canonical path
-# resolved to, and the runner has to sit beside the reader. push runs this twice
-# too: before any of them runs, and again before the runner's second look,
-# because a gate has run the branch's code in between.
-verify_runner_closure() {
-    local dir canonical
-    dir="$(dirname "$devflow_policy_script")"
-    canonical="$(dirname "$devflow_policy_canonical")"
+# Both modes load the reader and its relative TOML import. Only push loads
+# the sibling runner and its ledger. Recheck the same pinned paths before
+# the runner's second look because the gate has run branch code in between.
+verify_policy_closure() {
+    local dir=${devflow_policy_script%/*} canonical=${devflow_policy_canonical%/*}
     verify_closure_member "$devflow_policy_script" "$devflow_policy_canonical"
     verify_closure_member "${dir}/lib/toml-lite.mjs" "${canonical}/lib/toml-lite.mjs"
+    [ "$mode" = plan ] && return 0
+
     verify_closure_member "$gate_runner_script" "${canonical}/gate-runner.mjs"
     verify_closure_member "${dir}/lib/gate-ledger.mjs" "${canonical}/lib/gate-ledger.mjs"
-    [ "$(cd "$(dirname "$gate_runner_script")" 2>/dev/null && pwd -P)" = "$(cd "$(dirname "$devflow_policy_script")" && pwd -P)" ] ||
+    [ "${gate_runner_script%/*}" = "$dir" ] ||
         refuse "--gate-runner-script is not beside --devflow-policy-script, so the reader it imports is not the verified one"
 }
 
@@ -1244,13 +1283,8 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/round-push.XXXXXX")"
 trap 'rm -rf "$work" || true' EXIT # a cleanup that fails is no failed push
 verify_scanner_closure
 verify_closure_member "$policy" ".devflow.toml"
-devflow_policy_canonical="$(resolve_closure_canonical \
-    "ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs" \
-    ".claude/skills/dev-flow-support/assets/devflow-policy.mjs" \
-    ".agents/skills/dev-flow-support/assets/devflow-policy.mjs" \
-    "scripts/devflow-policy.mjs")" ||
-    refuse "--closure-base (${closure_base}) carries devflow-policy.mjs at none of the known canonical paths (ai/skills/universal/dev-flow-support/assets/, .claude/skills/dev-flow-support/assets/, .agents/skills/dev-flow-support/assets/, scripts/) — its provenance cannot be verified"
-verify_runner_closure
+gate_runner_script="$(physical_entrypoint "$gate_runner_script" gate-runner.mjs)" ||
+    refuse "cannot resolve --gate-runner-script as gate-runner.mjs"
 [ -z "$registry" ] || verify_closure_member "$registry" "agent-registry.json"
 
 # Recompute the diff class and required target ourselves — never trust a
@@ -1497,7 +1531,7 @@ fi
 # it runs before the destination check below: after that check only git runs, so
 # nothing that a gate could have changed can still redirect the push.
 if [ -n "$light_evidence" ]; then
-    verify_runner_closure
+    verify_policy_closure
     attempts_now="$(node "$gate_runner_script" status --record "$run_record" --json)" ||
         refuse "the full gate attempts of this run could not be read again after the lighter gate"
     [ "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts_now")" = "$(jq -c '[.state, .attempts, .last.commit]' <<<"$attempts")" ] ||

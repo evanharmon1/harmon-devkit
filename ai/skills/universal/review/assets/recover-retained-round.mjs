@@ -185,6 +185,7 @@ export function redactPassesNarrative(passes) {
 export function redactAdjudicationEntries(entries) {
   return entries.map((entry) => ({
     ...entry,
+    ...(entry.match_reason !== undefined && { match_reason: REDACTED_NARRATIVE_PLACEHOLDER }),
     reason: REDACTED_NARRATIVE_PLACEHOLDER,
     evidence: REDACTED_NARRATIVE_PLACEHOLDER,
     override: entry.override && typeof entry.override === 'object' && !Array.isArray(entry.override)
@@ -485,7 +486,8 @@ async function runRecoveryWithClosure({
     if (av.error || av.status !== 0) fail(`adjudication ${stage}-r${rh.round} failed schema/pass binding validation`)
     adjudicationsByRound.set(rh.round, { path: adjPath, doc: adj })
     if (rh.round < round) {
-      const dispMap = new Map((adj.adjudications ?? []).map((a) => [a.finding_id, a.disposition]))
+      const dispMap = new Map((adj.adjudications ?? []).flatMap((entry) =>
+        (entry.sources ?? [entry]).map((source) => [source.finding_id, entry.disposition])))
       for (const rp of roundPasses) {
         for (const f of rp.envelope.payload.findings) {
           priorById.set(f.id, { ...f, round: rh.round, disposition: dispMap.get(f.id) ?? null })
@@ -533,7 +535,7 @@ async function runRecoveryWithClosure({
   }
 
   const roundFindings = targetPasses.flatMap((p) => p.envelope.payload.findings)
-  const adjudicatedIds = new Set((adjudication.adjudications ?? []).map((a) => a.finding_id))
+  const adjudicatedIds = new Set((adjudication.adjudications ?? []).flatMap((entry) => entry.sources ?? [entry]).map((source) => source.finding_id))
   if (findingId !== null && !roundFindings.some((f) => f.id === findingId)) {
     fail(`finding ${findingId} is not in ${stage}-r${round}`)
   }

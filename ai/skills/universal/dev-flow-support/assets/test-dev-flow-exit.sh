@@ -85,6 +85,236 @@ assert.deepEqual(Object.keys(evil), ["__proto__"], "__proto__ must parse as an o
 console.log("TOML parser smoke checks OK");
 '
 
+echo "== #2300: resolved breadth, disclosed shortfalls and exhausted rounds =="
+node --input-type=module - <<'NODE'
+import assert from 'node:assert/strict';
+import { confidenceFinderPlan, confidenceFindingGroups, mismatchedGroup, assembleLogicalRounds, applyVerification, computeVerdict, evalPredicate } from './ai/skills/universal/dev-flow-support/assets/dev-flow-exit.mjs';
+import { readBranchPolicy, resolvePolicy, stageRounds } from './ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs';
+
+const doc = readBranchPolicy('ai/schemas/fixtures/devflow-conformance/v3/base.toml');
+assert.throws(() => resolvePolicy(doc, { acceptSchemaV3: true, rigor: 'deep',
+  finderEvidence: { implementer_family: 'gpt', available: {} } }), /finder unavailable/);
+const finding = (finder, n, evidence) => ({
+  id: `review-r1-${finder}-${n}`, finder, path: 'x', line: 1, priority: 'P2', evidence,
+});
+const inputs = [finding('z', 1, 'same defect'), finding('z', 2, 'same defect'),
+  finding('b', 1, '  [P2]   same defect  '), finding('a', 1, 'same defect')];
+const [shared, separate] = confidenceFindingGroups(inputs);
+assert.equal(shared.finding_id, 'review-r1-a-1');
+assert.deepEqual(shared.sources.map((source) => source.finder), ['z', 'b', 'a']);
+assert.deepEqual(separate, { finding_id: 'review-r1-z-2', reviewer_priority: 'P2' });
+assert.equal(confidenceFindingGroups([inputs[3], inputs[2], ...inputs.slice(0, 2)])[0].finding_id, shared.finding_id);
+const quoted = confidenceFindingGroups([finding('a', 1, 'Parser rejects "a b"'),
+  finding('b', 1, 'Parser rejects "a  b"'), finding('c', 1, 'P2: Parser rejects "a  b"')]);
+assert.equal(quoted.length, 2);
+assert.deepEqual(quoted[1].sources.map((source) => source.finder), ['b', 'c']);
+// At file scope, three identical reports can describe two distinct defects.
+{
+  const reports = ['a', 'b', 'c'].map((finder) => ({
+    ...finding(finder, 1, 'The client has no request policy'), line: null,
+  }));
+  const [suggestion] = confidenceFindingGroups(reports);
+  assert.equal(suggestion.sources.length, 3);
+  const pair = { ...suggestion, sources: suggestion.sources.slice(0, 2),
+    match_reason: 'Both attacks show that a stalled request has no deadline.' };
+  const [single] = confidenceFindingGroups(reports.slice(2));
+  const separate = { ...single, match_reason: 'The third attack duplicates a write on retry.' };
+  assert.equal(mismatchedGroup([pair, separate], reports), undefined);
+  assert.equal(mismatchedGroup([pair, single], reports), single);
+  const unexplained = { ...pair, match_reason: '  ' };
+  assert.equal(mismatchedGroup([unexplained, separate], reports), unexplained);
+  const repeated = { ...reports[1], finder: 'a', id: 'review-r1-a-2' };
+  const duplicate = { ...pair, sources: [pair.sources[0],
+    { finding_id: repeated.id, finder: repeated.finder, reviewer_priority: repeated.priority }] };
+  assert.equal(mismatchedGroup([duplicate], [reports[0], repeated]), duplicate);
+}
+// The v3 reader supplies breadth and caps. Use an existing resolved predicate
+// fixture for the independent exit computation while v3 stage entry is gated.
+const { convergence } = resolvePolicy(readBranchPolicy('ai/schemas/fixtures/exit/multi-finder-round-codex-and-copilot/policy.toml'));
+const head = 'a'.repeat(40);
+// A design representative cannot hide a correctness report about an earlier
+// fix. Exercise both slot orders and both choices of strongest source.
+for (const finders of [['a', 'b'], ['b', 'a']]) {
+  for (const [a, b] of [['P1', 'P1'], ['P1', 'P2'], ['P2', 'P1']]) {
+    const reports = finders.map((finder) => ({
+      ...finding(finder, 1, 'same defect'), id: `review-r2-${finder}-1`, fingerprint: 'new',
+      priority: finder === 'a' ? a : b, class: finder === 'a' ? 'design' : 'correctness',
+      provenance: b === 'P1' ? 'round:1' : 'original',
+    }));
+    const passes = reports.map(({ finder, ...report }) => {
+      const payload = { stage: 'review', round: 2, finder, findings: [report] };
+      return { envelope: { head, payload }, payload };
+    });
+    const [group] = confidenceFindingGroups(reports);
+    assert.equal(group.finding_id, a === 'P1' ? 'review-r2-a-1' : 'review-r2-b-1');
+    const adjudications = [{ ...group, adjudicated_priority: 'P1', disposition: 'fix' }];
+    const rounds = assembleLogicalRounds('review', passes, [{ doc: { stage: 'review', round: 2, adjudications } }],
+      { finders, finder_fallbacks: [] }, {});
+    applyVerification(rounds, [{ round: 1, path: 'x', added_lines: [1], deleted_lines: [] }]);
+    const verdict = computeVerdict({ stage: 'review', rounds, convergence, cap: 5, minRounds: 1,
+      currentHead: head, ancestryOpts: {} });
+    assert.deepEqual([verdict.outcome, verdict.reason], ['diverging', 'provenance_share']);
+  }
+}
+{
+  const share = (findings, min) => evalPredicate('provenance_share', { min, exclude_classes: ['design'] },
+    { currentRound: { findings } });
+  const primary = { id: 'a', representative: 'a', adjudicated_priority: 'P1', class: 'correctness',
+    verifiedProvenance: 'round:1', provenanceStatus: 'verified' };
+  const secondary = { ...primary, id: 'b', provenanceStatus: 'corrected' };
+  const original = { id: 'c', adjudicated_priority: 'P0', class: 'correctness',
+    verifiedProvenance: 'original', provenanceStatus: 'verified' };
+  // One of two decisions comes from a fix, even with two eligible sources.
+  assert.equal(share([primary, secondary, original], 0.5), true);
+  assert.equal(share([primary, secondary, original], 0.6), false);
+  const unverified = { ...primary, provenanceStatus: 'unverified' };
+  assert.equal(share([unverified, secondary], 1), true);
+  assert.equal(share([unverified, { ...secondary, class: 'design' }], 0), false);
+  assert.equal(share([{ ...primary, class: 'design' }, { ...secondary, verifiedProvenance: 'original' }], 0.5), false);
+}
+// A v2 replay can filter a schema-valid pass after adjudication validation.
+// A shared P1 must never become clean because its representative disappeared.
+{
+  const reports = ['a', 'b'].map((finder) => ({ ...finding(finder, 1, 'same defect'), priority: 'P1' }));
+  const passes = reports.map(({ finder, ...report }) => {
+    const payload = { stage: 'review', round: 1, finder, findings: [report] };
+    return { envelope: { head, payload }, payload };
+  });
+  const decisions = (findings) => confidenceFindingGroups(findings).map((entry) => ({
+    ...entry, adjudicated_priority: 'P1', disposition: 'fix',
+  }));
+  const replay = (finders, adjudications) => assembleLogicalRounds('review', passes,
+    [{ doc: { stage: 'review', round: 1, adjudications } }], { finders, finder_fallbacks: [] }, {})[0];
+  const grouped = decisions(reports);
+  assert.equal(grouped[0].finding_id, reports[0].id);
+  assert.equal(evalPredicate('no_gating_findings', {}, { currentRound: replay(['a', 'b'], grouped) }), false);
+  const separated = reports.flatMap((report) => decisions([report]));
+  separated[0].match_reason = 'A request with no deadline can hang on its first attempt.';
+  assert.throws(() => replay(['a', 'b'], separated), /sources of review-r1-b-1.*accepted/);
+  separated[1].match_reason = 'Retrying can duplicate the write after a lost response.';
+  const distinct = replay(['b', 'a'], separated);
+  assert.ok(distinct.findings.every((f) => f.representative === undefined));
+  assert.throws(() => replay(['a', 'b'], separated.slice(0, 1)), /sources of review-r1-b-1.*accepted/);
+  for (const finder of ['a', 'b']) {
+    assert.throws(() => replay([finder], grouped), /sources of review-r1-a-1.*accepted/);
+    assert.throws(() => replay([finder], separated), /sources of review-r1-.*accepted/);
+    const legacy = replay([finder], reports.flatMap((report) => decisions([report])));
+    assert.deepEqual(legacy.findings.map((f) => f.finder), [finder]);
+    assert.equal(evalPredicate('no_gating_findings', {}, { currentRound: legacy }), false);
+  }
+}
+// A and B share a decision. Round 2 fixes a verified repeat of B. Round 3
+// names A on the line that fix wrote, so the repeat must reach B's fix.
+for (const mode of ['automatic', 'confirmed', 'separate']) {
+  const passes = [], documents = [];
+  const addRound = (round, evidence, targets, together) => {
+    const reports = evidence.map((text, i) => {
+      const finder = ['a', 'b'][i];
+      return { ...finding(finder, 1, text), id: `review-r${round}-${finder}-1`, provenance: 'original',
+        priority: round === 1 ? 'P2' : 'P1', fingerprint: targets[i] ? `repeat-of:${targets[i]}` : 'new' };
+    });
+    for (const finder of ['a', 'b']) {
+      const payload = { stage: 'review', round, finder, findings: reports.filter((f) => f.finder === finder) };
+      passes.push({ envelope: { head, payload }, payload });
+    }
+    const sources = reports.map(({ id, finder, priority }) => ({ finding_id: id, finder, reviewer_priority: priority }));
+    const decisions = confidenceFindingGroups(reports);
+    if (together && decisions.length > 1) {
+      decisions.splice(1);
+      Object.assign(decisions[0], { sources, match_reason: 'Both reads dereference the same missing user before the guard.' });
+    }
+    const adjudications = decisions.map((entry) => ({ ...entry, adjudicated_priority: entry.reviewer_priority,
+      disposition: round === 1 ? 'defer' : 'fix' }));
+    documents.push({ doc: { stage: 'review', round, adjudications } });
+    return reports.map((f) => f.id);
+  };
+  const claim = 'Missing null check before user.name';
+  const [a, b] = addRound(1, [claim, mode === 'automatic' ? claim : mode === 'confirmed'
+    ? 'Reading user.name throws for a null user' : 'Incorrect name encoding'], [], mode !== 'separate');
+  addRound(2, ['Unchanged read'], [b], false);
+  addRound(3, ['Read after fix'], [a], false);
+  // A future decision must never connect otherwise separate earlier claims,
+  // even when its repeat links have already been verified on a prior replay.
+  addRound(4, ['later', 'later'], [a, b], true);
+  const plan = { finders: ['a', 'b'], finder_fallbacks: [] };
+  const rounds = assembleLogicalRounds('review', passes, documents, plan, {});
+  applyVerification(rounds, []);
+  assert.ok(rounds[3].findings.every((f) => f.fingerprintStatus === 'verified'));
+  applyVerification(rounds, [{ round: 2, path: 'x', added_lines: [1], deleted_lines: [1] }]);
+  assert.equal(rounds[1].findings[0].fingerprintStatus, 'verified');
+  const currentRound = rounds[2];
+  assert.equal(currentRound.findings[0].verifiedFingerprint, mode === 'separate' ? 'new' : `repeat-of:${a}`);
+  assert.equal(evalPredicate('repeat_after_fix', {}, { currentRound }), mode !== 'separate');
+  if (mode === 'confirmed') {
+    assert.throws(() => assembleLogicalRounds('review', passes, documents, { ...plan, finders: ['a'] }, {}), /sources.*accepted/);
+    delete documents[0].doc.adjudications[0].match_reason;
+    assert.throws(() => assembleLogicalRounds('review', passes, documents, plan, {}), /sources.*accepted/);
+  }
+}
+for (const stage of ['challenge', 'review']) {
+  const [own, first, second] = doc.stage[stage].finders;
+  const policy = structuredClone(doc);
+  const backup = `backup-${stage}`;
+  policy.stage[stage].finder_fallbacks = [backup];
+  const resolve = (available) => resolvePolicy(policy, {
+    acceptSchemaV3: true, rigor: 'deep', finderEvidence: {
+      implementer_family: 'gpt', available: { 'codex-verification': 'gpt', 'codex-adversarial': 'gpt', [backup]: 'other', ...available },
+    },
+  });
+  const full = resolve({ [first]: 'gemini', [second]: 'claude' });
+  const plan = confidenceFinderPlan(full, stage);
+  assert.deepEqual(plan.finders, [first, second]);
+  assert.deepEqual(plan.finder_fallbacks, [backup]);
+  const pass = (finder) => ({ envelope: { head }, payload: { stage, round: 1, finder, findings: [] } });
+  const failure = (slot) => ({ stage, round: 1, slot, head, reason: 'finder_unavailable' });
+  const verdict = (slots, failed, selected = plan) => {
+    const rounds = assembleLogicalRounds(stage, slots.map(pass), [], selected, { slot_failures: failed.map(failure) });
+    return computeVerdict({ stage, rounds, convergence, cap: stageRounds(full)[stage],
+      minRounds: 1, currentHead: head, ancestryOpts: {} });
+  };
+  const both = verdict([second, first], []);
+  assert.equal(both.rounds_counted, 1);
+  assert.equal(both.shortfalls, undefined);
+  const substitute = pass(backup);
+  Object.assign(substitute.payload, { slot: first, substitutes_for: first });
+  const [replaced] = assembleLogicalRounds(stage, [pass(second), substitute], [], plan, {});
+  assert.equal(replaced.status, 'complete');
+  assert.deepEqual(replaced.substitutions, [{ slot: first, ran: backup, round: 1 }]);
+  assert.equal(replaced.shortfall, undefined);
+  assert.throws(() => verdict([first, second, backup], []), /outside the resolved/);
+  const unauthorized = pass(own);
+  Object.assign(unauthorized.payload, { slot: first, substitutes_for: first });
+  assert.throws(() => assembleLogicalRounds(stage, [pass(second), unauthorized], [], plan, {}), /still pending/);
+  const narrow = resolve({});
+  assert.deepEqual(confidenceFinderPlan(narrow, stage).finders, [own]);
+  const one = verdict([own], [], confidenceFinderPlan(narrow, stage));
+  assert.equal(one.rounds_counted, 1);
+  assert.deepEqual(one.shortfalls[0].completed, [own]);
+  assert.equal(one.shortfalls[0].requested, 2);
+  assert.throws(() => confidenceFinderPlan({ ...narrow, exceptions: [] }, stage), /undisclosed/);
+  const partial = verdict([second], [first]);
+  assert.deepEqual([partial.action, partial.rounds_counted], ['advance', 1]);
+  assert.deepEqual(partial.shortfalls, [{ code: 'finder-shortfall', stage, round: 1, requested: 2,
+    selected: [first, second], completed: [second], unavailable: [first] }]);
+  for (const stopped of [verdict([], [first, second]), verdict([second], [first], { ...plan, on_shortfall: 'refuse' })]) {
+    assert.deepEqual([stopped.reason, stopped.action, stopped.rounds_counted], ['finder_unavailable', 'escalate', 0]);
+  }
+  assert.throws(() => verdict([first], []), /still pending/);
+  assert.throws(() => verdict([], [first]), /still pending/);
+  assert.throws(() => verdict([first, second], [own]), /outside the resolved/);
+  assert.throws(() => assembleLogicalRounds(stage, [pass(first)], [], plan, {
+    slot_failures: [{ ...failure(second), head: undefined }],
+  }), /omits it/);
+  assert.throws(() => verdict([first, second, own], []), /outside the resolved/);
+  assert.throws(() => verdict([first, second], [first]), /contradict/);
+  assert.throws(() => assembleLogicalRounds(stage, [pass(first)], [], plan, {
+    slot_failures: [{ ...failure(second), head: 'b'.repeat(40) }],
+  }), /different head/);
+  const pending = resolvePolicy(doc, { acceptSchemaV3: true, rigor: 'deep' });
+  assert.throws(() => confidenceFinderPlan(pending, stage), /missing or invalid/);
+}
+NODE
+
 echo "== repeat fingerprint evidence =="
 node --input-type=module <<'NODE'
 import assert from "node:assert/strict";

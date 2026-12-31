@@ -151,7 +151,7 @@
 // violation (one per line) otherwise. A usage error (bad kind, missing
 // file, a paired flag given alone, or a --receipt-required flag missing)
 // exits 2.
-import { isRunStage, isAllowedStageEdge } from './dev-flow-exit.mjs'
+import { adjudicationSources, hasExplicitGrouping, mismatchedGroup, representativeSource, isRunStage, isAllowedStageEdge } from './dev-flow-exit.mjs'
 import { pathMatches } from './lib/fence-match.mjs'
 import { SESSION_LIMITS } from './devflow-policy.mjs'
 import { sourcedLimits, planGraph, issueKey, itemRepository, repository } from './run-record.mjs'
@@ -1697,11 +1697,21 @@ function checkAdjudicationEntries(document, errors) {
   const seen = new Set()
   const isIntegration = document.stage === 'integration'
   for (const entry of document.adjudications) {
-    if (typeof entry.finding_id === 'string') {
-      if (seen.has(entry.finding_id)) {
-        errors.push(`$adjudication.adjudications: duplicate finding_id ${entry.finding_id}`)
+    if (entry.sources) {
+      const representative = representativeSource(entry.sources)
+      if (entry.finding_id !== representative.finding_id || entry.reviewer_priority !== representative.reviewer_priority) {
+        errors.push(`$adjudication.adjudications: ${entry.finding_id} must identify the strongest source and copy its priority`)
       }
-      seen.add(entry.finding_id)
+      if (new Set(entry.sources.map((source) => source.finder)).size !== entry.sources.length) {
+        errors.push(`$adjudication.adjudications: ${entry.finding_id} repeats a source finder`)
+      }
+    }
+    for (const { finding_id: id, finder } of adjudicationSources(entry)) {
+      if (finder !== undefined && parseFindingId(id)?.finder !== finder) {
+        errors.push(`$adjudication.adjudications: ${id} finder segment disagrees with source ${finder}`)
+      }
+      if (seen.has(id)) errors.push(`$adjudication.adjudications: duplicate finding_id ${id}`)
+      seen.add(id)
     }
     // Every adjudication explains itself (the schema's own required-field
     // description for `reason`) and cites evidence — minLength:1 alone
@@ -1859,7 +1869,7 @@ function checkAdjudicationEntries(document, errors) {
 // they must equal the document's own stage/round without any external
 // context at all.
 function checkAdjudicationIdAttribution(document, errors) {
-  for (const entry of document.adjudications ?? []) {
+  for (const entry of document.adjudications.flatMap(adjudicationSources)) {
     if (typeof entry.finding_id !== 'string') continue
     const parsed = parseFindingId(entry.finding_id)
     if (!parsed) continue
@@ -1882,7 +1892,7 @@ function checkAdjudicationIdAttribution(document, errors) {
 // earlier round (--known-adjudicated) is a collision here too.
 function checkAdjudicationUniqueAcrossRun(document, options, errors) {
   if (!Array.isArray(options.knownAdjudicated)) return
-  for (const entry of document.adjudications ?? []) {
+  for (const entry of document.adjudications.flatMap(adjudicationSources)) {
     if (typeof entry.finding_id === 'string' && options.knownAdjudicated.includes(entry.finding_id)) {
       errors.push(
         `$adjudication.adjudications[finding_id=${entry.finding_id}]: already adjudicated in an earlier round document of this run`
@@ -2015,11 +2025,11 @@ function checkAdjudicationAgainstPass(document, passes, options, errors) {
   const passFindings = new Map()
   for (const { data } of passes) {
     for (const finding of data.payload.findings ?? []) {
-      if (typeof finding.id === 'string') passFindings.set(finding.id, finding)
+      if (typeof finding.id === 'string') passFindings.set(finding.id, { ...finding, finder: data.payload.finder })
     }
   }
   const adjudicated = new Set()
-  for (const entry of document.adjudications ?? []) {
+  for (const entry of document.adjudications.flatMap(adjudicationSources)) {
     if (typeof entry.finding_id !== 'string') continue
     adjudicated.add(entry.finding_id)
     const finding = passFindings.get(entry.finding_id)
@@ -2039,6 +2049,13 @@ function checkAdjudicationAgainstPass(document, passes, options, errors) {
     if (!adjudicated.has(id)) {
       errors.push(`$adjudication.adjudications: pass finding ${id} has no adjudication entry`)
     }
+  }
+
+  // New receipts must explain departures from the suggestions. Retained
+  // plain decisions may predate grouping and have no match rationale.
+  if (!isIntegration && (options.receipt || hasExplicitGrouping(document.adjudications))) {
+    const mismatch = mismatchedGroup(document.adjudications, passFindings.values())
+    if (mismatch) errors.push(`$adjudication.adjudications: sources of ${mismatch.finding_id} do not match the round's findings by location and substance. Supply match_reason on every decision that changes suggested membership, including separated singletons. Combine only distinct finders at the same path and line.`)
   }
 
   const { run: referenceRun, payload: referencePayload } = reference.data
@@ -3692,7 +3709,7 @@ function checkAdjudicationRunIdMatchesRun(document, adjudications, errors) {
 function checkAdjudicationsUnionUnique(adjudications, errors) {
   const seenAt = new Map()
   for (const { file, data } of adjudications) {
-    for (const entry of data.adjudications ?? []) {
+    for (const entry of data.adjudications.flatMap(adjudicationSources)) {
       if (typeof entry.finding_id !== 'string') continue
       if (seenAt.has(entry.finding_id)) {
         errors.push(

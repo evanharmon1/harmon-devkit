@@ -39,7 +39,7 @@ orchestrator's opening announcement reads the `statement` of `status --json`.
 - **Reserved.** Runners that share one directory each take a slot in it before
   their gate starts, so two gates are never admitted into the same room. The
   mode is reserved only when the operator named the directory in
-  `DEVFLOW_GATE_DIR` and the directory works.
+  `DEVFLOW_GATE_DIR` or the machine file and the directory works.
 - **Best effort.** Without a named directory the runner cannot know what other
   containers are doing. It still takes a slot in a directory of its own user
   (`~/.local/state/dev-flow/gates`), so clones inside one container queue
@@ -50,10 +50,61 @@ orchestrator's opening announcement reads the `statement` of `status --json`.
 A named directory that cannot be used never counts as reserved: the mode is
 best effort and the runner says why.
 
+## Optional machine file
+
+To share settings across checkouts, put **`~/.config/dev-flow/machine.toml`**
+in the runner user's home directory on each host or container. The runner
+never searches the checkout. Without the file, detection and defaults stay
+the same. Every key is optional. Use one assignment per line.
+
+```toml
+gate_dir = "/var/lib/dev-flow-gates"
+cores = 4
+memory_mb = 8192
+keep_free = 0.25
+cost_runs = 5
+```
+
+- `gate_dir` names an absolute path to the existing shared directory.
+  The mount and lock checks below still apply.
+- `cores` and `memory_mb` are positive integer limits on slot capacity.
+  `cores` also caps each gate's `TASK_CONCURRENCY` and `DEVFLOW_GATE_WORKERS`.
+  Memory is in MiB after the free share is set aside. These limits can
+  only lower detected capacity. They leave live load and memory checks,
+  missing readings, control group limits and slate ceilings in force.
+- `keep_free` sets the share of detected memory to keep free, from 0 up
+  to but excluding 1 (default 0.25).
+- `cost_runs` sets the number of green runs required to lower the memory
+  estimate, an integer from 1 to 32 (default 5).
+
+`DEVFLOW_GATE_DIR`, `DEVFLOW_GATE_KEEP_FREE` and `DEVFLOW_GATE_COST_RUNS`
+override their respective file values. A smaller positive `TASK_CONCURRENCY`
+still limits workers. Use the same effective directory for all lanes.
+
+**During rollout, keep `DEVFLOW_GATE_DIR` set to the shared directory**
+until every participating runner supports the file. This includes the
+merge-base copy used by the round-push broker. Older copies would otherwise
+use a private directory and miss slots counted toward the slate ceiling.
+Wait until all copies support the file before relying on `cores` to limit
+workers. Older copies ignore that cap and share the same cost history.
+
+`run` and machine `status` read the file once per invocation and validate
+even overridden keys. An unknown, repeated or invalid setting stops the
+command with exit 125 and identifies the key and line. An unreadable file
+also stops the command. The home path must be absolute. A file symlink
+must resolve to a regular file, and links at `.config` or `dev-flow` must
+resolve to directories.
+Use `status --json` to check `directory.path` and
+`machine.capacity` before starting a gate.
+
+Tests that set `DEVFLOW_GATE_PROBE_ROOT` read `.config/dev-flow/machine.toml`
+under that simulated root alongside `proc` and `sys`. They never fall back
+to the caller's machine file.
+
 ## Mounting a shared directory
 
 A host that runs orchestrations in more than one container should mount one shared directory
-into each of them and name it in `DEVFLOW_GATE_DIR`. For a devcontainer:
+into each of them and name it in the machine file or `DEVFLOW_GATE_DIR`. For a devcontainer:
 
 ```jsonc
 "mounts": ["source=/srv/dev-flow-gates,target=/var/lib/dev-flow-gates,type=bind"],
@@ -205,7 +256,9 @@ rereading history while waiting.
 
 At admission the runner sets `TASK_CONCURRENCY` and `DEVFLOW_GATE_WORKERS`
 for the gate and its children. Both get the smallest of the class's cores,
-the machine's known cores and the caller's positive whole `TASK_CONCURRENCY`.
+the machine's known cores, the configured `cores` limit and the caller's
+positive whole `TASK_CONCURRENCY`. If CPU detection fails, the configured
+limit still applies to workers and slot capacity remains unknown.
 An empty, zero or malformed value adds no limit. A caller can request serial
 execution with `TASK_CONCURRENCY=1`. The runner does not read `.taskrc.yml`,
 so set `TASK_CONCURRENCY` to preserve a lower limit from that file inside a gate.
@@ -239,7 +292,9 @@ from waited child ticks. Cores follow the class because averages hide bursts.
 Only outer gates without extra arguments that finish on their own with two or more
 samples contribute. Stopped or unknown runs do not. If the caller reduced the
 worker count below what the class and machine allow, the runner prints the
-measurement but leaves it out of history. Earlier peaks, including those from
+measurement but leaves it out of history. The same applies whenever the
+machine file sets `cores` below the class count, so a runner without the
+cap cannot lower its reservation based on those peaks. Earlier peaks, including those from
 uncapped runs, stay in the same window. Each saved run gets a private JSON file.
 Only the newest 32 remain, so even a red run can displace a peak. Damaged files are
 ignored. Without readable process data or usable history the class estimates apply.
@@ -531,10 +586,9 @@ later broker push, of that very commit too, runs the lighter gate.
   taken.
 - **A ceiling spans containers only in reserved mode.** Lanes of one slate in
   different containers see each other's slots only in a shared directory.
-- **A ceiling spans one slot directory.** Two lanes in one container, one
-  started with `DEVFLOW_GATE_DIR` and one without, take their slots in two
-  directories and do not see each other. Start every lane of a slate the same
-  way.
+- **A ceiling spans one slot directory.** Two lanes using different
+  effective directories do not see each other, even in one container.
+  Start every lane of a slate the same way.
 - **A counted gate does not start inside another gate.** A nested gate takes
   no slot, so its slate could not count it; the runner refuses it with 125. A
   gate without `--record` nests as before.

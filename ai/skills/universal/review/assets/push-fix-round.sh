@@ -12,6 +12,9 @@ Usage: push-fix-round.sh --run-id ID --active-state FILE --generation N
 
 Run from the clean, committed feature worktree. --against is the owner's
 trusted target branch ref. Scratch must resolve outside that worktree.
+When the merge base has .skills-sync.yaml, yq reads its top-level dest
+for the broker, reader and gate runner. Without a manifest the source
+and historical install locations are supported.
 The broker starts the full gate through the merge base's gate runner and
 counts it for the issue of the run, under the limits of the run's record,
 which this command passes by itself. --fix-test names a Taskfile target that
@@ -87,10 +90,49 @@ git archive --format=tar "$base" >"$work/base.tar"
 mkdir "$work/closure"
 tar -xf "$work/base.tar" -C "$work/closure"
 closure="$work/closure"
+# Read the manifest from the same commit as the archive. Neither a branch
+# edit nor an export-ignore attribute can hide a configured destination.
+# Match the manifest-free order in dev-flow-support's CLOSURE_READER_PATHS.
+skills_roots=(ai/skills/universal .claude/skills .agents/skills)
+manifest_entry="$(git ls-tree "$base" -- .skills-sync.yaml)" ||
+    fail 'cannot inspect the merge base skills manifest'
+if [ -n "$manifest_entry" ]; then
+    case "$manifest_entry" in
+    100644\ blob\ * | 100755\ blob\ *) ;;
+    *) fail 'merge base .skills-sync.yaml must be a regular file' ;;
+    esac
+    # Validate before shell command substitution can strip a trailing
+    # newline. Normalize dot and empty components like sync-skills.sh.
+    git cat-file blob "$base:.skills-sync.yaml" |
+        yq -o=json 'to_entries | .[] | select(.key == "dest") | .value' - >"$work/dest.json" ||
+        fail 'could not parse the merge base .skills-sync.yaml with Mike Farah yq v4'
+    dest="$(jq -ers '
+        select(length == 1) | .[0] | strings
+        | select((startswith("/") or test("[[:cntrl:]]")) | not)
+        | split("/") | map(select(. != "" and . != "."))
+        | select(length > 0 and index("..") == null) | join("/")
+    ' "$work/dest.json")" || fail 'merge base .skills-sync.yaml needs one safe repository-relative dest'
+    # Either the installation or the review skill itself may be linked.
+    # Bind all three assets to the broker's tracked sibling layout.
+    review_dir="$(CDPATH= cd -P -- "$closure/$dest/review/assets" 2>/dev/null && pwd -P)" ||
+        fail 'merge base lacks review/assets/round-push.sh at the configured destination'
+    case "$review_dir" in
+    "$closure"/*/review/assets)
+        dest=${review_dir#"$closure"/}
+        skills_roots=("${dest%/review/assets}")
+        ;;
+    *) fail 'configured review/assets resolves outside the archived skills layout' ;;
+    esac
+fi
 find_asset() {
-    local path
-    for path in "ai/skills/universal/$1" ".agents/skills/$1" ".claude/skills/$1"; do
-        if [ -f "$closure/$path" ] && [ ! -L "$closure/$path" ]; then
+    local path skills
+    for skills in "${skills_roots[@]}"; do
+        path="$skills/$1"
+        # Require the exact base blob even for the broker, which runs
+        # before it can verify any inputs. Git never follows parent links.
+        if git cat-file -e "$base:$path" 2>/dev/null &&
+            [ -f "$closure/$path" ] && [ ! -L "$closure/$path" ] &&
+            git cat-file blob "$base:$path" | cmp -s - "$closure/$path"; then
             printf '%s\n' "$closure/$path"
             return 0
         fi

@@ -1855,6 +1855,46 @@ for (const [key, value] of [["challenge_finders", 0], ["review_finders", 1.5], [
 assert.throws(() => resolve((d) => { d.breadth.on_shortfall = "skip"; }), /on_shortfall/);
 assert.throws(() => resolve((d) => { d.stage.challenge.finders = []; }), /stage.challenge.*finder unavailable/);
 console.log("  ✓ v3 warns across levels, selects from the governing policy and explains lane-only sub-agent limits");
+// Runtime substitutes keep policy order, independent of primary family ranking.
+{
+  const policy = copy(v3, (d) => {
+    d.stage.challenge = { finders: ["codex-adversarial"], finder_fallbacks: ["backup-z", "offline", "backup-a"] };
+    d.stage.review = { finders: ["codex-verification"], finder_fallbacks: ["backup-r"] };
+  });
+  const registryDoc = { finders: [
+    ...["codex-adversarial", "backup-z", "offline", "backup-a"].map((slug) => ({ slug, kind: "cli", role: "challenger" })),
+    ...["codex-verification", "backup-r"].map((slug) => ({ slug, kind: "cli", role: "reviewer" })),
+  ] };
+  const options = { ...V3, registryDoc, breadth: "deep", finderEvidence: {
+    ...finderEvidence, available: { ...finderEvidence.available, "backup-z": "gpt", "backup-a": "claude", "backup-r": "gemini" },
+  } };
+  const projected = resolvePolicy(policy, options);
+  assert.deepEqual(projected.cross_validation.errors, []);
+  assert.deepEqual(projected.stages.challenge.finder_fallbacks, ["backup-z", "backup-a"]);
+  assert.deepEqual(projected.stages.review.finder_fallbacks, ["backup-r"]);
+  const repeated = copy(policy, (d) => {
+    d.stage.challenge.finder_fallbacks = ["codex-adversarial", "backup-z", "offline", "backup-a", "backup-z"];
+    d.stage.review.finder_fallbacks = ["backup-r", "codex-verification", "backup-r"];
+  });
+  const unique = resolvePolicy(repeated, options);
+  assert.deepEqual(unique.stages, projected.stages);
+  assert.deepEqual(unique.run.breadth, projected.run.breadth);
+  assert.deepEqual(projected.run.breadth.challenge_selected.value, ["codex-adversarial"]);
+  assert.deepEqual(projected.run.breadth.review_selected.value, ["codex-verification"]);
+  assert.deepEqual(projected.exceptions.filter((e) => e.code === "finder-shortfall").map((e) => e.stage), ["challenge", "review"]);
+  const candidate = copy(policy, (d) => { d.stage.challenge.finder_fallbacks.reverse(); });
+  const governed = resolvePolicy(candidate, { ...options, mergeBaseDoc: policy, mergeBaseRegistryDoc: registryDoc });
+  assert.deepEqual(governed.stages.challenge.finder_fallbacks, ["backup-z", "backup-a"]);
+  const wrongRole = copy(policy, (d) => { d.stage.challenge.finder_fallbacks.push("backup-r"); });
+  const rejected = resolvePolicy(wrongRole, options);
+  assert.match(rejected.cross_validation.errors.join(), /backup-r.*cannot run here/);
+  assert.deepEqual(rejected.stages.challenge.finder_fallbacks, ["backup-z", "backup-a"]);
+  assert.deepEqual(rejected.stages.review.finder_fallbacks, ["backup-r"]);
+  const pending = resolvePolicy(policy, V3);
+  assert.equal(pending.stages?.challenge, undefined);
+  assert.throws(() => requireStageResolution(pending), /stage cannot operate.*#2263/);
+  console.log("  ✓ v3 keeps eligible runtime fallbacks in governing order without filling primary slots");
+}
 // A label the profile replaces is warned about, never silently dropped.
 const labelled = resolve(undefined, { profile: "fleet", rigor: "deep", rigorSource: "label" });
 assert.deepEqual([labelled.run.rigor.value, labelled.run.rigor.source], ["standard", "profile"]);

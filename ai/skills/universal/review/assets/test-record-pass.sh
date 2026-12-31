@@ -156,6 +156,86 @@ multiRecord.finder_selection = multiPolicy.finder_selection;
 put(join(dir,'run.json'),multiRecord);
 const multiRun = join(tmp,'multi-run'); cpSync(dir,multiRun,{recursive:true});
 const multiArgs = [...argv.filter((a,i)=>a !== '--adjudication' && argv[i-1] !== '--adjudication'),...addFinder];
+// #2300: real receipts, schema, verification, adjudication and computed exit.
+// A second issue on the same line is separate even though both finders also
+// agree on the first issue. Record the lower priority first.
+{
+  const primary = multiPolicy.stages.challenge.finders[0];
+  const plan = JSON.parse(sh('bash',[recorder,'--plan','challenge','--policy',join(dir,'policy.json')]));
+  assert.deepEqual(plan.finders,[primary,secondSlot]);
+  const finding = (finder,n,evidence,priority = 'P2') => ({
+    id: `challenge-r1-${finder}-${n}`, path: 'change.txt', line: 1, class: 'correctness',
+    provenance: 'original', fingerprint: 'new', priority, recommended_disposition: 'fix', evidence,
+  });
+  const a = finding(primary,1,'first defect'), b = finding(secondSlot,1,'P1 first defect','P1');
+  const c = finding(secondSlot,2,'second defect');
+  put(passFile,envelope('challenge',[a]));
+  assert.equal(invoke(multiArgs).status,24);
+  const other = envelope('challenge',[b,c]);
+  Object.assign(other.payload,{ finder: secondSlot, slot: secondSlot, counts: {P0:0,P1:1,P2:1,P3:0} });
+  put(passFile,other);
+  const ready = invoke(multiArgs);
+  assert.equal(ready.status,23,ready.stdout+ready.stderr);
+  const verified = read(join(dir,'verification.challenge.json'));
+  const groups = verified.adjudication_groups;
+  assert.deepEqual(groups,[
+    {finding_id:b.id,reviewer_priority:'P1',sources:[
+      {finding_id:a.id,finder:primary,reviewer_priority:'P2'},
+      {finding_id:b.id,finder:secondSlot,reviewer_priority:'P1'},
+    ]},
+    {finding_id:c.id,reviewer_priority:'P2'},
+  ]);
+  assert.equal(verified.verified_findings.length,3);
+  const decision = adjudication('challenge',[b,c]);
+  Object.assign(decision.adjudications[0],groups[0],{disposition:'fix'});
+  put(adjFile,decision);
+  const finish = invoke([...multiArgs,'--adjudication',adjFile]);
+  assert.equal(finish.status,0,finish.stdout+finish.stderr);
+  const verdict = JSON.parse(finish.stdout);
+  assert.equal(verdict.rounds_counted,1);
+  assert.deepEqual(verdict.split_candidate.finding_ids,[b.id]);
+  assert.deepEqual(read(join(dir,'adjudications/challenge-r1.json')),decision);
+  assert.equal(read(join(dir,'run.json')).receipts.filter((r)=>r.kind==='pass').length,2);
+  const beforeReplay = hash(join(dir,'passes'));
+  assert.equal(invoke([...multiArgs,'--adjudication',adjFile]).status,0);
+  assert.equal(hash(join(dir,'passes')),beforeReplay);
+  rmSync(dir,{recursive:true}); cpSync(multiRun,dir,{recursive:true});
+  console.log('PASS: two immutable receipts yield one shared decision plus a distinct defect on the same line');
+
+  // Two attacks quote the exact same call but require independent remedies.
+  const timeout = finding(primary,1,'await client.send(request)');
+  const retry = finding(secondSlot,1,timeout.evidence,'P1');
+  const attack = (finder,report,description) => {
+    const pass = envelope('challenge',[report]);
+    Object.assign(pass.payload,{finder,slot:finder,counts:{P0:0,P1:0,P2:0,P3:0,[report.priority]:1},
+      attack_scenarios:[{id:'attack-1',description,outcome:'surfaced-finding',finding_id:report.id}]});
+    put(passFile,pass);
+    return invoke(multiArgs);
+  };
+  assert.equal(attack(primary,timeout,'The server never responds and the request has no deadline.').status,24);
+  const proposed = attack(secondSlot,retry,'A lost acknowledgement retries the same write twice.');
+  assert.equal(proposed.status,23,proposed.stderr);
+  assert.deepEqual(read(join(dir,'verification.challenge.json')).adjudication_groups,[groups[0]]);
+  const originalPasses = hash(join(dir,'passes'));
+  const separate = adjudication('challenge',[timeout,retry]);
+  Object.assign(separate.adjudications[1],{disposition:'fix',reason:'Prevent duplicate writes.',
+    match_reason:'The retry repeats a committed write after a lost acknowledgement.'});
+  put(adjFile,separate);
+  const submit = () => invoke([...multiArgs,'--adjudication',adjFile]);
+  refused('each separation needs its own rationale',submit);
+  Object.assign(separate.adjudications[0],{reason:'Track the timeout independently.',
+    match_reason:'An unresponsive server can hang a single attempt even with retries disabled.'});
+  put(adjFile,separate);
+  const separated = submit();
+  assert.equal(separated.status,0,separated.stdout+separated.stderr);
+  assert.deepEqual(JSON.parse(separated.stdout).split_candidate.finding_ids,[retry.id]);
+  assert.deepEqual(read(join(dir,'adjudications/challenge-r1.json')),separate);
+  assert.equal(submit().status,0);
+  assert.equal(hash(join(dir,'passes')),originalPasses);
+  rmSync(dir,{recursive:true}); cpSync(multiRun,dir,{recursive:true});
+  put(passFile,envelope('challenge')); put(adjFile,adjudication('challenge'));
+  console.log('PASS: distinct attack scenarios on identical evidence retain separate decisions and immutable passes');
+}
 const priorVerdict = '{"stage":"prior","reason":"retain byte for byte"}\n';
 writeFileSync(join(dir,'verdict.json'),priorVerdict);
 const awaiting = invoke(multiArgs);
@@ -667,6 +747,9 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
         return r.stdout;
       }
     }
+    return writeUnverifiedEngine(destFile);
+  };
+  const writeUnverifiedEngine = (destFile) => {
     const shim = Buffer.from(
       `#!/usr/bin/env node\nimport { spawnSync } from 'node:child_process';\nimport { dirname, join } from 'node:path';\nimport { fileURLToPath } from 'node:url';\nimport { readFileSync } from 'node:fs';\nconst here = dirname(fileURLToPath(import.meta.url));\nconst r = spawnSync(process.execPath, [join(here, 'dev-flow-exit.mjs'), ...process.argv.slice(2)], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });\nif (r.stderr) process.stderr.write(r.stderr);\nif ([0, 20, 21, 22, 25].includes(r.status) && process.argv.includes('--json') && process.argv.includes('--history')) {\n  const doc = JSON.parse(r.stdout), hist = JSON.parse(readFileSync(process.argv[process.argv.indexOf('--history') + 1], 'utf8')), runDir = process.argv[process.argv.indexOf('--run') + 1];\n  const run = JSON.parse(readFileSync(join(runDir, 'run.json'), 'utf8')), byId = new Map();\n  for (const rc of (run.receipts || []).filter((e) => e.kind === 'pass')) { const p = JSON.parse(readFileSync(join(runDir, 'passes', rc.file + '.json'), 'utf8')); for (const f of p.payload?.findings || []) byId.set(f.id, { ...f, round: p.payload.round }); }\n  const mark = (e) => { const f = byId.get(e.id); if (!f || !Number.isInteger(f.line)) return e; const hit = hist.some((h) => h.round < f.round && h.path === f.path && [...(h.added_lines || []), ...(h.deleted_lines || [])].some((l) => l <= f.line)); return hit ? { ...e, provenance_status: 'unverified', verified_provenance: f.provenance } : e; };\n  if (Array.isArray(doc.verified_findings)) doc.verified_findings = doc.verified_findings.map(mark);\n  if (Array.isArray(doc.rounds)) doc.rounds = doc.rounds.map((rd) => ({ ...rd, findings: (rd.findings || []).map(mark) }));\n  process.stdout.write(JSON.stringify(doc, null, 2) + '\\n');\n} else { process.stdout.write(r.stdout || ''); }\nprocess.exitCode = r.status ?? 1;\n`,
       'utf8',
@@ -676,6 +759,10 @@ console.log('PASS: detached exact-head trusted finder execution, default and pin
   };
   const legacyEnginePath = join(support, 'legacy-dev-flow-exit.mjs');
   loadLegacyEngine(source, legacyEnginePath);
+  // Historical engines predate grouped decisions. Use the same shifted-line
+  // simulation on today's engine for the new multi-source recovery case.
+  const sharedEnginePath = join(support, 'shared-dev-flow-exit.mjs');
+  writeUnverifiedEngine(sharedEnginePath);
 
   // Build an isolated trusted tool repository with a real bare `origin` remote:
   // toolPreWorkerCommit (v0.80.0, lacks recover-retained-round.mjs)
@@ -922,11 +1009,33 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
       const a = [
         '--repo-root', sRepo, '--slate', sSlate, '--session', 'fixture', '--run-id', sRunId,
         '--pass', pf, '--head', reviewedHead, '--policy', policyArg,
-        '--exit-engine', legacyEnginePath, ...extraRec,
+        '--exit-engine', opts.shared ? sharedEnginePath : legacyEnginePath, ...extraRec,
       ];
       if (disp !== null) {
         put(af, { schema: 2, run_id: sRunId, stage: stageName, round: roundNum, reviewed_head: reviewedHead,
           adjudications: findings.map((f) => ({ finding_id: f.id, reviewer_priority: f.priority, adjudicated_priority: f.priority, disposition: typeof disp === 'function' ? disp(f) : disp, reason: 'fixture', evidence: 'fixture', override: null })) });
+        if (opts.shared) {
+          // A second immutable pass agrees, including in the earlier rounds
+          // whose dispositions retained-round recovery uses for repeat checks.
+          const finder = 'copilot-verification'
+          const peer = read(pf), decision = read(af)
+          peer.payload.finder = peer.payload.slot = finder
+          for (const [i, f] of peer.payload.findings.entries()) {
+            const entry = decision.adjudications[i]
+            f.id = f.id.replace(sFinder, finder)
+            if (roundNum === 3) {
+              f.evidence = 'The earlier edit shifted this line beyond the tracked span.'
+              entry.match_reason = 'Both reports trace the shifted issue to the same edit at line 1268.'
+            }
+            entry.sources = [
+              { finding_id: entry.finding_id, finder: sFinder, reviewer_priority: f.priority },
+              { finding_id: f.id, finder, reviewer_priority: f.priority },
+            ]
+          }
+          put(af, decision)
+          put(pf + '.peer', peer)
+          sw('receipt', '--pass', pf + '.peer')
+        }
         a.push('--adjudication', af);
       }
       return spawnSync('bash', [recorder, ...a], { cwd: sRepo, env: { ...env, RUN_RECORD_OWNER_TOKEN: sToken }, encoding: 'utf8' });
@@ -959,6 +1068,28 @@ time.sleep(120)\`, String(process.pid), pids], { stdio: 'ignore' }).unref();
     '--stage', stageArg, '--round', String(roundArg), '--head', headArg,
     ...(fid ? ['--finding', fid] : []), ...extraArgs,
   ], { cwd: s.sRepo, env, encoding: 'utf8' });
+
+  {
+    const shared = setup('shared', { shared: true,
+      policyText: reviewOnlyPolicy.replace('finders = ["codex-verification"]', 'finders = ["codex-verification", "copilot-verification"]') })
+    const finding = { id: `review-r3-${shared.sFinder}-1`, path: 'target.mjs', line: 1268, class: 'hardening',
+      provenance: 'original', fingerprint: 'new', priority: 'P2', recommended_disposition: 'defer', evidence: 'shared shifted issue' }
+    const recorded = shared.rec(3, shared.h3, [finding], 'defer')
+    assert.equal(recorded.status, 0, recorded.stderr)
+    const proof = runProver(shared)
+    assert.equal(proof.status, 0, proof.stderr)
+    const recovered = JSON.parse(proof.stdout)
+    assert.deepEqual(recovered.projection.findingAttributions.map((f) => f.id).sort(),
+      [finding.id, 'review-r3-copilot-verification-1'])
+    const rationale = recovered.projection.adjudication.adjudications[0].match_reason
+    assert.match(rationale, /same edit at line 1268/)
+    const redacted = runProver(shared, null, shared.h3, ['--redact-narrative'])
+    assert.equal(redacted.status, 0, redacted.stderr)
+    assert.equal(JSON.parse(redacted.stdout).projection.adjudication.adjudications[0].match_reason, '[REDACTED]')
+    assert.ok(!redacted.stdout.includes(rationale))
+    assert.equal(read(join(shared.sDir, 'adjudications/review-r3.json')).adjudications[0].match_reason, rationale)
+    console.log('PASS: retained recovery verifies both findings behind a shared decision')
+  }
 
   // 1. Trust model + Invariants 1, 2, 9, 10, 11, 12.
   const ok = setup('ok');

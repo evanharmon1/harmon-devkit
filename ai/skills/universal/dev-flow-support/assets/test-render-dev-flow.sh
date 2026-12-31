@@ -624,6 +624,119 @@ assert_contains "$(cat "${golden_dir}/adjudication-record.txt")" '| correctness 
 assert_contains "$(cat "${golden_dir}/adjudication-record.txt")" '| hardening |'
 assert_contains "$(cat "${golden_dir}/adjudication-record.txt")" '| n/a |'
 
+echo "==> shared findings render once with both source IDs and the priorities each reported"
+grouped="$test_tmp/grouped"
+cp -r "$record_dir" "$grouped"
+node - "$grouped" <<'JS'
+const fs = require('node:fs')
+const root = process.argv[2]
+const verdict = require(root + '/verdict.json')
+verdict.stage = 'challenge'
+verdict.shortfalls = [{ code: 'finder-shortfall', stage: 'challenge', round: 1, requested: 3,
+  selected: ['codex-cli', 'other', 'missing'], completed: ['codex-cli', 'other'], unavailable: ['missing'] }]
+fs.writeFileSync(root + '/verdict.json', JSON.stringify(verdict))
+const pass = require(root + '/passes/challenge-r1-codex-cli.json')
+const path = root + '/adjudications/challenge-r1.json'
+const doc = require(path)
+const entry = doc.adjudications[0]
+const id = 'challenge-r1-other-1'
+entry.sources = [
+  { finding_id: entry.finding_id, finder: 'codex-cli', reviewer_priority: 'P1' },
+  { finding_id: id, finder: 'other', reviewer_priority: 'P2' },
+]
+const { payload } = pass
+payload.finder = 'other'
+payload.findings = [{ ...payload.findings[0], id, priority: 'P2' }]
+payload.counts.P1 = 0
+payload.attack_scenarios = [{ ...payload.attack_scenarios[0], finding_id: id }]
+fs.writeFileSync(root + '/passes/challenge-r1-other.json', JSON.stringify(pass))
+fs.writeFileSync(path, JSON.stringify(doc))
+JS
+run adjudication-record --record "$grouped"
+assert_rc 0
+assert_contains "$out" 'Finder shortfall — 2 of 3 completed (codex-cli, other).'
+assert_contains "$out" '| challenge-r1-codex-cli-1, challenge-r1-other-1 | P1, P2 | P1 |'
+[[ "$out" != *'| challenge-r1-other-1 |'* ]] || fail 'duplicate adjudication row'
+echo "==> separated findings render with independent explanations and require complete round evidence"
+separated="$test_tmp/separated"
+cp -r "$grouped" "$separated"
+jq '.adjudications[0] |= (del(.sources) | .match_reason = "Concurrent calls race before reservation.") |
+    .adjudications += [{finding_id:"challenge-r1-other-1", reviewer_priority:"P2", adjudicated_priority:"P2",
+        disposition:"defer", reason:"Track deadline handling.", evidence:"A stalled call holds the lock.",
+        override:null, match_reason:"A single stalled call holds the lock | no concurrency required."}]' \
+    "$grouped/adjudications/challenge-r1.json" >"$separated/adjudications/challenge-r1.json"
+run adjudication-record --record "$separated"
+assert_rc 0
+assert_contains "$out" '| challenge-r1-codex-cli-1 | P1 | P1 |'
+assert_contains "$out" '| challenge-r1-other-1 | P2 | P2 |'
+assert_contains "$out" '(match rationale — Concurrent calls race before reservation.)'
+assert_contains "$out" '(match rationale — A single stalled call holds the lock \| no concurrency required.)'
+run deferred-findings --record "$separated"
+assert_rc 0
+assert_contains "$out" 'challenge-r1-other-1'
+assert_not_contains "$out" 'challenge-r1-codex-cli-1'
+mv "$separated/adjudications/challenge-r1.json" "$test_tmp/both-reasons.json"
+jq 'del(.adjudications[-1].match_reason)' "$test_tmp/both-reasons.json" >"$separated/adjudications/challenge-r1.json"
+run adjudication-record --record "$separated"
+assert_rc 1
+assert_contains "$err" "sources of challenge-r1-other-1 do not match"
+cp "$test_tmp/both-reasons.json" "$separated/adjudications/challenge-r1.json"
+rm "$separated/passes/challenge-r1-other.json"
+run adjudication-record --record "$separated"
+assert_rc 1
+assert_contains "$err" "sources of challenge-r1-other-1 do not match"
+rm "$separated/passes/challenge-r1-codex-cli.json"
+run adjudication-record --record "$separated"
+assert_rc 0
+assert_contains "$out" '(match rationale — Concurrent calls race before reservation.)'
+echo "==> a confirmed paraphrase keeps both sources and renders the match rationale once"
+paraphrase="$test_tmp/grouped-paraphrase"
+cp -r "$grouped" "$paraphrase"
+jq '.payload.findings[0].evidence = "Concurrent publishes can both reserve the same entry before the API call."' \
+    "$grouped/passes/challenge-r1-other.json" >"$paraphrase/passes/challenge-r1-other.json"
+run adjudication-record --record "$paraphrase"
+assert_rc 1
+assert_contains "$err" "do not match the round's findings"
+jq '.adjudications[0].match_reason = "The two publishers race between reserve | publish."' \
+    "$grouped/adjudications/challenge-r1.json" >"$paraphrase/adjudications/challenge-r1.json"
+run adjudication-record --record "$paraphrase"
+assert_rc 0
+assert_contains "$out" '| challenge-r1-codex-cli-1, challenge-r1-other-1 | P1, P2 | P1 |'
+assert_contains "$out" '(match rationale — The two publishers race between reserve \| publish.)'
+assert_not_contains "$out" '| challenge-r1-other-1 |'
+rm "$paraphrase/passes/challenge-r1-codex-cli.json"
+run adjudication-record --record "$paraphrase"
+assert_rc 1
+assert_contains "$err" "do not match the round's findings"
+echo "==> optional group evidence is scoped to the adjudicated round"
+audit="$test_tmp/grouped-audit"
+cp -r "$grouped" "$audit"
+rm "$audit/passes/challenge-r1-other.json"
+run adjudication-record --record "$audit"
+assert_rc 1
+assert_contains "$err" "do not match the round's findings by location and substance"
+rm "$audit/passes/challenge-r1-codex-cli.json"
+run adjudication-record --record "$audit"
+assert_rc 0
+assert_contains "$out" '| challenge-r1-codex-cli-1, challenge-r1-other-1 | P1, P2 | P1 | n/a |'
+assert_contains "$out" '| review-r1-codex-cli-1 | P1 | P2 (override:'
+# A deferred action still needs its own source pass even with other rounds present.
+jq '.adjudications[0] += {disposition:"defer", adjudicated_priority:"P2", override:{reason:"fixture downgrade"}}' \
+    "$audit/adjudications/challenge-r1.json" >"$test_tmp/optional-defer.json"
+mv "$test_tmp/optional-defer.json" "$audit/adjudications/challenge-r1.json"
+run deferred-findings --record "$audit"
+assert_rc 1
+assert_contains "$err" 'challenge-r1-codex-cli-1: no matching pass supplied'
+other="$grouped/passes/challenge-r1-other.json"
+node -e 'const p=require(process.argv[1]); p.payload.findings[0].priority="P3"; require("fs").writeFileSync(process.argv[1],JSON.stringify(p))' "$other"
+run adjudication-record --record "$grouped"
+assert_rc 1
+assert_contains "$err" "challenge-r1-other-1: its adjudication copies reviewer_priority"
+node -e 'const p=require(process.argv[1]); p.payload.findings[0].line++; require("fs").writeFileSync(process.argv[1],JSON.stringify(p))' "$other"
+run adjudication-record --record "$grouped"
+assert_rc 1
+assert_contains "$err" "do not match the round's findings by location and substance"
+
 echo "==> cross-document consistency: a pass finding with no adjudication is rejected, not silently invisible"
 unadjudicated_pass="${test_tmp}/unadjudicated-pass-finding"
 mkdir -p "$unadjudicated_pass"

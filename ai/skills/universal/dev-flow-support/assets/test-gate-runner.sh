@@ -442,6 +442,138 @@ workers_are() {
     [ "$(<"$STUB_DIR/workers")" = "$(printf '%s\n' "$@")" ] ||
         fail "expected workers for $*, got $(<"$STUB_DIR/workers")"
 }
+# A simulated machine must ignore even valid settings in the caller's HOME.
+fresh
+machine 204800 0 262144 64
+home_settings="$HOME/.config/dev-flow/machine.toml"
+mkdir -p "$(dirname "$home_settings")"
+printf 'keep_free = 0.8\n' >"$home_settings"
+DEVFLOW_GATE_DIR="$gates" expect 0 run verify --wait-max 0
+status_json | jq -e '.machine.keep_free == 0.25' >/dev/null || fail "simulation read HOME"
+pass "simulated gates ignore the caller's memory reservation"
+
+fresh
+settings="$machine_root/.config/dev-flow/machine.toml"
+mkdir -p "$(dirname "$settings")"
+rm "$machine_root/sys/devices/system/cpu/online"
+printf 'cores = 2\n' >"$settings"
+status_json | jq -e '.machine.capacity.cores == null and .directory.path == null' >/dev/null ||
+    fail "a worker cap invented CPU capacity"
+expect 0 run verify --wait-max 0
+TASK_CONCURRENCY=1 expect 0 run verify --wait-max 0
+workers_are "verify 2 2" "verify 1 1"
+rm "$settings"
+pass "missing CPU probes leave slots unknown and preserve both worker limits"
+
+# Exercise ordinary home lookup without depending on real /proc or /sys.
+machine 204800 0 262144 64
+cat >"$tmp/host.mjs" <<'HOST'
+import fs from "node:fs";
+import os from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => read(/^\/(proc|sys)\//.test(file) ? process.env.FIXTURE + file : file, ...args);
+if (process.env.NO_HOME_FIXTURE) os.homedir = () => {
+  throw Object.assign(new Error("uv_os_homedir returned ENOENT"), { code: "ERR_SYSTEM_ERROR", info: { code: "ENOENT" } });
+};
+syncBuiltinESMExports();
+HOST
+host_runner() (
+    cd "$work"
+    DEVFLOW_GATE_DIR="$gates" FIXTURE="$machine_root" bounded "$tmp/out" "$tmp/err" node --import "$tmp/host.mjs" "$runner" "$@"
+)
+host_runner status --json
+jq -e '.machine.keep_free == 0.8' "$tmp/out" >/dev/null || fail "ordinary status ignored HOME"
+NO_HOME_FIXTURE=1 host_runner status --json
+jq -e '.mode == "reserved" and .machine.keep_free == 0.25' "$tmp/out" >/dev/null || fail "reserved status needs HOME"
+NO_HOME_FIXTURE=1 host_runner run verify --wait-max 0
+rm "$home_settings"
+mkdir -p "$work/.config/dev-flow"
+printf 'cores = 1\n' >"$work/.config/dev-flow/machine.toml"
+relative_exit=0
+HOME=. host_runner status || relative_exit=$?
+[ "$relative_exit" -eq 125 ] && said err "absolute" || fail "relative HOME allowed checkout settings"
+rm "$work/.config/dev-flow/machine.toml"
+pass "ordinary hosts read HOME and reserved mode works without a home"
+
+fresh
+machine 30000 0 32768 8
+printf 'cores = 1\n' >"$work/machine.toml"
+baseline="$(status_json)"
+jq -e '.directory.named == false and .machine.capacity == {cores:8,memory_mb:24576}' <<<"$baseline" >/dev/null ||
+    fail "detection without host settings"
+rm "$work/machine.toml"
+cat >"$settings" <<EOF
+gate_dir = "$gates"
+"cores" = 2
+memory_mb = 4096
+keep_free = 0.125
+cost_runs = 3
+EOF
+status_json | jq -e --arg dir "$gates" '.mode == "reserved" and .directory.path == $dir and
+    .machine.keep_mb == 4096 and .machine.capacity == {cores:2,memory_mb:4096}' >/dev/null ||
+    fail "host settings missing from status"
+expect 0 run verify --wait-max 0
+said err "reserved mode in $gates" || fail "run ignored machine directory"
+TASK_CONCURRENCY=1 expect 0 run verify --wait-max 0
+workers_are "verify 2 2" "verify 1 1"
+machine 9000 0 32768 8
+expect 124 run verify --wait-max 0
+said err "gate asks for 8192 MB" || fail "smaller slot budget relaxed live memory check"
+mkdir "$tmp/other-gates"
+DEVFLOW_GATE_DIR="$tmp/other-gates" DEVFLOW_GATE_KEEP_FREE=0.5 status_json |
+    jq -e --arg dir "$tmp/other-gates" '.directory.path == $dir and .machine.keep_free == 0.5' >/dev/null ||
+    fail "environment did not override machine file"
+printf 'cores = 32\nmemory_mb = 65536\n' >"$settings"
+printf '100000 100000\n' >"$machine_root/sys/fs/cgroup/cpu.max"
+status_json | jq -e '.machine.capacity == {cores:1,memory_mb:24576}' >/dev/null ||
+    fail "machine file raised detected limits"
+pass "host settings apply to status and run within detected and operator limits"
+
+fresh
+for bad in 'cores = 0' 'cores = 1.5' 'cores =' 'memory_mb = "4"' 'keep_free = 1' 'cost_runs = 33' 'gate_dir = "relative"' 'max_concurrent_full_gates = 9' $'cores = 1\ncores = 2'; do
+    printf '%s\n' "$bad" >"$settings"
+    expect 125 status --json
+    said err "${bad%% *}" || fail "missing key for $bad"
+    expect 125 run check --wait-max 0
+    said err "${bad%% *}" || fail "run omitted key for $bad"
+done
+[ ! -e "$STUB_DIR/ran" ] || fail "malformed settings started a gate"
+rm "$settings"
+printf 'cores = 1\n"cores" = 2\n' >"$settings"
+expect 125 status
+said err "cores is repeated" || fail "duplicate quoted key missed"
+rm "$settings"
+ln -s "$tmp/missing-target" "$settings"
+expect 125 status
+said err "cannot read $settings" || fail "dangling machine link treated as absent"
+expect 125 run check --wait-max 0
+rm "$settings"
+pass "malformed machine settings name the key before starting a gate"
+
+printf 'cores = 1\n' >"$tmp/valid-settings"
+ln -s "$tmp/valid-settings" "$settings"
+machine 30000 0 32768 8
+status_json | jq -e '.machine.capacity.cores == 1' >/dev/null || fail "regular symlink target ignored"
+rm "$settings"
+mkfifo "$settings"
+expect 125 status
+said err "regular file" || fail "machine FIFO not refused"
+mv "$settings" "$tmp/pipe"
+ln -s "$tmp/pipe" "$settings"
+expect 125 run check --wait-max 0
+said err "regular file" || fail "link to FIFO not refused"
+rm "$settings"
+for parent in "$machine_root/.config/dev-flow" "$machine_root/.config"; do
+    mv "$parent" "$tmp/config-target"
+    ln -s "$tmp/missing-target" "$parent"
+    expect 125 status
+    said err "cannot read $settings" || fail "broken settings directory link ignored"
+    rm "$parent"
+    mv "$tmp/config-target" "$parent"
+done
+pass "machine settings follow regular file links and refuse pipes and broken directory links"
+
 fresh
 machine 30000 0 32768 8
 DEVFLOW_GATE_DIR="$gates" expect 0 run check
@@ -1763,6 +1895,10 @@ for i in 1 2 3 4; do seed_cost 3751; done
 seed_cost 20 false
 cost_boundary 8192
 said measured.err "class estimate: 4 of 5 green runs" || fail "a red run counted as green"
+printf 'cost_runs = 4\n' >"$settings"
+cost_boundary 4502
+DEVFLOW_GATE_COST_RUNS=5 cost_boundary 8192
+rm "$settings"
 DEVFLOW_GATE_COST_RUNS=4 cost_boundary 4502
 seed_cost 100
 echo broken >"$history/8000000000003-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json"
@@ -1978,13 +2114,22 @@ history="$(cost_history limited)"
 TASK_CONCURRENCY=1 measure_gate 0 run limited
 said err "limited peak " || fail "the caller-limited gate was not sampled"
 [ -d "$history" ] && [ -z "$(ls -A "$history")" ] || fail "caller-limited peak entered history"
+printf 'cores = 1\n' >"$settings"
+measure_gate 0 run limited
+said err "limited peak " || fail "configured worker cap prevented sampling"
+rm "$machine_root/sys/devices/system/cpu/online"
+measure_gate 0 run limited
+said err "1 worker(s)" || fail "configured cap lost with missing CPU probes"
+[ -z "$(ls -A "$history")" ] || fail "configured reduced-worker peak entered shared history"
+rm "$settings"
+machine 40000 0 65536 16
 TASK_CONCURRENCY=4 measure_gate 0 run limited
 jq -se 'length == 1 and .[0].green' "$history"/*.json >/dev/null || fail "full worker peak missing"
 machine 40000 0 65536 2
 TASK_CONCURRENCY=2 measure_gate 0 run limited
 jq -se 'length == 2' "$history"/*.json >/dev/null || fail "machine-limited peak missing"
 machine 40000 0 65536 16
-pass "only a caller limit below the class and machine suppresses a reading"
+pass "caller and machine file limits keep reduced-worker measurements out of shared history"
 # A real child dies after two observations. A kill without enough samples
 # leaves every prior file alone. A sampled exit 137 also contributes as red.
 history="$(cost_history killed)"

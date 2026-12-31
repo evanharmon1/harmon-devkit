@@ -661,6 +661,115 @@ function validateReceipts(runRecord, passes, { validatorPath, tmpDir, receiptsPa
 // Logical round assembly
 // ---------------------------------------------------------------------------
 
+// Input is one round's accepted, finder-tagged findings. Ignore only outer
+// whitespace and a leading severity badge. Case and internal whitespace can
+// change code or quoted inputs even at the same location.
+// Pair repeated occurrences by ordinal within each finder so no two findings
+// of the same pass can be collapsed into one decision.
+export function confidenceFindingGroups(findings) {
+  const buckets = new Map();
+  const groups = [];
+  for (const { id, finder, priority, path, line, evidence } of findings) {
+    const substance = evidence.trim().replace(/^(?:P[0-3]|\[P[0-3]\]):?\s+/, "");
+    const key = substance ? JSON.stringify([path, line, substance]) : id;
+    if (!buckets.has(key)) buckets.set(key, []);
+    const bucket = buckets.get(key);
+    let group = bucket.find((sources) => !sources.some((source) => source.finder === finder));
+    if (!group) {
+      group = [];
+      bucket.push(group);
+      groups.push(group);
+    }
+    group.push({ finding_id: id, finder, reviewer_priority: priority });
+  }
+  return groups.map((sources) => {
+    // Keep the strongest reported priority on the representative. Otherwise
+    // a downgrade could evade the ordinary override-reason check.
+    const { finding_id, reviewer_priority } = representativeSource(sources);
+    return { finding_id, reviewer_priority, ...(sources.length > 1 ? { sources } : {}) };
+  });
+}
+
+export function representativeSource(sources) {
+  return sources.reduce((best, next) =>
+    next.reviewer_priority < best.reviewer_priority ||
+    (next.reviewer_priority === best.reviewer_priority && next.finding_id < best.finding_id) ? next : best);
+}
+
+// An existing single-source entry is already its own (only) source.
+export function adjudicationSources(entry) {
+  return entry.sources ?? [entry];
+}
+
+// Retained rounds predating grouping have one plain entry per finding.
+// A single explained separation also opts the whole round into validation.
+export function hasExplicitGrouping(entries) {
+  return entries.some((entry) => entry.sources || entry.match_reason !== undefined);
+}
+
+// Each decision uses its suggested membership or explains the difference.
+// Two attack scenarios can cite the same statement for distinct defects.
+export function mismatchedGroup(entries, findings) {
+  const reports = new Map(Array.from(findings, (finding) => [finding.id, finding]));
+  const suggested = new Map();
+  for (const group of confidenceFindingGroups(reports.values())) {
+    const ids = new Set(adjudicationSources(group).map((source) => source.finding_id));
+    for (const id of ids) suggested.set(id, ids);
+  }
+  const covered = new Set();
+  for (const entry of entries) {
+    const sources = adjudicationSources(entry);
+    const members = [];
+    for (const { finding_id, finder } of sources) {
+      const report = reports.get(finding_id);
+      if (!report || covered.has(finding_id) || (entry.sources && report.finder !== finder)) return entry;
+      covered.add(finding_id);
+      members.push(report);
+    }
+    // The strongest source of the suggestion might now belong to a
+    // different decision. Derive the representative from the actual passes.
+    const best = representativeSource(members.map((f) => ({ finding_id: f.id, reviewer_priority: f.priority })));
+    if (best.finding_id !== entry.finding_id || best.reviewer_priority !== entry.reviewer_priority) return entry;
+    const expected = suggested.get(entry.finding_id);
+    const changed = members.length !== expected.size || members.some((f) => !expected.has(f.id));
+    if ((changed || entry.match_reason !== undefined) &&
+        (typeof entry.match_reason !== "string" || !entry.match_reason.trim())) return entry;
+    if (changed && members.length > 1) {
+      // Pass schemas require a positive line number or explicit null.
+      // Two file-level reports share a location only on the same path.
+      const anchor = members[0];
+      if (new Set(members.map((f) => f.finder)).size !== members.length ||
+          members.some((f) => f.path !== anchor.path || f.line !== anchor.line)) return entry;
+    }
+  }
+  for (const id of reports.keys()) if (!covered.has(id)) return { finding_id: id };
+}
+
+// The policy reader owns eligibility and family ordering. In v3 the stage's
+// configured list is a preference list, and only the selected primaries are
+// slots. A legacy stage has no selection count and always requires every slot.
+export function confidenceFinderPlan(resolution, stage) {
+  if (!CONFIDENCE_STAGES.includes(stage)) throw new ExitIndeterminate(`invalid confidence stage ${stage}`);
+  const configured = resolution.stages?.[stage];
+  if (resolution.policy_schema_version !== 3) return configured;
+  const breadth = resolution.run?.breadth;
+  const finders = breadth?.[`${stage}_selected`]?.value;
+  const requested = breadth?.[`${stage}_finders`]?.value;
+  const mode = breadth?.on_shortfall?.value;
+  if (!Number.isSafeInteger(requested) || requested < 1 || !["disclose", "refuse"].includes(mode) ||
+      !Array.isArray(finders) || finders.length > requested || new Set(finders).size !== finders.length ||
+      finders.some((id) => typeof id !== "string" || !id.trim())) {
+    throw new ExitIndeterminate(`missing or invalid resolved ${stage} finder breadth`);
+  }
+  if (!finders.length) throw new ExitIndeterminate(`finder_unavailable: no usable ${stage} finder`);
+  if (finders.length < requested) {
+    const disclosed = resolution.exceptions?.some((entry) => entry.code === "finder-shortfall" && entry.stage === stage &&
+      entry.requested === requested && JSON.stringify(entry.selected) === JSON.stringify(finders));
+    if (mode !== "disclose" || !disclosed) throw new ExitIndeterminate(`undisclosed or refused ${stage} finder shortfall`);
+  }
+  return { finders, finder_fallbacks: configured?.finder_fallbacks ?? [], requested, on_shortfall: mode };
+}
+
 function assembleLogicalRounds(stage, validPasses, adjudications, resolvedStage, runRecord, { allPasses = validPasses } = {}) {
   // The pass -> adjudication direction is checked after assembly. This is
   // adjudication -> pass: an adjudication for a round that was never
@@ -806,7 +915,20 @@ function assembleLogicalRounds(stage, validPasses, adjudications, resolvedStage,
       claimedByFinder.add(p.payload.finder);
     }
 
+    if (resolvedStage.requested) {
+      const failures = slotFailures.filter((failure) => failure.round === roundNumber);
+      if (failures.some((failure) => !primarySlots.includes(failure.slot))) {
+        throw new ExitIndeterminate(`${stage} round ${roundNumber} reports a failure outside the resolved finder slots`);
+      }
+      // A failure used to waive a receipt must be bound to this head. A
+      // legacy failure without a head can still stop a round, never pass it.
+      const firstHead = bySlot.values().next().value?.envelope.head ?? failures[0]?.head;
+      if (failures.some((failure) => failure.head !== firstHead || (bySlot.size && !failure.head))) {
+        throw new ExitIndeterminate(`${stage} round ${roundNumber} slot failure names a different head or omits it`);
+      }
+    }
     const substitutions = [];
+    const unavailable = [];
     let unresolvedSlot = null;
     let unresolvedReason = null;
     for (const slot of primarySlots) {
@@ -835,9 +957,14 @@ function assembleLogicalRounds(stage, validPasses, adjudications, resolvedStage,
       }
       const failure = slotFailures.find((s) => s.round === roundNumber && s.slot === slot);
       if (failure) {
-        unresolvedSlot = slot;
-        unresolvedReason = failure.reason === "breadth_exhausted" ? "breadth_exhausted" : "finder_unavailable";
-        break;
+        if (resolvedStage.on_shortfall === "disclose" && failure.reason === "finder_unavailable" && bySlot.size > 0) {
+          unavailable.push(slot);
+          continue;
+        }
+        unresolvedSlot ??= slot;
+        unresolvedReason ??= failure.reason === "breadth_exhausted" ? "breadth_exhausted" : "finder_unavailable";
+        if (!resolvedStage.requested) break;
+        continue;
       }
       // No accepted pass AND no matching slot_failures record for this
       // slot — shepherd-stage cloud finding (round 3), confirmed:
@@ -862,6 +989,9 @@ function assembleLogicalRounds(stage, validPasses, adjudications, resolvedStage,
     // slot claim survived) here would let a rejected pass still inject
     // findings or invalidate an otherwise-clean shared head.
     const acceptedPasses = [...bySlot.values()];
+    if (resolvedStage.requested && passesThisRound.length !== acceptedPasses.length) {
+      throw new ExitIndeterminate(`${stage} round ${roundNumber} contains a pass outside the resolved finder slots or a duplicate claim`);
+    }
     const reviewedHeads = new Set(acceptedPasses.map((p) => p.envelope.head));
     // Every primary slot filled but the accepted passes disagree on which
     // head they reviewed is an internally-inconsistent trajectory, not an
@@ -884,10 +1014,14 @@ function assembleLogicalRounds(stage, validPasses, adjudications, resolvedStage,
     }
 
     const adjudication = adjByRound.get(roundNumber) || null;
+    const decisions = new Map();
+    for (const entry of adjudication?.adjudications ?? []) {
+      for (const source of adjudicationSources(entry)) decisions.set(source.finding_id, entry);
+    }
     const findings = [];
     for (const p of acceptedPasses) {
       for (const f of p.payload.findings || []) {
-        const entry = adjudication ? adjudication.adjudications.find((a) => a.finding_id === f.id) : null;
+        const entry = decisions.get(f.id);
         findings.push({
           ...f,
           round: roundNumber,
@@ -895,10 +1029,19 @@ function assembleLogicalRounds(stage, validPasses, adjudications, resolvedStage,
           finder: p.payload.finder,
           reviewedHead: p.envelope.head,
           receiptSeq: p.receiptSeq,
+          ...(entry?.sources ? { representative: entry.finding_id } : {}),
           adjudicated_priority: entry ? entry.adjudicated_priority : null,
           disposition: entry ? entry.disposition : null,
         });
       }
+    }
+
+    // Schema validation sees every receipted pass. A v2 slot check can
+    // subsequently exclude a source. Recheck the entire partition, including
+    // explained singletons, against the accepted evidence.
+    if (adjudication && hasExplicitGrouping(adjudication.adjudications)) {
+      const mismatch = mismatchedGroup(adjudication.adjudications, findings);
+      if (mismatch) throw new ExitIndeterminate(`${stage} round ${roundNumber}: sources of ${mismatch.finding_id} do not match the accepted finder slots`);
     }
 
     // Raw evidence for this round, carried on the round object purely for
@@ -923,6 +1066,12 @@ function assembleLogicalRounds(stage, validPasses, adjudications, resolvedStage,
       status: unresolvedSlot ? `capped/${unresolvedReason}` : "complete",
       unresolvedSlot,
       substitutions,
+      ...(!unresolvedSlot && bySlot.size < resolvedStage.requested ? {
+        shortfall: {
+          code: "finder-shortfall", stage, round: roundNumber, requested: resolvedStage.requested,
+          selected: primarySlots, completed: [...claimedByFinder], unavailable,
+        },
+      } : {}),
       findings,
       hasAdjudication: !!adjudication,
       adjudication,
@@ -2236,14 +2385,16 @@ function verifyProvenance(finding, ledger, gitContext = null) {
   };
 }
 
-// `named` and every finding of an earlier round than `currentRound` that VERIFIED
-// repeat-of links join to it, in either direction: together they are one defect.
+// Follow verified repeat links in both directions, including all sources
+// of a shared decision validated against the accepted passes at assembly.
 function findingsOfOneDefect(named, currentRound, allByStageId) {
   const repeats = (a, b) => a.fingerprintStatus === "verified" && a.verifiedFingerprint === `repeat-of:${b.id}`;
   const members = new Set([named]);
   for (const member of members) {
     for (const f of allByStageId.values()) {
-      if (f.round < currentRound && (repeats(f, member) || repeats(member, f))) members.add(f);
+      if (!(f.round < currentRound) || f.stage !== member.stage) continue;
+      const shared = member.representative && member.round === f.round && member.representative === f.representative;
+      if (shared || repeats(f, member) || repeats(member, f)) members.add(f);
     }
   }
   return [...members];
@@ -2439,7 +2590,10 @@ function applyVerification(rounds, ledger, { repoRoot = null, otherStages = new 
 // ---------------------------------------------------------------------------
 
 function gatingFindings(round) {
-  return round.findings.filter((f) => f.adjudicated_priority === "P0" || f.adjudicated_priority === "P1");
+  // Keep all IDs available for provenance and later repeat-of references,
+  // but count a shared decision only once in concentration and growth.
+  return round.findings.filter((f) => (!f.representative || f.representative === f.id) &&
+    (f.adjudicated_priority === "P0" || f.adjudicated_priority === "P1"));
 }
 
 function predicate_no_gating_findings(currentRound) {
@@ -2448,10 +2602,18 @@ function predicate_no_gating_findings(currentRound) {
 
 function predicate_provenance_share(currentRound, params) {
   const excludeClasses = new Set(params.exclude_classes || []);
-  const gating = gatingFindings(currentRound).filter((f) => !excludeClasses.has(f.class) && f.provenanceStatus !== "unverified");
-  if (gating.length === 0) return false;
-  const roundProvenance = gating.filter((f) => f.verifiedProvenance.startsWith("round:")).length;
-  return roundProvenance / gating.length >= params.min;
+  // The strongest source represents the decision, but its class can be
+  // excluded. Check each source before counting the decision in either set.
+  const eligible = new Set();
+  const fromPriorRounds = new Set();
+  for (const f of currentRound.findings) {
+    if (f.adjudicated_priority !== "P0" && f.adjudicated_priority !== "P1") continue;
+    if (excludeClasses.has(f.class) || (f.provenanceStatus !== "verified" && f.provenanceStatus !== "corrected")) continue;
+    const decision = f.representative ?? f.id;
+    eligible.add(decision);
+    if (f.verifiedProvenance.startsWith("round:")) fromPriorRounds.add(decision);
+  }
+  return eligible.size > 0 && fromPriorRounds.size / eligible.size >= params.min;
 }
 
 function predicate_count_rising(retainedRoundsAsc, currentIndex, params) {
@@ -2483,7 +2645,9 @@ function predicate_count_rising(retainedRoundsAsc, currentIndex, params) {
 const CODE_CHANGING_DISPOSITIONS = ["fix", "restructure", "delete", "split"];
 
 function predicate_repeat_after_fix(currentRound) {
-  return gatingFindings(currentRound).some((f) => {
+  // Any of the agreeing finders may have identified the earlier fix.
+  return currentRound.findings.some((f) => {
+    if (f.adjudicated_priority !== "P0" && f.adjudicated_priority !== "P1") return false;
     if (f.fingerprintStatus === "unverified") return false;
     if (!f.verifiedFingerprint.startsWith("repeat-of:")) return false;
     return CODE_CHANGING_DISPOSITIONS.includes(f.fingerprintTargetDisposition);
@@ -2860,6 +3024,7 @@ function computeVerdict({ stage, rounds, convergence, cap, minRounds, currentHea
     rounds_counted: history.completeRounds + retained.filter((r) => r.status === "complete").length,
     next_round: null,
     substitutions: retained.flatMap((r) => r.substitutions || []),
+    ...(retained.some((r) => r.shortfall) ? { shortfalls: retained.filter((r) => r.shortfall).map((r) => r.shortfall) } : {}),
     ...(splitCandidate ? { split_candidate: splitCandidate } : {}),
   };
 
@@ -4460,7 +4625,7 @@ async function main() {
 
   let rounds;
   try {
-    rounds = assembleLogicalRounds(args.stage, validPasses, validAdjudications, resolved.stages[args.stage], runDir.runRecord, {
+    rounds = assembleLogicalRounds(args.stage, validPasses, validAdjudications, confidenceFinderPlan(resolved, args.stage), runDir.runRecord, {
       allPasses: runDir.passes,
     });
   } catch (err) {
@@ -4664,6 +4829,7 @@ async function main() {
     reviewed_head: r.reviewedHead,
     unresolved_slot: r.unresolvedSlot,
     substitutions: r.substitutions,
+    ...(r.shortfall ? { shortfall: r.shortfall } : {}),
     has_adjudication: r.hasAdjudication,
     adjudication: r.adjudication,
     passes: r.passes,
@@ -4753,6 +4919,7 @@ async function main() {
           outcome: "verification",
           reason: "pre_adjudication",
           action: "adjudicate",
+          adjudication_groups: confidenceFindingGroups(currentHeadRound.findings),
           corrections,
           // Do not offer an adjudication target from an ancestry-invalidated
           // round. applyVerification still receives the full retained
@@ -4766,6 +4933,8 @@ async function main() {
     // isolation, but a caller reading this projection uniformly needs it in
     // every reachable shape, not just two of three).
     verification.rounds = roundsForTrajectory;
+    const shortfalls = retainedCompleteRounds.filter((r) => r.shortfall).map((r) => r.shortfall);
+    if (shortfalls.length) verification.shortfalls = shortfalls;
     verification.diagnostics = diagnostics;
     if (retentionChanged) verification.retained_rounds = retainedRoundNumbers;
     // Additive: the resolved round-caps policy THIS invocation actually used

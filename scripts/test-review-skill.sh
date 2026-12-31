@@ -406,6 +406,35 @@ set -e
 jq -e '.outcome == "converged" and .reason == "empty_round" and .rounds_counted == 1' \
     <<<"$out" >/dev/null || fail "fixture exit verdict differs: $out"
 
+echo "==> the round plan uses selected primaries and requires the reader's shortfall disclosure"
+for text in 'assets/record-pass.sh --plan' 'challenge_selected' 'review_selected' 'slot-failure' 'adjudication_groups' 'sources'; do
+    grep -Fq "$text" "$skill" || fail "review skill is missing $text"
+done
+node --input-type=module - "$tmp" <<'NODE'
+import assert from 'node:assert/strict'
+import { writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { readBranchPolicy, resolvePolicy } from './ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs'
+const doc = readBranchPolicy('ai/schemas/fixtures/devflow-conformance/v3/base.toml')
+const file = process.argv[2] + '/resolved.json'
+for (const stage of ['challenge', 'review']) {
+  const [own, first, second] = doc.stage[stage].finders
+  const plan = (projection) => {
+    writeFileSync(file, JSON.stringify(projection))
+    return spawnSync('bash', ['ai/skills/universal/review/assets/record-pass.sh', '--plan', stage, '--policy', file], { encoding: 'utf8' })
+  }
+  const available = { 'codex-verification': 'gpt', 'codex-adversarial': 'gpt' }
+  const resolve = () => resolvePolicy(doc, { acceptSchemaV3: true, rigor: 'deep',
+    finderEvidence: { implementer_family: 'gpt', available } })
+  const narrow = resolve()
+  const short = JSON.parse(plan(narrow).stdout)
+  assert.deepEqual([short.requested, short.finders, short.on_shortfall], [2, [own], 'disclose'])
+  assert.notEqual(plan({ ...narrow, exceptions: [] }).status, 0)
+  Object.assign(available, { [first]: 'gemini', [second]: 'claude' })
+  assert.deepEqual(JSON.parse(plan(resolve()).stdout).finders, [first, second])
+}
+NODE
+
 echo "==> a multi-finder logical round spends one unit of the cap, with one receipt per pass"
 # #796 acceptance: /review runs every finder in the stage's `finders` array for
 # a round, writes one receipt per finder pass, and advances the cap by ONE.

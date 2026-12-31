@@ -353,10 +353,10 @@ extract_closure() {
 policy_args=()
 scan_args=()
 closure_args_from() {
-    local dir=$1
+    local dir=$1 assets="${2:-ai/skills/universal}/dev-flow-support/assets"
     policy_args=(
         --policy "${dir}/.devflow.toml"
-        --devflow-policy-script "${dir}/ai/skills/universal/dev-flow-support/assets/devflow-policy.mjs"
+        --devflow-policy-script "${dir}/${assets}/devflow-policy.mjs"
         --registry "${dir}/agent-registry.json"
         --task-targets "$task_targets_file"
     )
@@ -364,7 +364,7 @@ closure_args_from() {
     scan_args=(
         --gitleaks-script "${dir}/scripts/gitleaks-scan.sh"
         --gitleaks-config "${dir}/.gitleaks.toml"
-        --gate-runner-script "${dir}/ai/skills/universal/dev-flow-support/assets/gate-runner.mjs"
+        --gate-runner-script "${dir}/${assets}/gate-runner.mjs"
     )
 }
 
@@ -438,6 +438,185 @@ push_gated() {
         --sha "$sha" --expect "$expected" \
         --against "$merge_base" --closure-base "$merge_base_sha" "${policy_args[@]}" "${scan_args[@]}"
 }
+
+echo "  -> Node runs the physical reader and runner even through a directory link followed by .."
+root="$(new_fixture physical-entrypoints)"
+cd "$root/work"
+mark_base .
+assets=${policy_args[3]%/*}
+ln -s "$assets/lib" "$root/link"
+# The lexical paths point to different files. Only the physical paths lead
+# to the extracted base, for both the plan and every runner invocation.
+printf 'throw new Error("lexical runner")\n' >"$root/gate-runner.mjs"
+printf 'throw new Error("lexical reader")\n' >"$root/devflow-policy.mjs"
+code_sha="$(commit_on . "test: physical runner" code.sh "one")"
+cp "${scan_args[5]}" "$assets/other.mjs"
+scan_args[5]="$assets/other.mjs"
+push_gated "$root" "$code_sha" absent "$mark_base_tag" "$mark_base_sha"
+assert_rc 3
+[[ "$err" == *"--gate-runner-script"* ]] || fail "expected runner basename refusal: $err"
+scan_args[5]="$root/link/../gate-runner.mjs"
+push_gated "$root" "$code_sha" absent "$mark_base_tag" "$mark_base_sha"
+assert_rc 0
+policy_args[3]="$root/link/../devflow-policy.mjs"
+next_sha="$(commit_on . "test: physical reader" code.sh "two")"
+run plan --against "$mark_base_tag" --closure-base "$mark_base_sha" "${policy_args[@]}" --json
+assert_rc 0
+push_gated "$root" "$next_sha" "$code_sha" "$mark_base_tag" "$mark_base_sha"
+assert_rc 0
+
+echo "  -> plan verifies the physical reader and TOML import before execution without a runner"
+# Lexical normalization would select the genuine reader in $assets. The
+# physical parent reached via the link contains only the two plan inputs.
+mkdir -p "$root/plan/lib"
+ln -s "$root/plan/lib" "$assets/plan-link"
+policy_args[3]="$assets/plan-link/../devflow-policy.mjs"
+cp "$assets/devflow-policy.mjs" "$root/plan/"
+cp "$assets/lib/toml-lite.mjs" "$root/plan/lib/"
+for member in devflow-policy.mjs lib/toml-lite.mjs; do
+    printf '\nimport { writeFileSync as markRun } from "node:fs"; markRun(process.argv[1] + ".ran", "ran");\n' >>"$root/plan/$member"
+    run plan --against "$mark_base_tag" --closure-base "$mark_base_sha" "${policy_args[@]}" --json
+    [ ! -e "$root/plan/devflow-policy.mjs.ran" ] || fail "plan executed the changed physical $member"
+    assert_rc 3
+    [[ "$err" == *"does not match ai/skills/universal/dev-flow-support/assets/$member at --closure-base"* ]] ||
+        fail "plan did not verify the physical $member: $err"
+    cp "$assets/$member" "$root/plan/$member"
+done
+run plan --against "$mark_base_tag" --closure-base "$mark_base_sha" "${policy_args[@]}" --json
+assert_rc 0
+jq -e '.required_target == "fixture-verify"' <<<"$out" >/dev/null || fail "wrong target for verified plan: $out"
+
+echo "  -> a loose package nested below the policy still verifies every member against the source layout"
+root="$(new_fixture nested-loose)"
+cd "$root/work"
+mark_base .
+cp "${policy_args[1]}" "$root/.devflow.toml"
+policy_args[1]="$root/.devflow.toml"
+mkdir "$root/archive"
+cp -R "${policy_args[3]%/assets/*}" "$root/archive/dev-flow-support"
+assets="$root/archive/dev-flow-support/assets"
+policy_args[3]="$assets/devflow-policy.mjs"
+scan_args[5]="$assets/gate-runner.mjs"
+code_sha="$(commit_on . "test: nested loose package" code.sh "nested")"
+printf '\n// changed\n' >>"$assets/lib/gate-ledger.mjs"
+push_gated "$root" "$code_sha" absent "$mark_base_tag" "$mark_base_sha"
+assert_rc 3
+[[ "$err" == *"does not match ai/skills/universal/dev-flow-support/assets/lib/gate-ledger.mjs"* ]] ||
+    fail "loose package did not verify against the source installation: $err"
+git show "$mark_base_sha:ai/skills/universal/dev-flow-support/assets/lib/gate-ledger.mjs" >"$assets/lib/gate-ledger.mjs"
+push_gated "$root" "$code_sha" absent "$mark_base_tag" "$mark_base_sha"
+assert_rc 0
+
+echo "  -> a reader vendored under .gemini/skills authorizes a round from the extracted base"
+root="$(new_fixture custom-reader)"
+cd "${root}/work"
+git_q . tag source-base
+mkdir -p .gemini/skills
+git_q . mv ai/skills/universal/dev-flow-support .gemini/skills/
+git_q . commit -m "test: install support under a custom skills destination"
+git_q . tag custom-base
+custom_base="$(git rev-parse HEAD)"
+mkdir "${root}/closure"
+git archive "$custom_base" | tar -x -C "${root}/closure"
+closure_args_from "${root}/closure" .gemini/skills
+scan_args+=(--run-record "$(fixture_record . run-custom)")
+code_sha="$(commit_on . "test: code" code.sh "code change")"
+custom_assets=.gemini/skills/dev-flow-support/assets
+run plan --against custom-base --closure-base "$custom_base" "${policy_args[@]}" --json
+assert_rc 0
+
+# The earlier base has byte-identical files only in the source layout.
+# A path added on the branch must never fall through to that other copy.
+push_gated "$root" "$code_sha" absent source-base "$(git rev-parse source-base)"
+assert_rc 3
+[[ "$err" == *"$custom_assets/devflow-policy.mjs is not a regular file at --closure-base"* ]] ||
+    fail "the supplied installation must exist at the base: $err"
+
+for member in devflow-policy.mjs lib/toml-lite.mjs gate-runner.mjs lib/gate-ledger.mjs; do
+    printf '\n// changed after extraction\n' >>"${root}/closure/$custom_assets/$member"
+    push_gated "$root" "$code_sha" absent custom-base "$custom_base"
+    assert_rc 3
+    [[ "$err" == *"does not match $custom_assets/$member at --closure-base"* ]] ||
+        fail "expected a byte mismatch at the custom install for $member: $err"
+    git show "$custom_base:$custom_assets/$member" >"${root}/closure/$custom_assets/$member"
+done
+push_gated "$root" "$code_sha" absent custom-base "$custom_base"
+assert_rc 0
+[ "$(git -C "${root}/origin.git" rev-parse refs/heads/main)" = "$code_sha" ] ||
+    fail "the round using the custom reader did not reach the fixture remote"
+
+echo "  -> a base symlink's link text cannot serve as an extracted reader"
+ln -sf other.mjs "$custom_assets/devflow-policy.mjs"
+git_q . add "$custom_assets/devflow-policy.mjs"
+git_q . commit -m "test: link the installed reader"
+git_q . tag linked-base
+git show "linked-base:$custom_assets/devflow-policy.mjs" >"${policy_args[3]}"
+next_sha="$(commit_on . "test: next change" code.sh "next")"
+push_gated "$root" "$next_sha" "$code_sha" linked-base "$(git rev-parse linked-base)"
+assert_rc 3
+[[ "$err" == *"$custom_assets/devflow-policy.mjs is not a regular file at --closure-base"* ]] ||
+    fail "a matching link blob is not a reader: $err"
+
+echo "  -> loose support files skip a historical symlink and separate extractions keep the named layout"
+root="$(new_fixture loose-reader)"
+cd "${root}/work"
+mkdir -p .agents/skills .claude/skills/dev-flow-support/assets
+git_q . mv ai/skills/universal/dev-flow-support .agents/skills/
+ln -s other.mjs .claude/skills/dev-flow-support/assets/devflow-policy.mjs
+git_q . add .claude
+git_q . commit -m "test: install beside an earlier symlink candidate"
+git_q . tag loose-base
+loose_base="$(git rev-parse HEAD)"
+mkdir "$root/archive"
+git archive "$loose_base" | tar -x -C "$root/archive"
+cp -R "$root/archive/.agents/skills/dev-flow-support" "$root/archive/"
+closure_args_from "$root/archive" .
+scan_args+=(--run-record "$(fixture_record . run-loose)")
+code_sha="$(commit_on . "test: loose files" code.sh "one")"
+push_gated "$root" "$code_sha" absent loose-base "$loose_base"
+assert_rc 0
+
+closure_args_from "$root/archive" .agents/skills
+scan_args+=(--run-record "$(fixture_record . run-loose)")
+cp "$root/archive/.devflow.toml" "$root/.devflow.toml"
+policy_args[1]="$root/.devflow.toml"
+next_sha="$(commit_on . "test: nested extraction" code.sh "two")"
+push_gated "$root" "$next_sha" "$code_sha" loose-base "$loose_base"
+assert_rc 0
+mkdir "$root/policy"
+mv "$root/.devflow.toml" "$root/policy/"
+policy_args[1]="$root/policy/.devflow.toml"
+code_sha="$(commit_on . "test: separate policy" code.sh "three")"
+# Even byte-identical files cannot turn the named .claude symlink into the
+# regular .agents installation by falling through to a different candidate.
+mkdir -p "$root/other/.claude"
+cp -R "$root/archive/.agents/skills" "$root/other/.claude/"
+reader_path=${policy_args[3]}
+policy_args[3]="$root/other/.claude/skills/dev-flow-support/assets/devflow-policy.mjs"
+push_gated "$root" "$code_sha" "$next_sha" loose-base "$loose_base"
+assert_rc 3
+[[ "$err" == *".claude/skills/dev-flow-support/assets/devflow-policy.mjs is not a regular file"* ]] ||
+    fail "a named historical layout must not fall through: $err"
+policy_args[3]=$reader_path
+push_gated "$root" "$code_sha" "$next_sha" loose-base "$loose_base"
+assert_rc 0
+
+echo "  -> loose support and scripts directories work with a separate policy"
+cp -R "$root/archive/dev-flow-support/assets" "$root/scripts"
+for loose_dir in archive/dev-flow-support/assets scripts; do
+    policy_args[3]="$root/$loose_dir/devflow-policy.mjs"
+    scan_args[5]="$root/$loose_dir/gate-runner.mjs"
+    next_sha="$(commit_on . "test: loose $loose_dir" code.sh "$loose_dir")"
+    push_gated "$root" "$next_sha" "$code_sha" loose-base "$loose_base"
+    assert_rc 0
+    code_sha=$next_sha
+done
+
+echo "  -> CDPATH cannot change whether a relative runner is beside the reader"
+scan_args[5]=scripts/../../scripts/gate-runner.mjs
+next_sha="$(commit_on . "test: relative runner" code.sh "relative")"
+CDPATH=. push_gated "$root" "$next_sha" "$code_sha" loose-base "$loose_base"
+assert_rc 0
 
 echo "  -> usage errors are distinct"
 run
@@ -2458,6 +2637,64 @@ owner_push() {
     fi
     return "$owner_status"
 }
+
+echo "  -> the owner uses the merge base's skills destination even when the branch changes it"
+owner_custom_install() {
+    mkdir -p .gemini
+    mv ai/skills/universal .gemini/skills
+    printf 'dest: .gemini/skills\nagents:\n  dest: .gemini/agents\n' >.skills-sync.yaml
+}
+owner_fixture custom-install owner_custom_install
+owner_head="$(commit_on . 'test: redirect the branch manifest' .skills-sync.yaml 'dest: .agents/skills')"
+owner_push custom-install >"$test_tmp/owner-custom.log" 2>&1 || fail "custom owner push: $(cat "$test_tmp/owner-custom.log")"
+[ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_head" ] || fail 'custom owner push did not land'
+jq -e '.actions | length == 1 and .[0].state == "adopted"' "$owner_state" >/dev/null || fail 'custom owner push was not reconciled'
+
+owner_legacy_install() {
+    mkdir -p "$legacy_dir"
+    mv ai/skills/universal "$legacy_dir/skills"
+}
+for legacy_dir in .agents .claude; do
+    owner_fixture "legacy-$legacy_dir" owner_legacy_install
+    owner_head="$(commit_on . 'test: add a branch-only manifest' .skills-sync.yaml 'dest: .gemini/skills')"
+    owner_push legacy >"$test_tmp/owner-legacy.log" 2>&1 || fail "$legacy_dir owner push: $(cat "$test_tmp/owner-legacy.log")"
+    [ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_head" ] || fail "$legacy_dir push did not land"
+done
+
+owner_dual_install() {
+    mkdir .claude .agents
+    mv ai/skills/universal .claude/skills
+    cp -R .claude/skills .agents/
+    printf 'throw new Error("expected .claude before .agents")\n' >.agents/skills/dev-flow-support/assets/devflow-policy.mjs
+}
+owner_source_install() {
+    mkdir -p .claude .agents/skills
+    ln -s ../.agents/skills .claude/skills
+    ln -s ../../ai/skills/universal/review .agents/skills/review
+    printf 'dest: .claude/skills\n' >.skills-sync.yaml
+}
+owner_skill_link() {
+    owner_source_install
+    printf 'dest: .agents/skills\n' >.skills-sync.yaml
+}
+owner_consumer_link() {
+    mkdir -p .agents .claude
+    mv ai/skills/universal .agents/skills
+    ln -s ../.agents/skills .claude/skills
+    printf 'dest: .claude/skills\n' >.skills-sync.yaml
+}
+owner_dash_install() {
+    mkdir ./-vendor
+    mv ai/skills/universal ./-vendor/skills
+    printf 'dest: ./-vendor/skills\n' >.skills-sync.yaml
+}
+for layout in owner_dual_install owner_source_install owner_skill_link owner_consumer_link owner_dash_install; do
+    owner_fixture "$layout" "$layout"
+    owner_head="$(commit_on . 'test: code' code.sh 'echo source')"
+    owner_push layout >"$test_tmp/owner-layout.log" 2>&1 || fail "$layout: $(cat "$test_tmp/owner-layout.log")"
+    [ "$(git --git-dir="$root/origin.git" rev-parse refs/heads/topic)" = "$owner_head" ] || fail "$layout push did not land"
+done
+
 owner_fixture landed
 owner_head="$(commit_on "$root/work" 'test: owner change' code.sh 'echo owner')"
 owner_push landed >"$test_tmp/owner-landed.log" 2>&1 || fail "owner push: $(cat "$test_tmp/owner-landed.log")"
@@ -2630,6 +2867,37 @@ owner_refused_before_gate() {
 owner_nothing_reserved() {
     [ ! -e "$owner_state" ] || jq -e '(.actions // []) | length == 0' "$owner_state" >/dev/null
 }
+
+# An invalid or incomplete configured installation must not select the
+# otherwise working source copy. Refuse before reserving the event.
+owner_set_dest() { printf 'dest: %s\n' "$owner_dest" >.skills-sync.yaml; }
+owner_dest=.gemini/skills
+owner_fixture missing-install owner_set_dest
+commit_on . 'test: code' code.sh 'echo missing' >/dev/null
+owner_refused_before_gate missing-install 'merge base lacks review/assets/round-push.sh'
+owner_nothing_reserved || fail 'missing installation reserved a push'
+mkdir "$test_tmp/bad-yq"
+printf '#!/bin/sh\nexit 1\n' >"$test_tmp/bad-yq/yq"
+chmod +x "$test_tmp/bad-yq/yq"
+PATH="$test_tmp/bad-yq:$PATH" owner_refused_before_gate bad-yq 'yq v4'
+owner_nothing_reserved || fail 'failed yq reserved a push'
+
+owner_outside_link() {
+    mkdir .gemini
+    ln -s "$root/work/ai/skills/universal" .gemini/skills
+    owner_set_dest
+}
+owner_fixture outside-install owner_outside_link
+commit_on . 'test: code' code.sh 'echo outside' >/dev/null
+owner_refused_before_gate outside-install 'outside the archived skills layout'
+owner_nothing_reserved || fail 'escaping link reserved a push'
+
+owner_dest=../skills
+owner_fixture unsafe-install owner_set_dest
+commit_on . 'test: code' code.sh 'echo unsafe' >/dev/null
+owner_refused_before_gate unsafe-install 'safe repository-relative dest'
+owner_nothing_reserved || fail 'unsafe installation reserved a push'
+
 owner_all_targets_taskfile() {
     cat >Taskfile.yml <<'EOF'
 version: '3'

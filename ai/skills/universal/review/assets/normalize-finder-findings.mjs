@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // normalize-finder-findings.mjs — decode ONE finder's raw output into the
-// shared pass core every stage consumer already understands.
+// shared pass core every stage consumer already understands. Preserve every
+// source ID, original priority and evidence here. Only the exit engine has
+// the accepted passes for a whole round and can group matching findings.
 //
 // It decodes MACHINE-SHAPED output only — a GitHub review and its comments.
 // A local-CLI finder's free text is deliberately NOT decoded here, and that is

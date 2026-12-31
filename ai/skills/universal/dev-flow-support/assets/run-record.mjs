@@ -46,6 +46,7 @@
 //   run-record.mjs lane-init    --slate ID --session ID --lane ID --policy FILE [--at TS]
 //   run-record.mjs receipt      --slate ID --session ID --run-id ID --pass FILE
 //                               [--codex-state FILE --codex-repo-dir DIR]
+//   run-record.mjs slot-failure --slate ID --session ID --run-id ID --stage challenge|review --round N --slot SLUG[,SLUG...] --head SHA
 //   run-record.mjs adjudicate   --slate ID --session ID --run-id ID --file FILE
 //   run-record.mjs ledger       --slate ID --session ID --run-id ID --stage challenge|review
 //   run-record.mjs lock acquire --slate ID --session ID [--milestone N] [--issues N,owner/repo#N,...]
@@ -188,7 +189,7 @@ import { hostname, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { SESSION_LIMITS, canonicalTier, validateResolvedPolicy } from './devflow-policy.mjs'
-import { LEDGER_DIFF, RECOVERY_PREFIX, ledgerDiffEnv, loadRunDir, recoveredRemediations, validatedIntegrationPasses } from './dev-flow-exit.mjs'
+import { LEDGER_DIFF, RECOVERY_PREFIX, adjudicationSources, assembleLogicalRounds, confidenceFinderPlan, ledgerDiffEnv, loadRunDir, recoveredRemediations, validatedIntegrationPasses } from './dev-flow-exit.mjs'
 import { classifyIntegrationFinders } from './lib/integration-finder-requirements.mjs'
 import { authenticateCheckerCycle, authenticateIntegratorReceipt, authenticatePreCycleRemediation, integratorReceiptObservationErrors } from './lib/integrator-receipt-auth.mjs'
 import {
@@ -1116,6 +1117,14 @@ function listFlag(args, flag) {
   return items
 }
 
+// Slot coverage alone calls both cases exhausted. With a completed pass and
+// a disclosed finder shortfall, the round still awaits adjudication.
+function awaitsShortfallAdjudication(record, policy, stage, round) {
+  return policy?.policy_schema_version === 3 && policy.run.breadth.on_shortfall.value === 'disclose' &&
+    receiptedPassNames(record).some((name) => name.startsWith(`${stage}-r${round}-`)) &&
+    !record.slot_failures.some((f) => f.stage === stage && f.round === round && f.reason !== 'finder_unavailable')
+}
+
 // pendingRound — the round of a confidence stage the run has entered that is
 // still being collected (nextConfidenceRound's `pending`: started by a
 // receipted pass or a recorded slot failure, neither adjudicated nor
@@ -1123,8 +1132,12 @@ function listFlag(args, flag) {
 // none, and for a stage never entered (it has no evidence to look up).
 function pendingRound(record, runDir, stage, adjudicated) {
   if (!record.stage_transitions.some((transition) => transition.stage === stage)) return null
-  const slots = existsSync(join(runDir, 'policy.json')) ? [...resolvedSlots(record, runDir, stage)] : []
-  const { pending } = nextConfidenceRound(record, stage, adjudicated, slots)
+  const policy = existsSync(join(runDir, 'policy.json')) ? readJson(join(runDir, 'policy.json'), 'run policy projection') : null
+  const slots = policy ? [...resolvedSlots(record, runDir, stage, policy)] : []
+  const { pending, exhausted } = nextConfidenceRound(record, stage, adjudicated, slots)
+  if (exhausted !== undefined) {
+    return awaitsShortfallAdjudication(record, policy, stage, exhausted) ? { round: exhausted, receipted: true } : null
+  }
   if (pending === undefined) return null
   return { round: pending, receipted: receiptedPassNames(record).some((name) => name.startsWith(`${stage}-r${pending}-`)) }
 }
@@ -1192,7 +1205,7 @@ function carriedFor(record, runDir, ended, extra = []) {
       // so exhaustion cannot be proven and the ordinary refusal stands.
       const slots = existsSync(join(runDir, 'policy.json')) ? [...resolvedSlots(record, runDir, stage)] : []
       const exhausted = roundExhausted(record, stage, [...adjudicated], slots, round)
-      if (!exhausted) {
+      if (!exhausted || started?.round === round) {
         throw new Refusal(`${stage} round ${round} is receipted but not adjudicated; adjudicate it before a directive ends ${stage}, so its findings are carried rather than lost`)
       }
       for (const name of received) {
@@ -2780,6 +2793,8 @@ export function lanePolicyProjection(plan, lane, policyFile) {
 //   receipt    admits one challenger/reviewer pass (see admitPass), puts it at
 //              passes/<stage>-r<round>-<slot>.json (no-clobber), and appends
 //              its {kind:"pass"} receipt.
+//   slot-failure records exhausted primaries after retries and fallbacks.
+//              Without a receipt, supply all slots together in --slot.
 //   adjudicate validates one round's adjudication document against that
 //              round's receipted passes, publishes it (no-clobber) under
 //              adjudications/, and re-validates run.json with it, removing it
@@ -3524,8 +3539,14 @@ export function branchHead(runDir, conductorRoot = process.cwd(), execute) {
 
 // resolvedSlots — the stage's finder slots: the run's policy projection's
 // configured finders plus any the run's finder_selection added.
-function resolvedSlots(record, runDir, stage) {
-  const policy = readJson(join(runDir, 'policy.json'), 'run policy projection')
+function resolvedSlots(record, runDir, stage, policy = readJson(join(runDir, 'policy.json'), 'run policy projection')) {
+  if (policy.policy_schema_version === 3 && CONFIDENCE_STAGES.has(stage)) {
+    try {
+      return new Set(confidenceFinderPlan(policy, stage).finders)
+    } catch (error) {
+      throw new Refusal(error.message)
+    }
+  }
   const selected = (record.finder_selection ?? []).filter((entry) => entry.stage === stage).flatMap((entry) => entry.effective ?? [])
   return new Set([...(policy?.stages?.[stage]?.finders ?? []), ...selected])
 }
@@ -3557,10 +3578,12 @@ function admitPass(record, envelope, runDir) {
   // An agent finder (harmon-devkit#2298) is admitted, at every tier, only as the
   // producer this run's own policy resolved for it: harness, model and tier, in
   // its own slot as a primary or in a primary's as a fallback.
+  const slots = resolvedSlots(record, runDir, stage, resolution)
   const own = [resolution?.finder_models?.[stage]].flat().find((entry) => entry?.kind === 'agent' && entry.finder === envelope.payload.finder)
   if (own !== undefined) {
     const { harness, model, tier } = envelope.producer ?? {}
-    const ownSlot = own.slot === 'primary' ? slot === own.finder : own.slot === 'fallback' && resolution.stages?.[stage]?.finders?.includes(slot)
+    const primaries = resolution.policy_schema_version === 3 ? [...slots] : resolution.stages?.[stage]?.finders
+    const ownSlot = own.slot === 'primary' ? slot === own.finder : own.slot === 'fallback' && primaries?.includes(slot)
     if (!ownSlot || order === null || own.model === null || harness !== own.harness || model !== own.cli_model || canonicalTier(tier, order) !== canonicalTier(own.tier, order)) {
       refuse(`${harness}, ${model} at tier ${tier} in slot ${slot} is not the producer this run's policy resolved for agent finder ${own.finder}`)
     }
@@ -3570,7 +3593,6 @@ function admitPass(record, envelope, runDir) {
   }
   const active = record.stage_transitions.at(-1)
   if (active.stage !== stage) refuse(`the run's active stage is ${active.stage}`)
-  const slots = resolvedSlots(record, runDir, stage)
   if (!slots.has(slot)) refuse(`slot ${slot} is not a configured ${stage} finder (${[...slots].join(', ') || 'none'})`)
   // The shape the exit engine counts. Whether a substitute is a configured
   // fallback depends on the governing policy, which record-pass.sh checks.
@@ -3579,8 +3601,16 @@ function admitPass(record, envelope, runDir) {
     refuse(`finder ${finder}${substituted ? ` substituting for ${substituted}` : ''} does not fill slot ${slot}; only the slot's own finder does, or another one that names the slot in substitutes_for`)
   }
   const { next, exhausted } = nextConfidenceRound(record, stage, adjudicatedRounds(runDir, stage), [...slots])
-  if (next === null) refuse(exhaustedRefusal(stage, exhausted))
-  if (round !== next) refuse(`the next unadjudicated ${stage} round is ${next}`)
+  if (next !== null && round !== next) refuse(`the next unadjudicated ${stage} round is ${next}`)
+  const failures = (record.slot_failures ?? []).filter((f) => f.stage === stage && f.round === round)
+  const failedSlot = failures.some((f) => f.slot === slot)
+  // A terminal round takes precedence over its individual slot failures.
+  // Only a late receipt for a disclosed shortfall gets the slot refusal.
+  if (next === null && !(round === exhausted && failedSlot && awaitsShortfallAdjudication(record, resolution, stage, round))) {
+    refuse(exhaustedRefusal(stage, exhausted))
+  }
+  if (failedSlot) refuse('the slot is already recorded as failed')
+  if (failures.some((f) => f.head && f.head !== reviewed)) refuse('a slot failure names a different head')
   // A round's head is fixed from its first receipt to its adjudication; a
   // round whose head moved is invalidated and re-run, never mixed
   // (harmon-devkit#1445 owns that invalidation).
@@ -3799,6 +3829,44 @@ const SIDE_EFFECTS = {
     checkerCycleHistory(record, runDir)
     return { write: true, summary: 'authenticated checker-only cycle 1' }
   },
+  // The owner records terminal unavailability after the retry and fallback
+  // attempts. A pending finder or an invalid result is never a failed slot.
+  'slot-failure'(record, args, { runDir }) {
+    const { stage, head } = args
+    const failed = listFlag(args, 'slot')
+    const round = Number(args.round)
+    if (!CONFIDENCE_STAGES.has(stage) || !Number.isSafeInteger(round) || round < 1 || !failed || !head) {
+      throw new UsageError('slot-failure requires --stage challenge|review, --round, --slot and --head')
+    }
+    if (new Set(failed).size !== failed.length) throw new Refusal('duplicate slot in failure list')
+    guardTimestamp(record, resolveAt(undefined))
+    const failures = (record.slot_failures ?? []).filter((f) => f.stage === stage && f.round === round)
+    if (failed.every((slot) => failures.some((f) => f.slot === slot && f.head === head && f.reason === 'finder_unavailable'))) return null
+    if (record.stage_transitions.at(-1).stage !== stage || replayed(() => stageClosedBy(record, stage) || offRouteDirective(record, stage))) {
+      throw new Refusal(`${stage} is not open for finder work`)
+    }
+    const slots = resolvedSlots(record, runDir, stage)
+    const { next } = nextConfidenceRound(record, stage, adjudicatedRounds(runDir, stage), [...slots])
+    const prefix = `${stage}-r${round}-`
+    const passes = receiptedPassNames(record).filter((name) => name.startsWith(prefix))
+    for (const slot of failed) {
+      if (!slots.has(slot)) throw new Refusal(`slot ${slot} is not a configured ${stage} finder`)
+      if (round !== next || failures.some((f) => f.slot === slot)) throw new Refusal('slot is not pending in the next unadjudicated round')
+      if (passes.includes(prefix + slot)) throw new Refusal(`slot ${slot} already has a receipted pass`)
+    }
+    // Until a receipt fixes the head, a partial failure would pin a pending
+    // round to a branch tip that can move before the first pass arrives.
+    if (!passes.length && failed.length !== slots.size) {
+      throw new Refusal('without a receipted pass, record all configured slots as unavailable together or wait for a pass')
+    }
+    if (branchHead(runDir).head !== head || failures.some((f) => f.head && f.head !== head) ||
+        passes.some((name) => readJson(join(runDir, 'passes', `${name}.json`), 'receipted pass').head !== head)) {
+      throw new Refusal('slot failure must name the current head shared by the round')
+    }
+    record.slot_failures ??= []
+    for (const slot of failed) record.slot_failures.push({ stage, round, slot, head, reason: 'finder_unavailable' })
+    return { write: true, summary: `finder unavailable for ${failed.map((slot) => prefix + slot).join(', ')}` }
+  },
   receipt(record, args, { runDir, canonical: runPath }) {
     if (typeof args.pass !== 'string' || args.pass === '') throw new UsageError('--pass is required')
     guardTimestamp(record, resolveAt(undefined))
@@ -3915,14 +3983,31 @@ const SIDE_EFFECTS = {
       .filter((file) => file.startsWith(`${name}-`))
       .map((file) => join(runDir, 'passes', `${file}.json`))
     if (passes.length === 0) throw new Refusal(`round ${name} has no receipted pass to adjudicate`)
-    const requiredSlots = stage === 'integration' ? ['integrator'] : [...resolvedSlots(record, runDir, stage)]
-    const missing = requiredSlots.filter((slot) => !receiptedPassNames(record).includes(`${name}-${slot}`))
-    if (missing.length > 0) throw new Refusal(`round ${name} is incomplete: no receipted pass for slot(s) ${missing.join(', ')}`)
+    const policy = stage === 'integration' ? null : readJson(join(runDir, 'policy.json'), 'run policy projection')
+    if (policy?.policy_schema_version === 3) {
+      // Use the exit engine's exact coverage rules before publishing immutable
+      // decisions. Only a disclosed, evidenced shortfall can replace a receipt.
+      const slot_failures = (record.slot_failures ?? []).filter((f) => f.stage === stage && f.round === round)
+      const receipts = passes.map((file) => {
+        const envelope = readJson(file, 'receipted pass')
+        return { envelope, payload: envelope.payload }
+      })
+      try {
+        const [assembled] = assembleLogicalRounds(stage, receipts, [], confidenceFinderPlan(policy, stage), { slot_failures })
+        if (assembled?.status !== 'complete') throw new Refusal(assembled?.status ?? 'no completed pass')
+      } catch (error) {
+        throw new Refusal(`round ${name} is incomplete: ${error.message}`)
+      }
+    } else {
+      const requiredSlots = stage === 'integration' ? ['integrator'] : [...resolvedSlots(record, runDir, stage, policy)]
+      const missing = requiredSlots.filter((slot) => !receiptedPassNames(record).includes(`${name}-${slot}`))
+      if (missing.length > 0) throw new Refusal(`round ${name} is incomplete: no receipted pass for slot(s) ${missing.join(', ')}`)
+    }
     const directory = join(runDir, 'adjudications')
     const known = existsSync(directory)
       ? readdirSync(directory)
           .filter((file) => file.endsWith('.json') && file !== `${name}.json`)
-          .flatMap((file) => (readJson(join(directory, file), 'adjudication').adjudications ?? []).map((entry) => entry.finding_id))
+          .flatMap((file) => (readJson(join(directory, file), 'adjudication').adjudications ?? []).flatMap(adjudicationSources).map((entry) => entry.finding_id))
       : []
     const failure = withBytesTemp(runDir, bytes, (snapshot) => withJsonTemp(runDir, known, (knownFile) =>
       runValidatorWith(['adjudication', snapshot, ...passes.flatMap((pass) => ['--pass', pass]),
@@ -4652,7 +4737,7 @@ const VALUE_FLAGS = new Set([
   'pre-cycle-source-created-at', 'pre-cycle-source-updated-at', 'pre-cycle-source-digest', 'pre-cycle-verification-head',
   'pre-cycle-verification-reply-id', 'pre-cycle-verification-actor-id',
   'pre-cycle-verification-created-at', 'pre-cycle-verification-updated-at', 'pre-cycle-verification-digest', 'pre-cycle-batch',
-  'issue', 'title', 'branch', 'base', 'policy', 'registry-revision', 'pass', 'file',
+  'issue', 'title', 'branch', 'base', 'policy', 'registry-revision', 'pass', 'file', 'slot',
   'actor-id', 'strategy-source', 'operator-pin', 'round', 'actor', 'instruction', 'lane', 'codex-state', 'codex-repo-dir', 'state', 'authority-kind', 'authority', 'parent-authority-digest', 'repo-dir',
   'source', 'to-stage', 'end', 'carry', 'cap-stage', 'cap-round',
 ])
@@ -4803,7 +4888,7 @@ function main(argv) {
   }
   if (Object.hasOwn(SIDE_EFFECTS, command ?? '')) return sideEffectWrite(command, parseFlags(rest))
   if (!Object.hasOwn(MUTATORS, command ?? '')) {
-    throw new UsageError('run-record.mjs transition|directive|directive-state|recover-remediation|authorize-cap|upward-override|revoke-upward-override|intervention|integration-review-capture|settle-retained-review|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|adjudicate|ledger|lock … (see the header)')
+    throw new UsageError('run-record.mjs transition|directive|directive-state|recover-remediation|authorize-cap|upward-override|revoke-upward-override|intervention|integration-review-capture|settle-retained-review|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|slot-failure|adjudicate|ledger|lock … (see the header)')
   }
   return recordMutation(command, parseScopeFlags(parseFlags(rest, VALUE_FLAGS, BOOLEAN_FLAGS, new Set(['finder-state']))))
 }

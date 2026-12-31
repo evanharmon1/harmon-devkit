@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Record a role-produced local finder envelope; never parse CLI prose.
+# --plan STAGE --policy <resolved.json> lists the slots without writing or
+# authorizing dispatch. The governing stage preflight is still required.
 # Forwards engine statuses 0, 20, 21, 22 (capped escalation), and 25 (capped
 # advance). Returns 2 on usage, validation, or indeterminate failure, 23 when
 # awaiting adjudication, and 24 when awaiting finder slots.
@@ -21,6 +23,21 @@ const usage = 'usage: record-pass.sh --repo-root DIR --slate ID --session ID --r
 const fail = (message) => { throw new Error(message); };
 let scratch;
 try {
+  const support = realpathSync(join(assets, '../../dev-flow-support/assets'));
+  const { adjudicationSources, confidenceFinderPlan } = await import(pathToFileURL(join(support, 'dev-flow-exit.mjs')).href);
+  const read = (p) => JSON.parse(readFileSync(p, 'utf8'));
+  if (args[0] === '--plan') {
+    const stage = args[1];
+    if (args.length !== 4 || args[2] !== '--policy' || !['challenge', 'review'].includes(stage)) fail('usage: record-pass.sh --plan challenge|review --policy <resolved.json>');
+    const projection = read(args[3]);
+    const { stageRounds } = await import(pathToFileURL(join(support, 'devflow-policy.mjs')).href);
+    const cap = stageRounds(projection)[stage];
+    if (!Number.isSafeInteger(cap) || cap < 0) fail('missing or invalid stage cap');
+    const plan = cap === 0 ? { finders: [] } : confidenceFinderPlan(projection, stage);
+    if (cap && !plan?.finders?.length) fail('finder_unavailable: no usable finder');
+    process.stdout.write(JSON.stringify({ stage, cap, ...plan }) + '\n');
+    process.exit(0);
+  }
   const o = {}, extra = [];
   const names = ['repo-root', 'slate', 'session', 'run-id', 'pass', 'head', 'policy', 'adjudication', 'owner-token', 'rigor', 'exit-engine', 'merge-base-policy'];
   for (let i = 0; i < args.length; i++) {
@@ -36,7 +53,6 @@ try {
   const token = o['owner-token'] ?? process.env.RUN_RECORD_OWNER_TOKEN;
   if (!token) fail('owner token required; acquire the slate lock first');
   const root = realpathSync(o['repo-root']);
-  const support = realpathSync(join(assets, '../../dev-flow-support/assets'));
   const execute = (command, argv, accepted = [0], env = process.env) => {
     const r = spawnSync(command, argv, { cwd: root, env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
     if (r.error || !accepted.includes(r.status)) {
@@ -47,7 +63,6 @@ try {
     return r;
   };
   const git = (...a) => execute('git', a).stdout.trim();
-  const read = (p) => JSON.parse(readFileSync(p, 'utf8'));
   const common = git('rev-parse', '--path-format=absolute', '--git-common-dir');
   const directory = join(common, 'dev-flow-v2/runs', o['run-id']);
   const runPath = join(directory, 'run.json');
@@ -65,7 +80,7 @@ try {
   if (record.stage_transitions.at(-1)?.stage !== stage) fail('pass stage is not active');
   const validator = join(support, 'validate-result-schemas.mjs');
   const validate = (...a) => execute(process.execPath, [validator, ...a]);
-  const context = ['--run-id', record.run_id, '--initiated-by', record.initiated_by, '--receipt'];
+  const context = ['--run-id', record.run_id, '--initiated-by', record.initiated_by];
   const adjudicationsDir = join(directory, 'adjudications');
   const existingAdjudications = existsSync(adjudicationsDir) ? readdirSync(adjudicationsDir).filter((n) => n.endsWith('.json')).map((n) => join(adjudicationsDir, n)) : [];
   validate('run', runPath, '--receipts', runPath, ...(existingAdjudications.length ? existingAdjudications.flatMap((p) => ['--adjudication', p]) : ['--no-adjudications']));
@@ -78,9 +93,9 @@ try {
     .flatMap((r) => read(join(directory, 'passes', `${r.file}.json`)).payload.findings.map((f) => f.id));
   const knownFile = join(scratch, 'known-ids.json');
   writeFileSync(knownFile, JSON.stringify(knownIds));
-  validate('envelope', envelopePath, ...context, '--known-ids', knownFile);
+  validate('envelope', envelopePath, ...context, '--receipt', '--known-ids', knownFile);
   const knownAdjudicated = existingAdjudications.filter((p) => p !== join(adjudicationsDir, `${stage}-r${round}.json`))
-    .flatMap((p) => read(p).adjudications.map((a) => a.finding_id));
+    .flatMap((p) => read(p).adjudications.flatMap(adjudicationSources).map((a) => a.finding_id));
   const adjudicatedFile = join(scratch, 'known-adjudicated.json');
   writeFileSync(adjudicatedFile, JSON.stringify(knownAdjudicated));
   const roundPasses = (record.receipts ?? []).filter((r) => r.kind === 'pass' && r.file.startsWith(`${stage}-r${round}-`) && r.file !== name).map((r) => join(directory, 'passes', `${r.file}.json`));
@@ -90,12 +105,16 @@ try {
     writeFileSync(adjudicationPath, readFileSync(realpathSync(resolve(root, o.adjudication))));
     const a = read(adjudicationPath);
     if (a.run_id !== record.run_id || a.stage !== stage || a.round !== round || a.reviewed_head !== head) fail('adjudication scope does not match pass');
-    validate('adjudication', adjudicationPath, ...[...roundPasses, envelopePath].flatMap((p) => ['--pass', p]), ...context, '--known-adjudicated', adjudicatedFile);
     const target = join(adjudicationsDir, `${stage}-r${round}.json`);
-    if (existsSync(target) && !readFileSync(target).equals(readFileSync(adjudicationPath))) fail('immutable adjudication already exists with different bytes');
+    const retained = existsSync(target);
+    if (retained && !readFileSync(target).equals(readFileSync(adjudicationPath))) fail('immutable adjudication already exists with different bytes');
+    // Bind every pass. New receipts must explain changed group membership.
+    // Plain retained decisions may predate grouping.
+    validate('adjudication', adjudicationPath, ...[...roundPasses, envelopePath].flatMap((p) => ['--pass', p]),
+      ...context, '--known-adjudicated', adjudicatedFile, ...(retained ? [] : ['--receipt']));
     // The writer's P2-filing rule, refused here before any receipt is written;
     // a byte-identical replay of a published round is retained, not new.
-    if (!existsSync(target)) {
+    if (!retained) {
       const { unreferencedP2Filing } = await import(pathToFileURL(join(support, 'run-record.mjs')).href);
       const unreferenced = unreferencedP2Filing(a);
       if (unreferenced !== null) fail(unreferenced);
@@ -136,13 +155,14 @@ try {
   }
   // The exit engine counts a substitute only from this policy's own fallback
   // chain. A receipted pass it does not count would block the slot for good.
-  const { finder } = envelope.payload, fallbacks = resolution.stages?.[stage]?.finder_fallbacks ?? [];
+  const recordedPolicy = read(join(directory, 'policy.json'));
+  const { finders: configuredSlots } = confidenceFinderPlan(recordedPolicy, stage);
+  const { finder } = envelope.payload, fallbacks = confidenceFinderPlan(resolution, stage)?.finder_fallbacks ?? [];
   if (finder !== slot && !fallbacks.includes(finder)) fail(`finder ${finder} is not a configured ${stage} fallback for slot ${slot} (${fallbacks.join(', ') || 'none'})`);
   // All input refusals above precede the first writer invocation. Receipt and
   // adjudication publication, including replay, belong to the shared writer.
   const writer = (command, ...a) => execute(process.execPath, [join(support, 'run-record.mjs'), command, '--slate', o.slate, '--session', o.session, '--run-id', record.run_id, ...a], [0], { ...process.env, RUN_RECORD_OWNER_TOKEN: token });
   writer('receipt', '--pass', envelopePath);
-  const configuredSlots = read(join(directory, 'policy.json')).stages[stage].finders;
   const currentRecord = read(runPath);
   const receipts = currentRecord.receipts ?? [];
   const missingSlots = configuredSlots.filter((configured) => !receipts.some((receipt) =>

@@ -14,7 +14,9 @@
       "adjudications": {
         "items": {
           "properties": {
-            "disposition": { "enum": ["fix", "restructure", "delete", "decline", "file", "defer"] }
+            "disposition": { "enum": ["fix", "restructure", "delete", "decline", "file", "defer"] },
+            "sources": { "maxItems": 0 },
+            "match_reason": { "maxLength": 0 }
           }
         }
       }
@@ -87,6 +89,27 @@
         "finding_id": {
           "type": "string",
           "pattern": "^(challenge|review|integration)-r[1-9][0-9]*-[a-z0-9-]+-[1-9][0-9]*$"
+        },
+        "match_reason": {
+          "description": "In challenge or review, explain any difference from the suggested group of findings. Required on each changed decision, including each singleton separated from a suggested match. Cite why the reports identify the same defect or distinct defects.",
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "sources": {
+          "description": "For a shared confidence decision, list its actual pass findings at the same location, including the representative. Each finder occurs once. The entry's finding_id and reviewer_priority identify the strongest source in this decision (ties by finding id). Use that id for settlements and splits. Omit sources for a single finding or a legacy entry.",
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["finding_id", "finder", "reviewer_priority"],
+            "properties": {
+              "finding_id": { "type": "string", "pattern": "^(challenge|review)-r[1-9][0-9]*-[a-z0-9-]+-[1-9][0-9]*$" },
+              "finder": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+              "reviewer_priority": { "enum": ["P0", "P1", "P2", "P3"] }
+            }
+          }
         },
         "reviewer_priority": {
           "description": "A copy of the finding's own reviewer-asserted priority, carried here so reviewer-vs-orchestrator disagreement is measurable from this document alone, without re-reading the pass (specs/dev-flow-v2.md: 'the raw reviewer output is kept so reviewer-vs-orchestrator disagreement can be measured'). The validator's run-context mode still cross-checks it against the originating pass's finding. null for stage integration ONLY: an integrator finding carries no reviewer-asserted priority to copy — there is no reviewer pass — so there is nothing to be null instead of copying incorrectly. Non-null (one of P0-P3) is still required for challenge/review. The validator enforces which is which by stage; this schema only bounds the shape (a string here is always P0-P3, never an arbitrary string).",

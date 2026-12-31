@@ -138,6 +138,7 @@ import process from 'node:process'
 import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { adjudicationSources, hasExplicitGrouping, mismatchedGroup, representativeSource } from './dev-flow-exit.mjs'
 import { createSchemaValidator } from './lib/json-schema-subset.mjs'
 import { authorizedCeiling, isAuthorizedOverCap, integrationCycleAccounting, validateCapAuthorizations, contiguousRounds } from './lib/cap-authorizations.mjs'
 import { carriedFindings, carriedPriorityLabel, directiveLabel, exhaustedRounds, replayDirectives } from './lib/directives.mjs'
@@ -454,6 +455,21 @@ function validateVerdictShape(verdict, file) {
   ) {
     fail(`${file}: next_round, if present, must be null or a positive integer`)
   }
+  if (verdict.shortfalls !== undefined) {
+    if (!Array.isArray(verdict.shortfalls)) fail(`${file}: shortfalls must be an array`)
+    const rounds = new Set()
+    for (const item of verdict.shortfalls) {
+      if (item?.code !== 'finder-shortfall' || !['challenge', 'review'].includes(item.stage) || item.stage !== verdict.stage ||
+          !Number.isSafeInteger(item.round) || item.round < 1 || rounds.has(item.round) ||
+          !Number.isSafeInteger(item.requested) || !Array.isArray(item.completed) ||
+          item.completed.length === 0 || item.completed.length >= item.requested ||
+          new Set(item.completed).size !== item.completed.length ||
+          item.completed.some((id) => typeof id !== 'string' || !/^[a-z0-9-]+$/.test(id))) {
+        fail(`${file}: invalid finder shortfall`)
+      }
+      rounds.add(item.round)
+    }
+  }
   if (verdict.incomplete_round !== undefined && !(Number.isInteger(verdict.incomplete_round) && verdict.incomplete_round >= 1)) {
     fail(`${file}: incomplete_round, if present, must be a positive integer`)
   }
@@ -738,6 +754,25 @@ function renderPolicyDisclosureEntry(disclosure) {
 
 // ── finding index ──────────────────────────────────────────────────────
 
+// Join and validate every source against its own pass. The representative
+// is the only row to render, carry or settle.
+function* sourceEntries(doc, file) {
+  for (const decision of doc.adjudications) {
+    const sources = adjudicationSources(decision)
+    if (decision.sources) {
+      const best = representativeSource(sources)
+      if (best.finding_id !== decision.finding_id || best.reviewer_priority !== decision.reviewer_priority ||
+          new Set(sources.map((source) => source.finder)).size !== sources.length) {
+        fail(`${file}: invalid source attribution for ${decision.finding_id}`)
+      }
+    }
+    for (const source of sources) {
+      const secondary = source.finding_id !== decision.finding_id
+      yield { entry: secondary ? { ...decision, ...source } : decision, source, secondary }
+    }
+  }
+}
+
 // A finding's identity is the SAME across the adjudication entry and its
 // originating pass (specs/dev-flow-v2.md: "a finding id is unique within the
 // run by construction"). This joins the two so a projection can render
@@ -797,8 +832,19 @@ function buildFindingIndex(record, options = {}) {
   const entries = []
   const seenFindingIds = new Map()
   for (const { file, doc } of record.adjudications) {
-    for (const entry of doc.adjudications) {
+    if (hasExplicitGrouping(doc.adjudications)) {
+      const passes = record.passes.filter(({ envelope: { payload } }) => payload.stage === doc.stage && payload.round === doc.round)
+      // Audit records can omit an entire round's passes. Even an empty
+      // findings list is evidence once a pass for this round is supplied.
+      if (passes.length) {
+        const findings = passes.flatMap(({ envelope: { payload } }) => payload.findings.map((finding) => ({ ...finding, finder: payload.finder })))
+        const mismatch = mismatchedGroup(doc.adjudications, findings)
+        if (mismatch) fail(`${file}: sources of ${mismatch.finding_id} do not match the round's findings by location and substance`)
+      }
+    }
+    for (const { entry, source, secondary } of sourceEntries(doc, file)) {
       const idMatch = FINDING_ID.exec(entry.finding_id)
+      if (source.finder && source.finder !== idMatch?.[3]) fail(`${file}: source finder disagrees with ${source.finding_id}`)
       if (!idMatch) fail(`${file}: malformed finding id ${entry.finding_id}`)
       // The finding id's own stage/round segments are a second, independent
       // encoding of where this finding belongs (specs/dev-flow-v2.md: ids
@@ -823,6 +869,7 @@ function buildFindingIndex(record, options = {}) {
       seenFindingIds.set(entry.finding_id, file)
       entries.push({
         entry,
+        secondary,
         stage: doc.stage,
         round: doc.round,
         reviewed_head: doc.reviewed_head,
@@ -920,7 +967,7 @@ function buildFindingIndex(record, options = {}) {
       fail(`verdict.json: verified finding ${findingId} has no supplied adjudication`)
     }
   }
-  return entries
+  return options.includeSources ? entries : entries.filter((row) => !row.secondary)
 }
 
 const EXPECTED_REFERENCE_TYPE = { fix: 'sha', decline: 'comment_id', file: 'issue_number' }
@@ -955,7 +1002,8 @@ function validateCrossDocumentConsistency(record, options = {}) {
   } catch (error) {
     fail(`run.json: ${error.message}`)
   }
-  const rows = buildFindingIndex(record, options)
+  const sourceRows = buildFindingIndex(record, { ...options, includeSources: true })
+  const rows = sourceRows.filter((row) => !row.secondary)
   const byId = new Map(rows.map((row) => [row.entry.finding_id, row]))
 
   // buildSettlementIndex() itself rejects a duplicate settlement for one
@@ -1053,7 +1101,7 @@ function validateCrossDocumentConsistency(record, options = {}) {
     }
   }
 
-  for (const row of rows) {
+  for (const row of sourceRows) {
     // "disposition: defer is rejected for stage integration" is a receipt
     // check in the schema family's own validator (adjudication.schema.json's
     // $comment; ai/schemas/README.md "Field-shape decisions"), not a
@@ -1468,9 +1516,13 @@ function tableRow(row) {
       ? entry.adjudicated_priority
       : `${entry.adjudicated_priority} (override: ${escapeCell(entry.override.reason)})`
   const action = `${entry.disposition} — ${escapeCell(entry.reason)}`
-  return `| ${entry.finding_id} | ${entry.reviewer_priority ?? 'n/a'} | ${adjudicated} | ${classification(
+  const sources = adjudicationSources(entry)
+  const ids = sources.map((source) => source.finding_id).join(', ')
+  const priorities = sources.map((source) => source.reviewer_priority ?? 'n/a').join(', ')
+  const match = entry.match_reason ? ` (match rationale — ${escapeCell(entry.match_reason)})` : ''
+  return `| ${ids} | ${priorities} | ${adjudicated} | ${classification(
     row
-  )} | ${escapeCell(summary(row))} | ${action} | ${provenance(row)} |`
+  )} | ${escapeCell(summary(row))}${match} | ${action} | ${provenance(row)} |`
 }
 
 // Unlike adjudication-record/blocker-comment (audit trails that still carry
@@ -1598,6 +1650,10 @@ function roundLabel(record, doc) {
 
 function renderOneRoundTable(record, doc, rows) {
   const lines = [`<details>`, `<summary>${doc.stage} ${roundLabel(record, doc)} — reviewed ${doc.reviewed_head}</summary>`, '']
+  const shortfall = record.verdict?.shortfalls?.find((item) => item.stage === doc.stage && item.round === doc.round)
+  if (shortfall) {
+    lines.push(`Finder shortfall — ${shortfall.completed.length} of ${shortfall.requested} completed (${shortfall.completed.join(', ')}).`, '')
+  }
   lines.push(tableHeader())
   for (const row of rows) lines.push(tableRow(row))
   lines.push('', '</details>')
