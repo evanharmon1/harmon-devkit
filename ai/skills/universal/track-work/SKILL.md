@@ -868,6 +868,12 @@ with the parent of the retained run directories as `$runs`. For copied archives,
 point `$policy_root` at the checkout whose `.devflow.toml` governs the runs.
 Inside that checkout, including subdirectories, `--repo-root` defaults to its
 Git root. Evidence and confidence-stage exit checks still apply.
+One checkout supplies one policy. In a mixed-policy archive, runs that
+fail policy drift checks leave recurrence coverage incomplete.
+
+The example covers a single actor and can miss recurrence across actors.
+For repository-wide coverage, repeat `--trusted-actor-id` for every trusted
+actor or pass `--trusted-actors-file` with the full `trusted_actor_ids` list.
 
 Retro counts the latest attribution per fix issue within the reporting
 window. Conflicting values at the latest timestamp make that issue
