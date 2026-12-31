@@ -406,8 +406,14 @@ echo "==> only lane worktrees take leases and only completed removal returns the
     new successor --lane >/dev/null
     [ "$(lease_count)" -eq 1 ] || fail "a stale Git record held a lease"
     [ -z "$(find "$neighbor_admin" -name 'dev-flow*' -print -quit)" ] || fail "lease debris blocks stale Git cleanup"
-    rm_wt neighbor >/dev/null
+    rm_wt neighbor >"$test_tmp/reclaimed" 2>&1
+    if grep -q 'cleanup deferred' "$test_tmp/reclaimed"; then fail "reclaimed lease left a stale private binding"; fi
     [ "$(lease_count)" -eq 1 ] || fail "late stale cleanup took the new owner's lease"
+    git -C "$fixture" worktree add -q "$neighbor" neighbor
+    node "$helper" lease "$neighbor" >/dev/null
+    [ "$(lease_count)" -eq 2 ] || fail "reclaimed name could not be leased alongside the successor"
+    rm_wt neighbor >/dev/null
+    [ "$(lease_count)" -eq 1 ] || fail "late teardown released the successor"
     rm_wt successor >/dev/null
     [ "$(lease_count)" -eq 0 ] || fail "teardown leaked the lease"
 
