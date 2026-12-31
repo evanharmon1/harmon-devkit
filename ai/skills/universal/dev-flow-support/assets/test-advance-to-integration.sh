@@ -246,16 +246,27 @@ console.log('PASS: only an advance verdict on the captured head starts the chain
   mkdirSync(pool)
   const env = { DEVFLOW_GATE_DIR: pool, DEVFLOW_PORT_START: 'ambient', DEVFLOW_PORT_END: 'ambient',
     DEVFLOW_SANDBOX: 'ambient', STUB_LEASE: trace, STUB_SECURITY: '1' }
-  const advance = (mode = '1') => lane.advance({ ...env, STUB_SECURITY: mode },
-    ['--repo-root', lane.repo, '--security-timeout-sec', '1'], { cwd: tmp })
+  const advance = (mode = '1', root = lane.repo) => lane.advance({ ...env, STUB_SECURITY: mode },
+    ['--repo-root', root, '--security-timeout-sec', '1'], { cwd: tmp })
   resetStubs()
   expect(advance(), 3, 'terminal-blocker', 'legacy unleased task')
   assert.equal(readFileSync(trace, 'utf8'), 'ambient ambient ambient\n')
   const launcher = join(skills, 'orchestrate/assets/provision-lane.mjs')
+  const marker = join(lane.repo, '.git/dev-flow-lease-main.json')
+  assert.ok(!existsSync(marker), 'legacy gate allocated a grant')
   execFileSync(process.execPath, [launcher, 'lease', lane.repo], { cwd: tmp, env: { ...baseEnv, ...env } })
-  const { id, environment } = read(join(lane.repo, '.git/dev-flow-lease-main.json'))
+  const { id, environment } = read(marker)
   const binding = join(lane.dir, 'lane-lease.json')
   const lease = { run_id: lane.record().run_id, generation: 1, id }
+  assert.ok(!existsSync(binding), 'solo run unexpectedly bound a lease')
+  expect(advance(), 3, 'terminal-blocker', 'standalone leased task')
+  assert.equal(readFileSync(trace, 'utf8'), [environment.DEVFLOW_PORT_START, environment.DEVFLOW_PORT_END,
+    environment.DEVFLOW_SANDBOX].join(' ') + '\nlocked\n', 'solo gate ignored its checkout lease')
+  resetStubs()
+  renameSync(join(pool, 'lane-0.json'), join(pool, 'lost'))
+  expect(advance(), 3, 'terminal-blocker', 'lost standalone grant')
+  assert.equal(calls(), '', 'lost standalone lease reached the gate')
+  renameSync(join(pool, 'lost'), join(pool, 'lane-0.json'))
   put(binding, lease)
   expect(advance(), 3, 'terminal-blocker', 'leased task fails')
   assert.equal(readFileSync(trace, 'utf8'), [environment.DEVFLOW_PORT_START, environment.DEVFLOW_PORT_END,
@@ -264,19 +275,39 @@ console.log('PASS: only an advance verdict on the captured head starts the chain
   expect(timeout, 3, 'terminal-blocker', 'leased task timeout')
   assert.match(timeout.stderr, /ETIMEDOUT/)
   assert.ok(!calls().includes('gh '))
-  for (const change of [{ generation: 2 }, { run_id: 'other' }, { id: '00000000-0000-4000-8000-000000000000' }]) {
+  for (const change of [{ generation: 2 }, { run_id: 'other' }, { id: undefined }, { id: '00000000-0000-4000-8000-000000000000' }]) {
     resetStubs()
     put(binding, { ...lease, ...change })
     expect(advance(), 3, 'terminal-blocker', 'stale lease')
     assert.equal(calls(), '', 'invalid lease reached a gate or PR operation')
   }
   put(binding, lease)
+  // A Git failure during the locked second checkout check keeps its own
+  // blocked outcome. Only the owner runs this check with the admin lock.
+  const gitStub = join(bin, 'git')
+  writeFileSync(gitStub, `#!/usr/bin/env bash
+if [ "$*" = 'status --porcelain' ] && ! perl -MFcntl=:flock -e 'open(my $d, "<", shift) or die; exit(flock($d, LOCK_EX | LOCK_NB) ? 0 : 1)' "${lane.repo}/.git"; then
+  exit 77
+fi
+exec "${execFileSync('which', ['git'], { encoding: 'utf8' }).trim()}" "$@"
+`)
+  chmodSync(gitStub, 0o755)
+  const gitError = advance()
+  rmSync(gitStub)
+  expect(gitError, 2, 'terminal-blocker', 'locked checkout Git failure')
+  assert.match(gitError.stderr, /git status failed \(exit 77\)/)
+  assert.doesNotMatch(gitError.stderr, /could not verify lane lease/)
   const feature = join(lane.repo, '.git/feature.mjs')
   writeFileSync(feature, `import { writeFileSync } from 'node:fs'; writeFileSync(process.env.STUB_LEASE, 'feature')`)
   rmSync(trace)
   renameSync(launcher, launcher + '.trusted')
   symlinkSync(feature, launcher)
   expect(advance(), 3, 'terminal-blocker', 'feature launcher')
+  const subdir = join(lane.repo, 'subdir')
+  mkdirSync(subdir)
+  const nested = advance('1', subdir)
+  expect(nested, 3, 'terminal-blocker', 'feature launcher outside caller subdirectory')
+  assert.match(nested.stderr, /cannot load a lane launcher from the feature worktree/)
   assert.ok(!existsSync(trace), 'executed the feature launcher or the gate')
   rmSync(launcher)
   renameSync(launcher + '.trusted', launcher)
