@@ -1200,13 +1200,18 @@ review_envelope_context() {
     envelope_receiver="$(type -P "$1")" || exit 1
     # A dirty registry or a caller's override cannot redirect history.
     # Agent finders already bind to their merge-base registry at startup.
+    envelope_model_tiers='[]'
     if [ "$envelope_round" -gt 1 ] && [ "$2" != agent ]; then
-        (
+        envelope_model_tiers="$(
             bound_registry="$(mktemp "${TMPDIR:-/tmp}/review-registry.XXXXXX")" || exit 2
             trap 'rm -f -- "$bound_registry"' EXIT
             finder_agent_file "$envelope_merge_base" agent-registry.json 4194304 >"$bound_registry" || exit 2
             finder_binding_check "$bound_registry" "$envelope_finder" "$envelope_stage" "$2"
-        ) || exit "$?"
+            # A substituted CLI model need not be the one named by the policy.
+            jq -c --arg harness "$envelope_harness" --arg model "$3" '
+                [.families[]? | .models[]? | select(.cli_ids[$harness] == $model) | .tier] | unique
+            ' "$bound_registry"
+        )" || exit "$?"
     fi
     envelope_prior="$(review_envelope_history "$3")" || exit "$?"
     envelope_data_token="$(node -p 'require("node:crypto").randomUUID()')" || exit 1
@@ -1325,18 +1330,19 @@ review_envelope_publish() {
 review_envelope_history() {
     node --input-type=module - "$envelope_support_dir" "$envelope_record_dir" \
         "$envelope_run_id" "$envelope_initiated_by" "$envelope_stage" "$envelope_round" "$envelope_head" "$envelope_merge_base" \
-        "$envelope_slot" "$envelope_finder" "$envelope_harness" "$1" "$envelope_tier" \
+        "$envelope_slot" "$envelope_finder" "$envelope_harness" "$1" "$envelope_tier" "$envelope_model_tiers" \
         "$envelope_receiver" "$(type -P gitleaks || true)" "${2:-}" <<'NODE'
-import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [support, dir, runId, initiator, stage, roundArg, head, base, slot, finder, harness, model, tier, receiver, scanner, answer] = process.argv.slice(2)
+const [source, dir, runId, initiator, stage, roundArg, head, base, slot, finder, harness, model, tier, modelTiers, receiver, scanner, answer] = process.argv.slice(2)
 const round = Number(roundArg)
-const load = file => import(pathToFileURL(join(support, file)))
 const tmpDir = mkdtempSync(join(tmpdir(), 'review-history-'))
+const support = join(tmpDir, 'assets')
+const load = file => import(pathToFileURL(join(support, file)))
 // Only fixed diagnostics may escape. Parse errors, validator output and
 // scanner reports can all quote bytes that must never reach a terminal.
 class Refusal extends Error {}
@@ -1349,8 +1355,20 @@ function trustedExecutable(path, label) {
 }
 let compatible = false
 try {
-  // Import only after the governing-input guard. An older pin can have
-  // every filename but lack an export or a transitive dependency.
+  // The checkout selects the package location only. Read regular blobs at
+  // the captured base into the private history directory before any import,
+  // including the validator's transitive dependencies and sibling schemas.
+  const root = relative(process.cwd(), source)
+  if (!root || root.split('/').includes('..')) throw Error()
+  const git = (...args) => execFileSync('git', args, { stdio: 'pipe', maxBuffer: 4194304 })
+  for (const entry of git('ls-tree', '-rz', base + ':' + root).toString().split('\0').filter(Boolean)) {
+    const match = /^100(?:644|755) blob ([0-9a-f]+)\t(.+)$/.exec(entry)
+    if (!match || match[2].split('/').includes('..')) throw Error()
+    const file = join(support, match[2])
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, git('cat-file', 'blob', match[1]), { flag: 'wx' })
+  }
+  // Older pins can have every filename but lack an export or dependency.
   const { validateReceipts, validateAdjudicationSchema, assembleLogicalRounds, isAncestorOrEqual, confidenceFinderPlan } = await load('dev-flow-exit.mjs')
   const { epochBoundary, epochErrors, replayDirectives, offRouteDirective, nextConfidenceRound, exhaustedRounds } = await load('lib/directives.mjs')
   const { adjudicatedRounds, resolvedSlots, stageInvocations, receiptDigest, producerRefusal } = await load('run-record.mjs')
@@ -1402,7 +1420,10 @@ try {
   if (!Array.isArray(fallbacks) || (finder !== slot && !fallbacks.includes(finder))) {
     throw new Refusal('finder is not an authorized fallback')
   }
-  if (policy && producerRefusal(policy, slots, { stage, slot, finder, producer: { harness, model, tier } })) {
+  // Apply the writer's floor and tier aliases to both the label and any
+  // known CLI identity, without changing admission for unrelated receipts.
+  if (policy && [tier, ...JSON.parse(modelTiers)].some(candidate =>
+      producerRefusal(policy, slots, { stage, slot, finder, producer: { harness, model, tier: candidate } }))) {
     throw new Refusal('finder producer is not admitted by run policy')
   }
   const adjudicated = adjudicatedRounds(dir, stage)
