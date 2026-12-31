@@ -3053,6 +3053,8 @@ function writeScenario(name, db) {
   const foreign = { ...retry, pr: { number: 9901, url: "https://github.com/other/repo/pull/9901" } };
   delete foreign.pr_bindings;
   writeFileSync(path.join("${tmp}", "foreign-retry.json"), JSON.stringify({ ...foreign, ...deriveDefaultChains(foreign) }));
+  foreign.pr.url += "?diff=split#discussion";
+  writeFileSync(path.join("${tmp}", "foreign-query.json"), JSON.stringify({ ...foreign, ...deriveDefaultChains(foreign) }));
   const history = JSON.parse(readFileSync("ai/schemas/fixtures/plan/valid/lane-profiles-adoption.json"));
   history.revisions = chain(history.revisions.map(({ seq, at, reason, plan }) => {
     for (const lane of plan.lanes) if (lane.run_id === "run-935-plan") lane.run_id = "evidence-run-arbitrary";
@@ -3112,6 +3114,7 @@ function writeScenario(name, db) {
   const arbitraryPr = evidenceSummaryComment(TRUSTED_ORCHESTRATOR, "orchestrator", arbitraryPrRunId, "integration", "pr", null, 1, at);
   const arbitraryIssue = evidenceSummaryComment(TRUSTED_ORCHESTRATOR, "orchestrator", arbitraryPrRunId, "review", "issue", 1, 1, at);
   const arbitraryPrBody = {
+    escaped_defects: chain([defect]),
     schema: 2, run_id: arbitraryPrRunId, initiated_by: "human", started_at: at,
     stage_transitions: lifecycleTo("integration", at),
     interventions: chain([]), settlements: chain([]), outcome: null,
@@ -3122,6 +3125,24 @@ function writeScenario(name, db) {
     ],
     promotion: null,
   };
+  // The second revision records delivery. Only the same run can constrain this PR.
+  for (const variant of ["bound", "other-run", "wrong-pr", "wrong-repo"]) {
+    const history = JSON.parse(readFileSync("ai/schemas/fixtures/plan/valid/recomputed.json"));
+    history.revisions = chain(history.revisions.map(({ seq, at, reason, plan }) => {
+      const item = plan.issues[0];
+      item.number = plan.lanes[0].issue = plan.waves[0].issues[0] = 192;
+      item.url = variant === "wrong-repo" ? "https://github.com/other/repo/issues/192#note" : "https://github.com/o/r/issues/192";
+      plan.lanes[0].run_id = arbitraryPrRunId;
+      if (seq && variant === "other-run") {
+        plan.lanes[0].run_id = "another-run";
+        plan.lanes[0].branch = "another";
+        plan.lanes[0].expansions = [];
+      }
+      if (seq) item.pr = ["wrong-pr", "other-run"].includes(variant) ? 9192 : 9191;
+      return { seq, at, reason, plan };
+    }));
+    writeFileSync(path.join("${tmp}", variant + "-delivery.json"), JSON.stringify(history));
+  }
   const arbitraryPrDir = path.join("${tmp}", "local-records", arbitraryPrRunId);
   mkdirSync(arbitraryPrDir, { recursive: true });
   writeFileSync(path.join(arbitraryPrDir, "run.json"), JSON.stringify({ ...arbitraryPrBody, ...deriveDefaultChains(arbitraryPrBody) }, null, 2));
@@ -4637,6 +4658,18 @@ jq -e '.escapes | .incomplete_issues == [] and .by_finder.old == 1 and (.provisi
 rc=0
 "${escape_stats[@]}" --run run-801-2 --json >"$tmp/foreign-result" 2>&1 || rc=$?
 [ "$rc" = 3 ] && grep -Fq 'ownership' "$tmp/foreign-result" || failed_cases+=(foreign-single)
+# An in-root alias can be selected even though the inventory lists no matching directory.
+mkdir "$archive/storage"
+mv "$archive/run-801-2" "$archive/storage/"
+ln -s storage/run-801-2 "$archive/run-801-2"
+out="$("${escape_stats[@]}" --json)"
+jq -e '.escapes | .incomplete_issues == [801] and .total == 2' <<<"$out" >/dev/null || failed_cases+=(foreign-alias)
+mv "$archive/run-801-2" "$tmp/retry-link"
+mv "$archive/storage/run-801-2" "$archive/"
+cp "$tmp/foreign-query.json" "$retry"
+out="$("${escape_stats[@]}" --json)"
+jq -e '.escapes | .incomplete_issues == [801] and .total == 2' <<<"$out" >/dev/null || failed_cases+=(foreign-query)
+
 cp "$tmp/pr-retry" "$retry"
 
 echo "== noncanonical deleted issue registration uses its validated owner plan =="
@@ -4693,6 +4726,29 @@ for field in branch repo; do
     jq --arg field "$field" '.[$field] = {toString:null}' "$lane/branch.json" >"$tmp/copied/evidence-run-arbitrary/branch.json"
     out="$(DFSTATS_DB="$tmp/retired.json" "${copied[@]}" 2>&1)" &&
         jq -e '.escapes | .incomplete_inventory and .total == 0' <<<"$out" >/dev/null || failed_cases+=("bad-$field")
+done
+echo "== only the authenticated issue can select the planned delivery =="
+delivery_id=evidence-pr-only-arbitrary
+delivery_plan="$tmp/delivery/slates/recomputed-slate"
+mkdir -p "$tmp/delivery/runs" "$delivery_plan"
+cp -R "$tmp/local-records/$delivery_id" "$tmp/delivery/runs/"
+echo recomputed-slate >"$tmp/delivery/runs/$delivery_id/owner-slate"
+delivery=(node "$stats" --repo o/r --trusted-actor-id 9001 --record-dir "$tmp/delivery/runs" --json)
+for variant in bound other-run wrong-pr wrong-repo; do
+    cp "$tmp/$variant-delivery.json" "$delivery_plan/plan.json"
+    rc=0
+    single="$(DFSTATS_DB="$tmp/scenarios/$delivery_id.json" "${delivery[@]}" --run "$delivery_id" 2>&1)" || rc=$?
+    out="$(DFSTATS_DB="$tmp/scenarios/$delivery_id.json" "${delivery[@]}")"
+    if [[ "$variant" == bound || "$variant" == other-run ]]; then
+        [ "$rc" = 0 ] && jq -e '.issue == 192 and .escape.finder == "bot"' <<<"$single" >/dev/null ||
+            failed_cases+=("$variant-single")
+        jq -e '.escapes | .total == 1 and .incomplete_issues == [] and (.provisional | not)' <<<"$out" >/dev/null ||
+            failed_cases+=("$variant-aggregate")
+    else
+        [[ "$rc" == 3 && "$single" != *"#191"* ]] || failed_cases+=("$variant-single")
+        jq -e '.escapes | .total == 0 and .incomplete_issues == [192]' <<<"$out" >/dev/null ||
+            failed_cases+=("$variant-aggregate")
+    fi
 done
 [ "${#failed_cases[@]}" = 0 ] || fail "incorrect registration scope: ${failed_cases[*]}"
 

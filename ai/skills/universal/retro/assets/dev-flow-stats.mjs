@@ -2236,7 +2236,7 @@ function invokeExitScriptVerificationOnly(exitScriptPath, { runDir, stage, polic
   return { verification: parsed };
 }
 
-function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComments, markers, untrustedMarkers, asOf, trustedActorIds, effectiveTrustAt, legacyAlsoPresent = false, repoRoot = process.cwd(), exitScriptPath = DEFAULT_EXIT_SCRIPT, commentsFor, retainedOnly) {
+function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComments, markers, untrustedMarkers, asOf, trustedActorIds, effectiveTrustAt, legacyAlsoPresent = false, repoRoot = process.cwd(), exitScriptPath = DEFAULT_EXIT_SCRIPT, commentsFor, { retainedOnly, archivePlans }) {
   const root = realpathSync(recordRoot);
   const runDir = resolveContainedPath(root, path.join(root, runId), `local run directory for ${JSON.stringify(runId)}`, { allowMissing: true });
   const runFileCandidate = path.join(runDir, "run.json");
@@ -2351,17 +2351,7 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
     // marker visibility still selects/authenticates the run at the requested
     // cutoff, but once selected its local state is explicitly current-state.
     const state = reconstructAsOf(body, null, body.started_at);
-    // The shared validator has verified the complete chain and chronology,
-    // including corrections after the requested reporting cutoff.
     const cutoff = asOf ? Date.parse(asOf) : Infinity;
-    state.escape = body.escaped_defects?.findLast((entry) => Date.parse(entry.at) <= cutoff) ?? null;
-    // Aggregate discovery already reconciled this run against the archive.
-    if (state.escape && !retainedOnly) {
-      const owner = archiveOwner(root, runId, body.pr, new Map());
-      if ((owner.repo && owner.repo !== repo.toLowerCase()) || (owner.issue && owner.issue !== issueNumber)) {
-        throw new EvidenceError("escape ownership conflicts with the requested repository or issue");
-      }
-    }
     const fetchedDestinations = new Set(["issue"]);
     const fetchedComments = issueComments.map((comment) => ({ ...comment, _fetchedFrom: "issue" }));
     const allMarkers = markers.map((observed) => ({ ...observed, comment: { ...observed.comment, _fetchedFrom: "issue" } }));
@@ -2465,6 +2455,16 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
     }
     assertEvidenceMarkerSequenceContiguity(body.evidence_comments, `${runId} registered evidence`);
     assertEvidenceMarkerSequenceContiguity(visibleMarkers, `${runId} visible evidence`);
+
+    // Only a bound, authenticated snapshot can contribute an escape. A PR
+    // probe on another issue has already returned as unverified above.
+    state.escape = body.escaped_defects?.findLast((entry) => Date.parse(entry.at) <= cutoff) ?? null;
+    if (state.escape) {
+      const owner = archiveOwner(root, runId, body.pr, archivePlans);
+      if ((owner.repo && owner.repo !== repo.toLowerCase()) || (owner.issue && owner.issue !== issueNumber)) {
+        throw new EvidenceError("escape ownership conflicts with the requested repository or issue");
+      }
+    }
 
     // ONE dev-flow-exit.mjs CLI invocation per confidence stage, unconditionally,
     // whenever this run directory exists at all (harmon-devkit#1001 ruling 1) —
@@ -2976,7 +2976,7 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
 }
 
 function harvestRunsForIssue(repo, issueNumber, {
-  trustedActorIds, asOf, recordDir = null, requestedRunId = null, retainedOnly = false,
+  trustedActorIds, asOf, recordDir = null, requestedRunId = null, retainedOnly = false, archivePlans,
   repoRoot = process.cwd(), exitScriptPath = DEFAULT_EXIT_SCRIPT,
   commentsFor = commentReader(repo),
 }, issueComments = commentsFor(issueNumber)) {
@@ -3016,10 +3016,13 @@ function harvestRunsForIssue(repo, issueNumber, {
     } else {
       try {
         const effectiveTrustAt = createRegistryTrustResolver(repo, trustedActorIds);
-        const loaded = loadLocalEvidenceRun(repo, recordDir, requestedRunId, issueNumber, issueComments, liveSummaries.trusted, liveSummaries.untrusted, asOf, trustedActorIds, effectiveTrustAt, false, repoRoot, exitScriptPath, commentsFor, retainedOnly);
+        const loaded = loadLocalEvidenceRun(repo, recordDir, requestedRunId, issueNumber, issueComments, liveSummaries.trusted, liveSummaries.untrusted, asOf, trustedActorIds, effectiveTrustAt, false, repoRoot, exitScriptPath, commentsFor, { retainedOnly, archivePlans });
         if (loaded.status !== "no-current-evidence" && (loaded.status !== "record-missing" || summaries.trusted.length > 0)) currentRun = loaded;
       } catch (err) {
-        if (err instanceof EvidenceError) return [{ status: "indeterminate", runId: requestedRunId, issueNumber, reason: err.message }];
+        if (err instanceof EvidenceError) {
+          const unverifiedPrOnly = !summaries.trusted.length && issueNumberFromRunId(requestedRunId) === null;
+          return [{ status: "indeterminate", runId: requestedRunId, issueNumber, unverifiedPrOnly, reason: err.message }];
+        }
         throw err;
       }
     }
@@ -3131,7 +3134,7 @@ function matchesRegistration(seen, reg) {
 
 // Publication requires a live lane and clone. Historical ownership survives
 // retirement. Validate each available slate once, including earlier revisions.
-function archiveOwner(root, id, pr, plans) {
+function archiveOwner(root, id, pr, plans = new Map()) {
   const branch = path.join(root, id, "branch.json");
   const owner = path.join(root, id, "owner-slate");
   const binding = existsSync(branch) ? readJsonFile(archiveFile(root, branch)) : undefined;
@@ -3143,7 +3146,7 @@ function archiveOwner(root, id, pr, plans) {
   if (binding?.repo !== undefined) repos.add(repository(binding.repo));
   function checkUrl(url, kind, number) {
     if (typeof url !== "string") throw new EvidenceError("invalid destination URL");
-    const match = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/(issues|pull)\/(\d+)\/?$/.exec(url);
+    const match = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/(issues|pull)\/(\d+)\/?$/.exec(url.split(/[?#]/, 1)[0]);
     if (!match) return; // Legacy links without a repository path assert no ownership.
     if (match[2] !== kind || Number(match[3]) !== number) throw new EvidenceError("invalid destination URL");
     repos.add(repository(match[1]));
@@ -3174,6 +3177,7 @@ function archiveOwner(root, id, pr, plans) {
         if (repo) repos.add(repo);
         const item = plan.issues.find(i => i.number === issue && itemRepository(plan, i) === repo);
         checkUrl(item?.url, "issues", issue);
+        if (item?.pr !== undefined && item.pr !== pr?.number) throw new EvidenceError("escape ownership conflicts with the planned delivery PR");
       }
     }
   }
@@ -3182,8 +3186,7 @@ function archiveOwner(root, id, pr, plans) {
 }
 
 // Local records can reveal gaps, never select runs for counting.
-function reconcileRegistrations(repo, options, candidates, destinations, coverage) {
-  const plans = new Map();
+function reconcileRegistrations(repo, options, candidates, destinations, coverage, plans) {
   let dir;
   try {
     const root = realpathSync(options.recordDir);
@@ -3312,13 +3315,14 @@ function discoverEscapes(repo, issues, options) {
     }
   }
 
-  reconcileRegistrations(repo, options, candidates, destinations, coverage);
+  const archivePlans = new Map();
+  reconcileRegistrations(repo, options, candidates, destinations, coverage, archivePlans);
   for (const [requestedRunId, candidate] of candidates) {
     const [number] = candidate.issues;
     let selected;
     if (!candidate.invalid && candidate.issues.size === 1) {
       try {
-        [selected] = harvestRunsForIssue(repo, number, { ...options, requestedRunId, retainedOnly: true }, options.commentsFor(number));
+        [selected] = harvestRunsForIssue(repo, number, { ...options, requestedRunId, retainedOnly: true, archivePlans }, options.commentsFor(number));
       } catch (error) {
         if (!(error instanceof EvidenceError || error instanceof GhError)) throw error;
       }
