@@ -6,7 +6,7 @@ import { readFileSync, existsSync, lstatSync, realpathSync, mkdtempSync, rmSync 
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
 import { join, resolve, dirname, basename } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -228,10 +228,36 @@ async function main(o, bind) {
   // 4. The configured pre-PR gate on exactly this head. Only exit 0 passes.
   const target = policy.gates?.pre_pr
   if (typeof target !== 'string' || target === '') stop(EXIT.security, 'the run policy names no pre_pr gate')
-  const runGate = ({ environment } = {}) => run('task', [target], {
-    stdio: ['ignore', 2, 2], timeout: o.timeout * 1000, killSignal: 'SIGKILL',
-    env: { ...process.env, ...environment },
-  })
+  const runGate = (grant) => {
+    const command = ['task', [target]]
+    const stdio = ['ignore', 2, 2]
+    const timeout = o.timeout * 1000
+    if (!grant) return run(...command, { stdio, timeout, killSignal: 'SIGKILL' })
+
+    // Give only this gate a process group. Keep both lease locks until the
+    // group has been signalled and its leader reaped, even on interruption.
+    return new Promise(resolve => {
+      const child = spawn(...command, { cwd: root, stdio, detached: true, env: { ...process.env, ...grant.environment } })
+      child.once('error', error => resolve({ error }))
+      if (!child.pid) return
+      let error
+      const cancel = code => {
+        if (error) return
+        error = { code }
+        try { process.kill(-child.pid, 'SIGKILL') } catch (e) {
+          if (e.code !== 'ESRCH') process.stderr.write(`${tool}: cannot stop gate group: ${e.message}\n`)
+        }
+      }
+      const signals = ['SIGINT', 'SIGHUP', 'SIGTERM', 'SIGQUIT']
+      for (const signal of signals) process.on(signal, cancel)
+      const timer = setTimeout(cancel, timeout, 'ETIMEDOUT')
+      child.once('exit', (status, signal) => {
+        clearTimeout(timer)
+        for (const name of signals) process.off(name, cancel)
+        resolve({ status, signal, error })
+      })
+    })
+  }
   let gate
   try {
     const runLease = join(directory, 'lane-lease.json')
@@ -261,7 +287,7 @@ async function main(o, bind) {
       const worktree = realpathSync(git('rev-parse', '--show-toplevel'))
       if (launcher.startsWith(worktree + '/')) throw new Error('cannot load a lane launcher from the feature worktree')
       const { withVerifiedLaneLease } = await import(pathToFileURL(launcher).href)
-      gate = withVerifiedLaneLease(root, lease.id, grant => {
+      gate = await withVerifiedLaneLease(root, lease.id, grant => {
         const current = read(pointerPath)
         if (current.run_id !== pointer.run_id || current.generation !== pointer.generation) {
           throw new Error('active run changed before the gate')

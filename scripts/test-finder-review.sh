@@ -2084,6 +2084,34 @@ adjudicate_prior() {
             adjudicated_priority:.priority,disposition:"fix",reason:"confirmed",evidence:"fixture",override:null}]}' "$@"
 }
 prior_slot=copilot-adversarial
+echo "==> envelope: a bound first-round primary needs its policy at dispatch and publication"
+(
+    prior_run_id=run-primary
+    prior_dry=0
+    erecord="$ework/.git/dev-flow-v2/runs/$prior_run_id"
+    epass="$erecord/passes/challenge-r1-copilot-adversarial.json"
+    mkdir -p "$erecord"
+    echo '{"run_id":"run-primary","initiated_by":"human","stage_transitions":[{"stage":"challenge"}],"receipts":[{"kind":"transition","stage":"challenge"}]}' >"$erecord/run.json"
+    echo '{"version":1,"run_id":"run-primary","branch":"feature"}' >"$erecord/branch.json"
+    refuse_prior "bound primary without a policy" 1 'missing run policy'
+    [ ! -e "$epass" ] && ! grep -Fq 'STUB-ARGV:' "$tmp/eerr" || fail "missing policy allowed a finder invocation"
+
+    echo '{"stages":{"challenge":{"finders":["copilot-adversarial"]}}}' >"$erecord/policy.json"
+    # Remove the policy after the stub answers, before the second history read.
+    cat >"$tmp/remove-policy.mjs" <<'NODE'
+import { renameSync } from 'node:fs'
+if (process.argv[1] === '-' && process.argv.at(-1)?.includes('/passes/.envelope.')) {
+  renameSync(process.env.RUN_POLICY, process.env.RUN_POLICY + '.saved')
+}
+NODE
+    NODE_OPTIONS="--import=$tmp/remove-policy.mjs" RUN_POLICY="$erecord/policy.json" \
+        refuse_prior "bound primary lost its policy before publication" 1 'missing run policy'
+    [ ! -e "$erecord/policy.json" ] && [ ! -e "$epass" ] && grep -Fq 'STUB-ARGV:' "$tmp/eerr" ||
+        fail "a lost policy did not block publication after dispatch"
+    mv "$erecord/policy.json.saved" "$erecord/policy.json"
+    prior_prompt 1 >"$tmp/out" 2>"$tmp/eerr" && [ "$(cat "$tmp/out")" = "$epass" ] && [ -s "$epass" ] ||
+        fail "a bound primary could not publish with its policy restored: $(tail -2 "$tmp/eerr")"
+)
 printf 'interrupted write\n' >"$erecord/passes/orphan.json"
 mv "$epass" "$tmp/seed-pass"
 prior_prompt 1 >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "an orphan blocked dispatch: $(cat "$tmp/eerr")"

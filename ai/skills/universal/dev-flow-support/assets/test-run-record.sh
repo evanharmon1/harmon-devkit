@@ -523,6 +523,11 @@ acquire s1 alice --issues 11,12,13,14
 [ "$(lock_scope s1)" = "alice:7:11,12,13,14" ] || fail "widening the reservation did not record the new issue set"
 pass "lock acquire --issues widens the reservation, keeping the recorded milestone"
 
+expect_refused "attribution on an unowned record" "existing owned run" \
+    rr alice escaped-defect --run-id run-a --introducing-pr 123 --missed-stage challenge --finder bot --class stale-cache
+[ ! -e "$state/runs/run-a/owner-slate" ] || fail "attribution claimed an unowned run"
+cmp -s "$run" "$tmp/run-a-unplanned.json" || fail "attribution changed an unowned record"
+
 new_run run-z
 cp "$state/runs/run-z/run.json" "$tmp/run-z.json"
 expect_refused "run outside the plan" "run run-z is not a lane in any revision of slate s1's plan" \
@@ -4814,6 +4819,13 @@ pass "legacy locks accept a supplied token with a warning; explicit recovery min
 # interventions; it must never adopt or overwrite an existing record.
 acquire planned-lane alice --issues 333
 PLAN_REVIEWER_TIER=economy write_plan planned-lane 333:run-planned-lane
+planned_escape() {
+    (cd "$repo" && node "$writer" escaped-defect --slate planned-lane --session alice \
+        --owner-token "$(token_for planned-lane)" --run-id run-planned-lane --introducing-pr 123 \
+        --missed-stage challenge --finder bot --class stale-cache --at 2026-01-01T00:00:30Z)
+}
+expect_refused "attribution before lane-init" "existing owned run" planned_escape
+[ ! -e "$state/runs/run-planned-lane" ] || fail "early attribution left run or ownership artifacts"
 node --input-type=module - "$asset_dir" "$state/slates/planned-lane/plan.json" >"$tmp/lane-policy.json" <<'NODE'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -4904,6 +4916,8 @@ jq -e '.schema == 2 and .receipts == [] and .stage_transitions[0].stage == "kick
 [ "$(jq -c '.disclosures' "$state/runs/run-planned-lane/policy.json")" = "$(jq -c '.disclosures' "$tmp/lane-policy.json")" ] ||
     fail "lane-init changed the policy reader's disclosures projection"
 [ "$(cat "$state/runs/run-planned-lane/owner-slate")" = planned-lane ] || fail "lane-init omitted slate binding"
+planned_escape >/dev/null
+jq -e '.escaped_defects[0].introducing_pr == 123' "$planned_record" >/dev/null || fail "owned lane lost attribution"
 (cd "$repo" && node "$writer" intervention --slate planned-lane --session alice \
     --owner-token "$(token_for planned-lane)" --run-id run-planned-lane --kind asked \
     --note 'planned-lane initialized' --at 2026-01-01T00:01:00Z) >/dev/null
