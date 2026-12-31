@@ -3177,7 +3177,7 @@ function archiveOwner(root, id, pr, plans = new Map()) {
         if (repo) repos.add(repo);
         const item = plan.issues.find(i => i.number === issue && itemRepository(plan, i) === repo);
         checkUrl(item?.url, "issues", issue);
-        if (item?.pr !== undefined && item.pr !== pr?.number) throw new EvidenceError("escape ownership conflicts with the planned delivery PR");
+        if (pr && item?.pr !== undefined && item.pr !== pr.number) throw new EvidenceError("escape ownership conflicts with the planned delivery PR");
       }
     }
   }
