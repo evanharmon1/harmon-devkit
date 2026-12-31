@@ -375,9 +375,20 @@ echo "==> only lane worktrees take leases and only completed removal returns the
     PATH="$bad_yq:$bad_jq:$PATH" new custom-caller >/dev/null
     caller="$fixture/.worktrees/custom-caller"
     printf 'dest: .agents/skills\n' >"$caller/.skills-sync.yaml"
-    new_in "$caller" custom --lane >/dev/null || fail "configured installation with spaces was ignored"
+    # A working v4 parser can report its version without the leading v.
+    alt_yq="$test_tmp/alternate-yq"
+    mkdir "$alt_yq"
+    export REAL_YQ
+    REAL_YQ="$(command -v yq)"
+    cat >"$alt_yq/yq" <<'EOF'
+#!/bin/sh
+if [ "$1" = --version ]; then echo 'yq (https://github.com/mikefarah/yq/) version 4.55.1'; exit 0; fi
+exec "$REAL_YQ" "$@"
+EOF
+    chmod +x "$alt_yq/yq"
+    PATH="$alt_yq:$PATH" new_in "$caller" custom --lane >/dev/null || fail "configured installation with working yq was ignored"
     [ -f "$DEVFLOW_GATE_DIR/lane-0.json" ] || fail "custom installation missed allocation"
-    rm_in "$caller" scripts/worktree-rm.sh custom >/dev/null
+    PATH="$alt_yq:$PATH" rm_in "$caller" scripts/worktree-rm.sh custom >/dev/null
     refute_exists "$DEVFLOW_GATE_DIR/lane-0.json" "configured helper missed release"
     unlink "$caller/.skills-sync.yaml"
     rm_wt custom-caller >/dev/null

@@ -3320,8 +3320,12 @@ function withBytesTemp(runDir, bytes, fn) {
   }
 }
 
+function passReceipts(record) {
+  return (record.receipts ?? []).filter((receipt) => receipt.kind === 'pass')
+}
+
 function receiptedPassNames(record) {
-  return (record.receipts ?? []).filter((receipt) => receipt.kind === 'pass').map((receipt) => receipt.file)
+  return passReceipts(record).map((receipt) => receipt.file)
 }
 
 // The envelope runners check the same round admission evidence as receipt.
@@ -3331,24 +3335,40 @@ export function receiptDigest(bytes) {
   return 'sha256:' + createHash('sha256').update(bytes).digest('hex')
 }
 
+// Parse or snapshot exactly the bytes checked against the receipt. Older
+// receipts without a digest still name their canonical pass.
+function receiptedPassBytes(runDir, { file, digest }) {
+  if (!SAFE_ID.test(file)) throw new Refusal(`invalid pass receipt name: ${file}`)
+  const source = join(runDir, 'passes', `${file}.json`)
+  let bytes
+  try {
+    bytes = readFileSync(source)
+  } catch {
+    throw new Refusal(`receipted pass not found: ${source}`)
+  }
+  if (digest !== undefined && digest !== receiptDigest(bytes)) throw new Refusal(`pass digest mismatch for ${file}`)
+  return bytes
+}
+
+function receiptedPayload(runDir, receipt) {
+  const bytes = receiptedPassBytes(runDir, receipt)
+  try {
+    return JSON.parse(bytes.toString('utf8')).payload
+  } catch {
+    throw new Refusal(`receipted pass is not valid JSON: ${receipt.file}`)
+  }
+}
+
 // Freeze only this round. Coverage and the adjudication validator must see
 // the same bytes that matched the receipt, even if a canonical file changes.
 function withRoundPasses(record, runDir, name, validate) {
-  const receipts = (record.receipts ?? []).filter(r => r.kind === 'pass' && r.file.startsWith(`${name}-`))
+  const receipts = passReceipts(record).filter(r => r.file.startsWith(`${name}-`))
   if (!receipts.length) throw new Refusal(`round ${name} has no receipted pass to adjudicate`)
   const scratch = mkdtempSync(join(tmpdir(), 'adjudicate-'))
   try {
-    const passes = receipts.map(({ file, digest }) => {
-      if (!SAFE_ID.test(file)) throw new Refusal(`invalid pass receipt name: ${file}`)
-      const source = join(runDir, 'passes', `${file}.json`)
-      let bytes
-      try {
-        bytes = readFileSync(source)
-      } catch {
-        throw new Refusal(`receipted pass not found: ${source}`)
-      }
-      if (digest !== undefined && digest !== receiptDigest(bytes)) throw new Refusal(`pass digest mismatch for ${file}`)
-      const snapshot = join(scratch, `${file}.json`)
+    const passes = receipts.map(receipt => {
+      const bytes = receiptedPassBytes(runDir, receipt)
+      const snapshot = join(scratch, `${receipt.file}.json`)
       publishExclusive(snapshot, bytes, 'pass')
       return snapshot
     })
@@ -3724,9 +3744,9 @@ function admitPass(record, envelope, runDir) {
   // A round's head is fixed from its first receipt to its adjudication; a
   // round whose head moved is invalidated and re-run, never mixed
   // (harmon-devkit#1445 owns that invalidation).
-  const others = receiptedPassNames(record)
-    .filter((file) => file.startsWith(`${stage}-r${round}-`))
-    .map((file) => readJson(join(runDir, 'passes', `${file}.json`), 'receipted pass').payload)
+  const others = passReceipts(record)
+    .filter(({ file }) => file.startsWith(`${stage}-r${round}-`))
+    .map((receipt) => receiptedPayload(runDir, receipt))
   const fixed = others.map((payload) => payload?.reviewed_head).find((value) => value !== reviewed)
   if (fixed !== undefined) refuse(`${stage} round ${round} is fixed at head ${fixed} by its receipted passes; a moved round is invalidated and re-run (harmon-devkit#1445), never mixed`)
   // The exit engine counts one finder for one slot of a round.
@@ -4045,11 +4065,8 @@ const SIDE_EFFECTS = {
       return { write: false, summary: `duplicate wakeup: the head, review cycle and review activity are unchanged since ${retained}, so no second pass was receipted` }
     }
     if (receipted) throw immutable()
-    const knownIds = receiptedPassNames(record).flatMap((file) => {
-      const path = join(runDir, 'passes', `${file}.json`)
-      if (!existsSync(path)) throw new Refusal(`run.json receipts pass ${file}, but ${path} does not exist`)
-      return (readJson(path, 'receipted pass').payload?.findings ?? []).map((finding) => finding.id)
-    })
+    const knownIds = passReceipts(record).flatMap((receipt) =>
+      (receiptedPayload(runDir, receipt)?.findings ?? []).map((finding) => finding.id))
     const failure = withBytesTemp(runDir, bytes, (snapshot) => withJsonTemp(runDir, knownIds, (known) =>
       runValidatorWith(['envelope', snapshot, '--run-id', record.run_id, '--initiated-by', record.initiated_by, '--known-ids', known, '--receipt',
         ...(integrator ? ['--integrator-record', runPath, '--codex-state', args['codex-state'] ?? '', '--codex-repo-dir', args['codex-repo-dir'] ?? ''] : [])])),

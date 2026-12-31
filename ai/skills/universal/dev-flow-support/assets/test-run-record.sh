@@ -585,6 +585,60 @@ if node "$asset_dir/validate-result-schemas.mjs" run "$tmp/bad-digest.json" --no
 fi
 pass "legacy and digested confidence receipts validate, malformed digests do not"
 
+# Admission uses both this round's peer heads and every round's finding IDs.
+(
+    repo="$tool_root"
+    state="$repo/.git/dev-flow-v2"
+    git -C "$repo" branch fixture-run-peers HEAD
+    new_run run-peers
+    write_plan s-peers 900956:run-peers
+    acquire s-peers alice
+    dir="$state/runs/run-peers"
+    head="$(git -C "$repo" rev-parse HEAD)"
+    echo '{"stages":{"challenge":{"finders":["codex-adversarial","copilot-adversarial"]}}}' >"$dir/policy.json"
+    peer_write() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-peers)" node "$writer" "$@" --slate s-peers --session alice --run-id run-peers) >/dev/null; }
+    for stage in claim implement verify challenge; do
+        peer_write transition --stage "$stage" --exit fixture --at 2026-01-01T00:01:00Z
+    done
+    fixtures="$repo/ai/schemas/fixtures/result.challenger.schema/valid"
+    jq --arg head "$head" '.run.run_id = "run-peers" | .head = $head | .payload.reviewed_head = $head |
+        .produced_at = "2026-01-01T00:02:00Z"' "$fixtures/empty-findings.json" >"$tmp/first-peer.json"
+    jq '.payload.finder = "copilot-adversarial"' "$tmp/first-peer.json" >"$tmp/second-peer.json"
+    peer_write receipt --pass "$tmp/first-peer.json"
+    first="$dir/passes/challenge-r1-codex-adversarial.json"
+    jq --slurpfile source "$fixtures/single-finding-null-line.json" '
+        .payload |= (.findings = $source[0].payload.findings | .counts = $source[0].payload.counts |
+        .attack_scenarios = $source[0].payload.attack_scenarios |
+        .findings[0].id = "challenge-r1-codex-adversarial-1" | .attack_scenarios[1].finding_id = .findings[0].id)' \
+        "$tmp/first-peer.json" >"$tmp/changed-ids.json"
+    jq '.head = ("b"*40) | .payload.reviewed_head = .head' "$tmp/first-peer.json" >"$tmp/changed-head.json"
+    refuse_replaced_peer() {
+        local replacement="$1" candidate="$2" name="$3"
+        cp "$dir/run.json" "$tmp/before-peer.json"
+        cp "$replacement" "$first"
+        node "$asset_dir/validate-result-schemas.mjs" envelope "$first" >/dev/null || fail "invalid replacement fixture"
+        expect_refused "replaced peer before $name" "pass digest mismatch for challenge-r1-codex-adversarial" \
+            peer_write receipt --pass "$candidate"
+        cmp -s "$dir/run.json" "$tmp/before-peer.json" && [ ! -e "$dir/passes/$name.json" ] &&
+            [ -z "$(find "$dir" \( -name '.input.*' -o -name '.context.*' -o -name '*.candidate.*' \) -print)" ] ||
+            fail "a refused $name changed the run or left admission files"
+        cp "$tmp/first-peer.json" "$first"
+    }
+    refuse_replaced_peer "$tmp/changed-ids.json" "$tmp/second-peer.json" challenge-r1-copilot-adversarial
+    refuse_replaced_peer "$tmp/changed-head.json" "$tmp/second-peer.json" challenge-r1-copilot-adversarial
+    peer_write receipt --pass "$tmp/second-peer.json"
+    jq -n --arg head "$head" '{schema:2,run_id:"run-peers",stage:"challenge",round:1,reviewed_head:$head,adjudications:[]}' >"$tmp/peers-adj.json"
+    peer_write adjudicate --file "$tmp/peers-adj.json"
+    jq '.payload.round = 2' "$tmp/first-peer.json" >"$tmp/next-peer.json"
+    refuse_replaced_peer "$tmp/changed-ids.json" "$tmp/next-peer.json" challenge-r2-codex-adversarial
+    peer_write receipt --pass "$tmp/next-peer.json"
+    cmp -s "$tmp/next-peer.json" "$dir/passes/challenge-r2-codex-adversarial.json" &&
+        jq -e '[.receipts[] | select(.kind == "pass")] | length == 3' "$dir/run.json" >/dev/null ||
+        fail "restoring the peer did not allow a clean retry"
+    (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-peers)" node "$writer" lock release --slate s-peers --session alice) >/dev/null
+    pass "new receipts reject replaced peer heads and finding IDs and succeed after restoration"
+)
+
 # A directive reopens challenge after a pass in round 1 and a failure without
 # a pass in round 2. The receipt must locate the failure before the reopening.
 (

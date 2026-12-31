@@ -260,23 +260,50 @@ console.log('PASS: only an advance verdict on the captured head starts the chain
   const binding = join(lane.dir, 'lane-lease.json')
   const lease = { run_id: lane.record().run_id, generation: 1, id }
   assert.ok(!existsSync(binding), 'solo run unexpectedly bound a lease')
-  // A pre-lease merge base invokes task directly. Exercise the owner's
-  // documented command with an external stand-in and the actual printed prefix.
+  // Model a pre-lease package outside the lane. Keep the real writer and
+  // validator, narrowing only the fixture schema to its older vocabulary.
   const older = join(tmp, 'older support')
-  mkdirSync(older)
+  cpSync(support, older, { recursive: true })
+  const schemaFile = join(older, 'schemas/run.schema.json')
+  const schema = read(schemaFile)
+  delete schema.properties.receipts.items.oneOf.find(rule => rule.properties.kind.const === 'pass').properties.digest
+  delete schema.properties.escaped_defects
+  put(schemaFile, schema)
+  const runFile = join(tmp, 'governing-run.json')
+  const legacy = read(join(source, 'ai/schemas/fixtures/run.schema/valid/receipts-transition-pass.json'))
+  const { chainDigest, validateFile } = await import(writer)
+  const defect = { introducing_pr: 1, missed_stage: 'review', finder: 'codex', class: 'race', at: legacy.started_at }
+  const digested = structuredClone(legacy)
+  digested.receipts.find(r => r.kind === 'pass').digest = 'sha256:' + 'a'.repeat(64)
+  const attributed = { ...legacy, escaped_defects: [{ ...defect, seq: 0, prev_digest: 'genesis', digest: chainDigest(defect, 'genesis') }] }
   const policy = join(older, 'base.toml')
   writeFileSync(policy, lane.sh('git', ['show', lane.base + ':.devflow.toml']))
   writeFileSync(join(older, 'advance-to-integration.sh'), `
 echo advance >>"${stub}/calls.log"
 [[ $# == 4 && $1 == --repo-root && $2 == "$PWD" && $3 == --merge-base-policy && $4 == "$base_support/base.toml" ]] || exit 2
 [[ -n "$RUN_RECORD_OWNER_TOKEN" ]] || exit 2
+node --input-type=module -e '
+  const { validateFile } = await import(process.env.base_support + "/run-record.mjs")
+  validateFile("run", process.env.run_file, "governing run")
+' || exit 2
 exec task "${read(join(lane.dir, 'policy.json')).gates.pre_pr}"
 `)
   const recipe = '<gate prefix> bash "${base_support:?}/advance-to-integration.sh" --repo-root "$PWD" "${advance_args[@]}"'
   const olderAdvance = (saved) => spawnSync('bash', ['-c', 'advance_args=("$@")\n' + recipe.replace('<gate prefix>', () => saved),
     'owner', '--merge-base-policy', policy], { cwd: lane.repo, encoding: 'utf8',
-    env: { ...baseEnv, ...env, STUB_SECURITY: '0', RUN_RECORD_OWNER_TOKEN: 'fixture', base_support: older } })
+    env: { ...baseEnv, ...env, STUB_SECURITY: '0', RUN_RECORD_OWNER_TOKEN: 'fixture', base_support: older, run_file: runFile } })
+  for (const [record, field] of [[digested, 'digest'], [attributed, 'escaped_defects']]) {
+    resetStubs()
+    put(runFile, record)
+    validateFile('run', runFile, 'supported package')
+    const refused = olderAdvance(prefix)
+    assert.equal(refused.status, 2, refused.stderr)
+    assert.match(refused.stderr, new RegExp('unexpected property ' + field))
+    assert.equal(calls(), 'advance\n', 'the grant cannot make an incompatible writer reach the gate')
+    assert.deepEqual(read(runFile), record)
+  }
   resetStubs()
+  put(runFile, legacy)
   const wrapped = olderAdvance(prefix)
   assert.equal(wrapped.status, 0, wrapped.stderr)
   assert.equal(calls(), 'advance\ntask security\n')
@@ -300,6 +327,8 @@ exec task "${read(join(lane.dir, 'policy.json')).gates.pre_pr}"
   assert.equal(calls(), '', 'lost standalone lease reached the gate')
   renameSync(join(pool, 'lost'), join(pool, 'lane-0.json'))
   const instructions = readFileSync(join(support, '../SKILL.md'), 'utf8').split('## Starting a gate')[1].split('\n## ')[0]
+  assert.match(instructions.split(recipe)[0].replace(/\s+/g, ' '), /Before creating a run.*recorder.*writer.*schema.*digest.*escaped_defects/,
+    'missing governing package compatibility check before the launcher recipe')
   assert.ok(instructions.includes(recipe), 'missing owner recipe for a pre-lease merge base')
   console.log('PASS: the documented prefix protects an older direct pre_pr gate and refuses stale or missing grants before advance')
 
