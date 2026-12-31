@@ -20,7 +20,7 @@
 // payload is ever trusted to name its own author — see "Trust" below.
 
 import { spawnSync } from "node:child_process";
-import { originRepository, repository, resolveEvidenceDestination, Refusal, UsageError } from "../../dev-flow-support/assets/run-record.mjs";
+import { itemRepository, repository, requireId, Refusal, UsageError } from "../../dev-flow-support/assets/run-record.mjs";
 import { authorizedCeiling } from "../../dev-flow-support/assets/lib/cap-authorizations.mjs";
 import { isAutomaticCapture } from "../../dev-flow-support/assets/lib/integrator-review-authority.mjs";
 import { createHash } from "node:crypto";
@@ -1923,7 +1923,7 @@ function probeLocalPrEvidence(repo, recordRoot, runId, options) {
     const runDir = resolveContainedPath(root, path.join(root, runId), `local run directory for ${JSON.stringify(runId)}`, { allowMissing: true });
     const candidate = path.join(runDir, "run.json");
     if (!existsSync(candidate)) return { trusted: [], untrusted: [] };
-    const body = readJsonFile(resolveContainedPath(root, candidate, `${runId}/run.json`));
+    const body = readJsonFile(options.retainedOnly ? archiveFile(root, candidate) : resolveContainedPath(root, candidate, `${runId}/run.json`));
     prNumber = body && body.pr && body.pr.number;
     if (!Number.isInteger(prNumber) || prNumber <= 0) return { trusted: [], untrusted: [] };
   } catch (err) {
@@ -2236,12 +2236,12 @@ function invokeExitScriptVerificationOnly(exitScriptPath, { runDir, stage, polic
   return { verification: parsed };
 }
 
-function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComments, markers, untrustedMarkers, asOf, trustedActorIds, effectiveTrustAt, legacyAlsoPresent = false, repoRoot = process.cwd(), exitScriptPath = DEFAULT_EXIT_SCRIPT, commentsFor) {
+function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComments, markers, untrustedMarkers, asOf, trustedActorIds, effectiveTrustAt, legacyAlsoPresent = false, repoRoot = process.cwd(), exitScriptPath = DEFAULT_EXIT_SCRIPT, commentsFor, retainedOnly) {
   const root = realpathSync(recordRoot);
   const runDir = resolveContainedPath(root, path.join(root, runId), `local run directory for ${JSON.stringify(runId)}`, { allowMissing: true });
   const runFileCandidate = path.join(runDir, "run.json");
   if (!existsSync(runFileCandidate)) return { status: "record-missing", runId, issueNumber, markerFacts: markerFacts(markers), runDir };
-  const runFile = resolveContainedPath(root, runFileCandidate, `${runId}/run.json`);
+  const runFile = retainedOnly ? archiveFile(root, runFileCandidate) : resolveContainedPath(root, runFileCandidate, `${runId}/run.json`);
 
   // harmon-devkit#1001 challenge round 5/7 (P1), confirmed: round 1's
   // snapshot (further down, now folded into this same freeze) only ever
@@ -3010,7 +3010,7 @@ function harvestRunsForIssue(repo, issueNumber, {
     }
   } else if (requestedRunId && recordDir) {
     const prSelection = summaries.trusted.length === 0
-      ? probeLocalPrEvidence(repo, recordDir, requestedRunId, { trustedActorIds, asOf, commentsFor })
+      ? probeLocalPrEvidence(repo, recordDir, requestedRunId, { trustedActorIds, asOf, commentsFor, retainedOnly })
       : { trusted: [], untrusted: [] };
     const selectedByCurrentEvidence = summaries.trusted.length > 0 || prSelection.trusted.length > 0;
     if (!selectedByCurrentEvidence) {
@@ -3019,7 +3019,7 @@ function harvestRunsForIssue(repo, issueNumber, {
     } else {
       try {
         const effectiveTrustAt = createRegistryTrustResolver(repo, trustedActorIds);
-        const loaded = loadLocalEvidenceRun(repo, recordDir, requestedRunId, issueNumber, issueComments, liveSummaries.trusted, liveSummaries.untrusted, asOf, trustedActorIds, effectiveTrustAt, false, repoRoot, exitScriptPath, commentsFor);
+        const loaded = loadLocalEvidenceRun(repo, recordDir, requestedRunId, issueNumber, issueComments, liveSummaries.trusted, liveSummaries.untrusted, asOf, trustedActorIds, effectiveTrustAt, false, repoRoot, exitScriptPath, commentsFor, retainedOnly);
         if (loaded.status !== "no-current-evidence" && (loaded.status !== "record-missing" || summaries.trusted.length > 0)) currentRun = loaded;
       } catch (err) {
         if (err instanceof EvidenceError) return [{ status: "indeterminate", runId: requestedRunId, issueNumber, reason: err.message }];
@@ -3107,11 +3107,11 @@ function recordGap(target, commentId, issues = []) {
   for (const issue of issues) target.gaps.get(key).add(issue);
 }
 
-function inventoryFile(root, file) {
+function archiveFile(root, file) {
   const source = resolveContainedPath(root, file, file);
   const info = statSync(source);
   if (!info.isFile() || info.size > MAX_SYNC_BUFFER_BYTES) throw new EvidenceError("invalid inventory file");
-  return readJsonFile(source);
+  return source;
 }
 
 function matchesRegistration(seen, reg) {
@@ -3124,11 +3124,54 @@ function matchesRegistration(seen, reg) {
     payload !== null && payloadDigest(payload) === reg.payload_digest;
 }
 
-// Stream the archive one record at a time. Inventory may disqualify an
-// observation or expose a deletion, but never selects a run for counting.
+// Publication requires a live lane and clone. Historical ownership survives
+// retirement. Validate each available slate once, including earlier revisions.
+function archiveOwner(root, id, pr, plans) {
+  const branch = path.join(root, id, "branch.json");
+  const owner = path.join(root, id, "owner-slate");
+  const binding = existsSync(branch) ? readJsonFile(archiveFile(root, branch)) : undefined;
+  if (binding !== undefined && (binding?.version !== 1 || binding.run_id !== id || !binding.branch)) throw new EvidenceError("invalid branch binding");
+  const repos = new Set();
+  if (binding?.repo !== undefined) repos.add(repository(binding.repo));
+  function checkUrl(url, kind, number) {
+    const match = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/(issues|pull)\/(\d+)\/?$/.exec(url);
+    if (!match || match[2] !== kind || Number(match[3]) !== number) throw new EvidenceError("invalid destination URL");
+    repos.add(repository(match[1]));
+  }
+  if (pr) checkUrl(pr.url, "pull", pr.number);
+  let issue = issueNumberFromRunId(id);
+  if (existsSync(owner)) {
+    const slate = requireId("slate", readFileSync(archiveFile(root, owner), "utf8").trim());
+    const state = path.dirname(root);
+    const file = path.join(state, "slates", slate, "plan.json");
+    if (!plans.has(slate) && existsSync(file)) {
+      const source = archiveFile(state, file);
+      runExitValidator(["plan", source], slate);
+      const document = readJsonFile(source);
+      if (document.slate_id !== slate) throw new EvidenceError("wrong owner slate");
+      plans.set(slate, document.revisions);
+    }
+    for (const { plan } of plans.get(slate) ?? []) {
+      const lanes = [...plan.lanes, ...(plan.retained_lanes ?? []).map(entry => entry.lane)];
+      for (const lane of lanes) {
+        if (lane.run_id !== id) continue;
+        if ((binding && binding.branch !== lane.branch) || (issue && issue !== lane.issue)) throw new EvidenceError("conflicting plan lane");
+        issue = lane.issue;
+        const repo = itemRepository(plan, lane);
+        if (repo) repos.add(repo);
+        const item = plan.issues.find(i => i.number === issue && itemRepository(plan, i) === repo);
+        checkUrl(item?.url, "issues", issue);
+      }
+    }
+  }
+  if (repos.size > 1) throw new EvidenceError("contradictory repository bindings");
+  return { issue, repo: [...repos][0] };
+}
+
+// Local records can reveal gaps, never select runs for counting.
 function reconcileRegistrations(repo, options, candidates, destinations, coverage) {
+  const plans = new Map();
   let dir;
-  let conductorRepo;
   try {
     const root = realpathSync(options.recordDir);
     dir = opendirSync(root);
@@ -3138,42 +3181,28 @@ function reconcileRegistrations(repo, options, candidates, destinations, coverag
       const runDir = path.join(root, id);
       const file = path.join(runDir, "run.json");
       const candidate = candidates.get(id);
-      let issue = issueNumberFromRunId(id);
-      let relevant = !!candidate || destinations.get(issue)?.dest === "issue";
       try {
         if (!statSync(file, { throwIfNoEntry: false })) continue;
-        const branchFile = path.join(runDir, "branch.json");
-        const binding = existsSync(branchFile) ? inventoryFile(root, branchFile) : null;
-        if (binding) {
-          if (binding.version !== 1 || binding.run_id !== id || !binding.branch) throw new EvidenceError("invalid branch binding");
-          const owner = binding.repo === undefined ? (conductorRepo ??= originRepository(options.repoRoot)) : repository(binding.repo);
-          if (owner !== repo.toLowerCase()) {
-            if (candidate) candidate.invalid = true;
-            continue;
-          }
-          relevant = true;
-        }
-        const body = inventoryFile(root, file);
-        const pr = body?.pr?.number;
-        relevant ||= destinations.get(pr)?.dest === "pr";
-        if (!relevant && (issue !== null || pr != null) && !binding) continue;
+        const body = readJsonFile(archiveFile(root, file));
         if (body?.run_id !== id) throw new EvidenceError("invalid inventory run ID");
         const { evidence_registrations, pr_bindings, outcome_transitions } = body;
-        if (evidence_registrations == null && body.evidence_comments == null) continue;
-        if (Array.isArray(evidence_registrations) && !evidence_registrations.length && !body.evidence_comments?.length) continue;
-        relevant = true;
+        if (!evidence_registrations && !body.evidence_comments) continue;
+        const pr = body.pr?.number;
+        const canonical = issueNumberFromRunId(id);
+        // Loose records with no destination in this scan and no ownership metadata.
+        if (!candidate && (canonical || pr) && !destinations.has(canonical) && !destinations.has(pr) &&
+            !existsSync(path.join(runDir, "branch.json")) && !existsSync(path.join(runDir, "owner-slate"))) continue;
         const chains = verifyRunRecordChains({ evidence_registrations, pr_bindings, outcome_transitions });
         verifyProjections(body, chains);
-        if (binding || existsSync(path.join(runDir, "owner-slate"))) {
-          issue = resolveEvidenceDestination({ runDir, conductorRoot: options.repoRoot, runId: id, branch: binding?.branch, repo }).issue;
-          // A planned issue can scope a gap, but cannot stand in for
-          // the observed issue marker required by a noncanonical run.
-          if (candidate && !candidate.issues.has(issue)) {
-            candidate.invalid = true;
-            if (destinations.get(issue)?.dest === "issue") candidate.issues.add(issue);
-          }
-        } else if (issue === null && candidate?.issues.size === 1) {
-          [issue] = candidate.issues;
+        const owner = archiveOwner(root, id, body.pr, plans);
+        if (owner.repo && owner.repo !== repo.toLowerCase()) {
+          if (candidate) candidate.invalid = true;
+          continue;
+        }
+        const issue = owner.issue ?? (candidate?.issues.size === 1 ? [...candidate.issues][0] : null);
+        if (candidate && issue && !candidate.issues.has(issue)) {
+          candidate.invalid = true;
+          if (destinations.get(issue)?.dest === "issue") candidate.issues.add(issue);
         }
         const scoped = destinations.get(issue)?.dest === "issue";
         for (const reg of chains.evidence_registrations) {
@@ -3183,7 +3212,10 @@ function reconcileRegistrations(repo, options, candidates, destinations, coverag
           const number = dest === "pr" ? pr : issue;
           const target = destinations.get(number);
           if (target?.dest !== dest) {
-            if (number == null || target) coverage.partial = true;
+            if (scoped && dest === "pr" && number) {
+              coverage.issues.add(issue);
+              coverage.prs.add(number);
+            } else coverage.partial = true;
             continue;
           }
           const key = String(reg.id);
@@ -3197,7 +3229,8 @@ function reconcileRegistrations(repo, options, candidates, destinations, coverag
       } catch (error) {
         if (!(error instanceof EvidenceError || error instanceof Refusal || error instanceof UsageError ||
               error instanceof RangeError || error.syscall)) throw error;
-        if (relevant) coverage.partial = true;
+        if (candidate) candidate.invalid = true;
+        coverage.partial = true;
       }
     }
   } catch (error) {
@@ -3544,7 +3577,7 @@ function summarizeEscapes(coverage, since) {
   const provisional = coverage?.partial || coverage?.unscoped.size > 0;
   return {
     total: escapes.length, by_stage: counts("missed_stage"), by_finder: counts("finder"),
-    recurring_classes: provisional ? null : counts("class", 2),
+    recurring_classes: !coverage || provisional ? null : counts("class", 2),
     ...(provisional ? { provisional: true } : {}),
     ...(coverage?.partial ? { incomplete_inventory: true } : {}),
     ...(coverage?.unscoped.size ? { unscoped_prs: [...coverage.unscoped].sort((a, b) => a - b) } : {}),
@@ -4476,7 +4509,7 @@ function cliMetrics(args) {
     if (metric.escapes.provisional) {
       const reason = coverage.partial ? "incomplete retained inventory" : `unscoped PRs [${metric.escapes.unscoped_prs}]`;
       console.log(`escape counts provisional, recurrence unavailable: ${reason}`);
-    } else console.log(`recurring escape classes: ${formatCounts(metric.escapes.recurring_classes)}`);
+    } else console.log(`recurring escape classes: ${coverage ? formatCounts(metric.escapes.recurring_classes) : "unavailable"}`);
     console.log(`post-ready human fixes: ${metric.post_ready_fix_count}`);
     // shepherd round 3, Codex-confirmed (P2): computeClosedCohortMetric
     // explicitly preserves post-ready-fix uncertainty as its own count
