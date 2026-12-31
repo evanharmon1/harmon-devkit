@@ -265,6 +265,126 @@ function laneEnvironment(result, tree) {
   return { start, end, sandbox: env.DEVFLOW_SANDBOX }
 }
 
+// Neither an ordinary replacement nor one first leased in another pool
+// should keep its predecessor's slot occupied in the original pool.
+{
+  const f = fixture()
+  const other = fixture()
+  const tree = join(f.repo, '.worktrees/reused')
+  const original = join(temporary, 'old-pool')
+  const alternate = join(temporary, 'new-pool')
+  mkdirSync(original)
+  mkdirSync(alternate)
+  const inPool = (dir, cwd) => ({ cwd, env: { ...process.env, DEVFLOW_GATE_DIR: dir }, encoding: 'utf8' })
+  const lease = (dir, cwd) => execFileSync(process.execPath, [command, 'lease', '.'], inPool(dir, cwd)).trim()
+  const launch = (dir, cwd, prefix) => spawnSync('bash', ['-c', prefix + ' true'], inPool(dir, cwd)).status
+  const create = () => git(f.repo, 'worktree', 'add', '-q', '--detach', tree)
+  const skills = join(f.repo, '.agents/skills')
+  mkdirSync(skills, { recursive: true })
+  symlinkSync(dirname(assets), join(skills, 'orchestrate'))
+  create()
+  const first = lease(original, tree)
+  const live = lease(alternate, other.repo)
+  assert.notEqual(spawnSync(process.execPath, [command, 'lease', '.'], inPool(alternate, tree)).status, 0)
+  assert.equal(launch(original, tree, first), 0)
+  git(f.repo, 'worktree', 'remove', tree)
+  create()
+  const probeTree = join(other.repo, '.worktrees/probe')
+  git(other.repo, 'worktree', 'add', '-q', '--detach', probeTree)
+  const probe = lease(original, probeTree)
+  const reclaimed = JSON.parse(readFileSync(join(original, 'lane-0.json'))).id === probe.split(' ').at(-2)
+  const prior = lease(original, tree)
+  assert.notEqual(prior, first)
+  const oldSlot = readdirSync(original).find(name => name.startsWith('lane-') &&
+    JSON.parse(readFileSync(join(original, name))).id === prior.split(' ').at(-2))
+  const lost = original + '-offline'
+  renameSync(original, lost)
+  const removal = spawnSync('bash', [join(temporary, 'worktree-rm.sh'), 'reused'], inPool(alternate, f.repo))
+  assert.equal(removal.status, 0, removal.stderr)
+  assert.match(removal.stderr, /cleanup deferred/)
+  create()
+  assert.notEqual(spawnSync(process.execPath, [command, 'recover', '.', prior.split(' ').at(-2)],
+    inPool(alternate, tree)).status, 0)
+  const replacement = spawnSync(process.execPath, [command, 'lease', '.'], inPool(alternate, tree))
+  assert.deepEqual([reclaimed, replacement.status], [true, 0], 'scan and direct replacement: ' + replacement.stderr)
+  const current = replacement.stdout.trim()
+  assert.notEqual(current, prior)
+  assert.notEqual(launch(alternate, tree, prior), 0)
+  renameSync(lost, original)
+  const newOwner = lease(original, f.repo)
+  assert.equal(JSON.parse(readFileSync(join(original, oldSlot))).id, newOwner.split(' ').at(-2))
+  assert.equal(launch(original, probeTree, probe), 0)
+  assert.equal(launch(alternate, other.repo, live), 0)
+  assert.equal(launch(alternate, tree, current), 0)
+  assert.notEqual(launch(original, tree, prior), 0)
+  // A replacement clone can already have a marker in another pool.
+  const clone = join(temporary, 'alternate-reclone')
+  const recreate = () => git(temporary, 'clone', '-q', '--no-local', f.repo, clone)
+  recreate()
+  const stale = lease(original, clone)
+  rmSync(clone, { recursive: true })
+  recreate()
+  const marked = lease(alternate, clone)
+  const last = join(other.repo, '.worktrees/last')
+  git(other.repo, 'worktree', 'add', '-q', '--detach', last)
+  lease(original, last)
+  const ids = readdirSync(original).filter(name => name.startsWith('lane-'))
+    .map(name => JSON.parse(readFileSync(join(original, name))).id)
+  assert.ok(!ids.includes(stale.split(' ').at(-2)), 'replacement in another pool kept the former slot')
+  assert.equal(launch(alternate, clone, marked), 0)
+  assert.equal(launch(original, f.repo, newOwner), 0)
+  assert.equal(launch(alternate, tree, current), 0)
+  console.log('PASS: ordinary reuse and removal after pool loss retire only the superseded assignment')
+}
+
+// Replace the checked-out branch after the fence scan, just before the
+// lifecycle lock opens. Each replacement is a valid Git checkout in its own right.
+{
+  const hook = join(temporary, 'swap-checkout.mjs')
+  writeFileSync(hook, `
+    import { writeFileSync } from 'node:fs'
+    import cp from 'node:child_process'
+    import { syncBuiltinESMExports } from 'node:module'
+    const execFileSync = cp.execFileSync
+    const { TARGET_TREE, SWAP } = process.env
+    cp.execFileSync = (bin, args, options) => {
+      const result = execFileSync(bin, args, options)
+      if (bin === 'bash' && args[1] === 'orchestrator-dir') {
+        const git = (...argv) => execFileSync('git', argv)
+        git('worktree', 'remove', TARGET_TREE)
+        if (SWAP === 'clone') git('clone', '-q', '-b', 'lane-one', '.', TARGET_TREE)
+        else if (SWAP === 'branch') git('worktree', 'add', '-q', '-b', 'other', TARGET_TREE)
+        else {
+          git('worktree', 'add', '-q', TARGET_TREE, 'lane-one')
+          git('-C', TARGET_TREE, '-c', 'user.name=test', '-c', 'user.email=test@example.test',
+            'commit', '-q', '--allow-empty', '-m', 'moved')
+        }
+        writeFileSync(TARGET_TREE + '.swapped', SWAP)
+      }
+      return result
+    }
+    syncBuiltinESMExports()
+  `)
+  for (const change of ['branch', 'head', 'clone']) {
+    const f = fixture()
+    const tree = join(temporary, 'before-lock-' + change)
+    git(f.repo, 'switch', '-qc', 'conductor')
+    git(f.repo, 'worktree', 'add', '-q', tree, f.lane.branch)
+    f.facts.worktree_path = tree
+    f.saveFacts()
+    const before = snapshot(pool)
+    const result = spawnSync(process.execPath, ['--import', hook, command, ...f.args()], {
+      cwd: f.repo, encoding: 'utf8', env: { ...process.env, SWAP: change, TARGET_TREE: tree },
+    })
+    assert.equal(readFileSync(tree + '.swapped', 'utf8'), change)
+    assert.notEqual(result.status, 0, 'published after checkout changed: ' + change)
+    assert.match(result.stderr, /prepared lane branch|HEAD moved|expected lane worktree root|checkout changed/)
+    assert.deepEqual(snapshot(pool), before)
+    assert.ok(!existsSync(join(f.root, 'runs', f.lane.run_id)))
+  }
+  console.log('PASS: pre-lock replacement cannot change the scanned branch, head or clone')
+}
+
 // Independent plan locks, identical lane/run/branch names, one machine.
 {
   const pair = [fixture(), fixture()]
@@ -298,8 +418,9 @@ function laneEnvironment(result, tree) {
   const f = fixture()
   const result = JSON.parse(node(f.repo, command, f.args()))
   const lease = JSON.parse(readFileSync(result.lease_file))
-  assert.deepEqual(JSON.parse(readFileSync(join(result.record_directory, 'lane-lease.json'))),
-    { run_id: result.run_id, generation: result.generation, id: lease.id })
+  const { activation, ...required } = JSON.parse(readFileSync(join(result.record_directory, 'lane-lease.json')))
+  assert.match(activation, /^[a-f0-9]{64}$/)
+  assert.deepEqual(required, { run_id: result.run_id, generation: result.generation, id: lease.id })
   const record = join(pool, 'lane-' + lease.slot + '.json')
   const owner = JSON.parse(readFileSync(record))
   const leaseFor = tree => node(tree, command, ['lease', tree])
@@ -449,21 +570,34 @@ function laneEnvironment(result, tree) {
   for (const after of [false, true]) {
     const f = fixture()
     const count = slots().length
-    const failure = spawnSync(process.execPath, ['--import', hook, command, ...f.args()], {
+    const args = after ? f.args().slice(0, -2) : f.args() // also retry without an explicit timestamp
+    const failure = spawnSync(process.execPath, ['--import', hook, command, ...args], {
       cwd: f.repo, encoding: 'utf8', env: { ...process.env, FAIL_AFTER_ACTIVATE: after ? '1' : '0' },
     })
     assert.notEqual(failure.status, 0)
-    assert.match(failure.stderr, /activation fixture fault/)
+    assert.match(failure.stderr, /activation fixture fault.*repeat the same provisioning command/)
     const active = execFileSync('bash', [join(assets, 'dev-flow-monitor.sh'), 'active-path', '--branch', f.lane.branch],
       { cwd: f.repo, encoding: 'utf8' }).trim()
     assert.equal(existsSync(active), after)
-    assert.equal(slots().length, count + Number(after))
-    if (after) {
-      const grant = JSON.parse(readFileSync(join(f.root, 'runs', f.lane.run_id, 'lane-lease.json')))
-      node(f.repo, command, ['run', grant.id, '--', 'true'])
-    }
+    const run = join(f.root, 'runs', f.lane.run_id)
+    const before = readFileSync(join(run, 'run.json'), 'utf8')
+    const binding = readFileSync(join(run, 'lane-lease.json'), 'utf8')
+    const { id } = JSON.parse(binding)
+    assert.equal(slots().length, count + 1, 'released a grant required by the durable run')
+    node(f.repo, command, ['run', id, '--', 'true'])
+    refusal(f, /activation retry/, command, args.map(arg => arg === 'a1' ? 'other-attempt' : arg))
+    const result = JSON.parse(node(f.repo, command, args))
+    assert.equal(result.record_directory, run)
+    assert.equal(readFileSync(join(run, 'run.json'), 'utf8'), before)
+    assert.equal(readFileSync(join(run, 'lane-lease.json'), 'utf8'), binding)
+    assert.equal(JSON.parse(readFileSync(active)).generation, 1)
+    assert.equal(JSON.parse(readFileSync(join(run, 'monitor.json'))).agent_run_budget.reservations.length, 1)
+    assert.equal(slots().length, count + 1)
+    assert.equal(result.launcher.split(' ').at(-2), id)
+    laneEnvironment(result, f.repo)
+    refusal(f, /run.json already exists/)
   }
-  console.log('PASS: rollback releases only before durable activation')
+  console.log('PASS: retry before and after activation preserves the run and grant and dispatches once')
 }
 
 // Race the real teardown against publication, then repeat after the

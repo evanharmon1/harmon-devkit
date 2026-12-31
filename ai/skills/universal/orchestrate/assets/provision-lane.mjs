@@ -6,8 +6,9 @@
 // lease WORKTREE prints a command prefix. run ID -- COMMAND validates it.
 // release ADMIN drops reservations only after Git has removed the checkout.
 // recover WORKTREE ID replaces a known lost grant after operator confirmation.
+// If activate fails, repeat the same provisioning command to resume that kickoff.
 import { ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
   openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
@@ -40,7 +41,10 @@ function monitor(args) {
   try {
     return execFileSync('bash', [MONITOR, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   } catch (error) {
-    throw new Refusal(`monitor refused: ${String(error.stderr || '').trim() || `exit ${error.status}`}; inspect durable state before retrying`)
+    const hint = args[0] === 'activate'
+      ? 'inspect durable state, then repeat the same provisioning command to retry activation'
+      : 'inspect durable state before retrying'
+    throw new Refusal(`monitor refused: ${String(error.stderr || '').trim() || `exit ${error.status}`}; ${hint}`)
   }
 }
 
@@ -208,16 +212,18 @@ function preparedWorktree(facts, lane, plan, common, args, entryRule = {}) {
     throw new Refusal(`new worktree for ${targetRepo} must be ${join(realpathSync(clone), '.worktrees', lane.lane)}`)
   }
   const targetCommon = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], clone)
+  const directory = statSync(targetCommon, { bigint: true })
+  const cloneId = `${directory.dev}:${directory.ino}`
   const base = foreign ? plan.repository_bases?.find((entry) => repository(entry.repo) === targetRepo)?.base_sha : plan.base_sha
   if (!base) throw new Refusal(`foreign lane ${targetRepo} needs a recorded base_sha`)
   const worktree = createWorktree ? worktreePath : realpathSync(worktreePath)
-  if (createWorktree) return { worktree, clone, createWorktree, base, entryHead: base }
+  if (createWorktree) return { worktree, clone, cloneId, createWorktree, base, entryHead: base }
   if (git(['rev-parse', '--show-toplevel'], worktree) !== worktree ||
       git(['rev-parse', '--path-format=absolute', '--git-common-dir'], worktree) !== targetCommon ||
       git(['branch', '--show-current'], worktree) !== lane.branch) {
     throw new Refusal('facts.worktree_path must be the prepared lane branch at the validated plan base in this clone')
   }
-  return { worktree, clone, createWorktree, base, entryHead: laneEntryHead(worktree, base, entryRule) }
+  return { worktree, clone, cloneId, createWorktree, base, entryHead: laneEntryHead(worktree, base, entryRule) }
 }
 
 // Resolve by verified origin identity, never by a directory's spelling. An
@@ -381,13 +387,8 @@ function gone(owner, identity) {
   if (!main && owner.admin !== join(owner.common, 'worktrees', basename(owner.admin))) return false
   if (!entry(owner.admin)) return !entry(owner.worktree)
   if (entry(join(owner.admin, 'locked'))) return false
-  // Re-cloning can recreate even the linked admin and its backlink before
-  // we look. Require a replaced common directory AND a missing private marker.
-  const common = lstatSync(owner.common, { bigint: true })
-  const replaced = common.isDirectory() && /^\d+$/.test(owner.commonInode) &&
-    (String(common.ino) !== owner.commonInode || (common.birthtimeNs > 0n &&
-      /^[1-9]\d*$/.test(owner.commonBirth) && owner.commonBirth !== String(common.birthtimeNs)))
-  if (replaced && !entry(leaseFile(owner.common, owner.admin))) return true
+  const file = leaseFile(owner.common, owner.admin)
+  if (superseded(file, owner.admin, ownedRecord(file), owner)) return true
   if (main) return false
   const root = linkedRoot(owner.admin)
   return root !== undefined && !entry(root)
@@ -397,19 +398,43 @@ function gone(owner, identity) {
 // remain cleanable. The main checkout contains its own private UUID. For
 // linked trees, pin Git's commondir file with a hard link. Reusing an admin
 // name creates a different file, even if metadata or inode numbers repeat.
-// Compare the two files in the current mount, never persist stat fields.
+// Reattachment compares the two files in the current mount.
 function leaseFile(common, admin) {
   const key = admin === common ? 'main' : 'linked-' + basename(admin)
   return join(common, `dev-flow-lease-${key}.json`)
 }
 
-function sameCheckout(file, admin) {
-  if (dirname(file) === admin) return true
-  const anchor = lstatSync(file + '.anchor', { bigint: true })
-  const current = lstatSync(join(admin, 'commondir'), { bigint: true })
-  return anchor.isFile() && current.isFile() && anchor.dev === current.dev && anchor.ino === current.ino
+// Direct acquisition and a scan of the original pool need the same positive
+// proof of replacement. A different pool or missing slot proves nothing.
+function superseded(file, admin, saved, slot) {
+  const owner = slot ?? saved
+  const common = lstatSync(dirname(file), { bigint: true })
+  if (!common.isDirectory() || owner.marker !== basename(file) || !/^\d+$/.test(owner.commonInode)) return false
+  const replaced = String(common.ino) !== owner.commonInode || (common.birthtimeNs > 0n &&
+    /^[1-9]\d*$/.test(owner.commonBirth) && owner.commonBirth !== String(common.birthtimeNs))
+  if (!saved) return replaced && !entry(file)
+  if (saved.commonInode !== String(common.ino) || saved.marker !== basename(file) ||
+      !uuid(saved.id) || !uuid(saved.assignment) || !uuid(saved.pool)) return false
+  const different = saved.id !== owner.id
+  if (different && replaced) return true
+  if (dirname(file) === admin) return false
+  const anchor = lstatSync(file + '.anchor', { bigint: true, throwIfNoEntry: false })
+  const current = lstatSync(join(admin, 'commondir'), { bigint: true, throwIfNoEntry: false })
+  if (!anchor?.isFile() || !current?.isFile() || anchor.dev !== current.dev ||
+      (anchor.ino !== current.ino && anchor.nlink !== 1n)) {
+    if (!slot) throw new Refusal('cannot verify linked lane lease')
+    return false
+  }
+  // The old marker still pins the previous file until the replacement
+  // takes a lease. Afterwards only a same-namespace scan can compare the
+  // original file number with the replacement's newly pinned commondir.
+  if (different) return anchor.ino === current.ino && /^\d+$/.test(owner.linkInode) &&
+    owner.linkInode !== String(current.ino)
+  return saved.assignment === owner.assignment && anchor.ino !== current.ino &&
+    (!slot?.linkInode || slot.linkInode === String(anchor.ino))
 }
 
+const uuid = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value)
 const slotPath = (pool, slot) => join(pool, `lane-${slot}.json`)
 const shellPath = path => `'${path.replace(/'/g, "'\\''")}'`
 function ownedRecord(path) {
@@ -434,7 +459,6 @@ function poolId(pool, create = false) {
 // and public assignment IDs authorizes the current slot in the current pool.
 function binding(pool, file, saved) {
   if (!saved) return
-  const uuid = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value)
   const common = dirname(file)
   const current = statSync(common, { bigint: true })
   if (!uuid(saved.id) || !uuid(saved.assignment) || !uuid(saved.pool) || !Number.isInteger(saved.slot) ||
@@ -461,7 +485,7 @@ function claimSlot(pool, file, identity, { expected, lookup, recover }) {
   const saved = ownedRecord(file)
   if (!saved && entry(file)) throw new Refusal('unavailable private lane lease')
   const held = binding(pool, file, saved)
-  const same = saved && sameCheckout(file, identity.admin)
+  const same = saved && !superseded(file, identity.admin, saved)
   if (recover && (held || !same || saved.id !== recover)) throw new Refusal('expected a lost lane lease with the supplied ID')
   if (held && same) {
     if (expected && held.owner.id !== expected) throw new Refusal('lane lease has changed; provision again')
@@ -473,7 +497,7 @@ function claimSlot(pool, file, identity, { expected, lookup, recover }) {
   }
   if (expected) throw new Refusal('lane lease missing or reassigned; provision again')
   if (lookup) return
-  if (saved && !held && !recover && (same || saved.pool !== poolId(pool))) {
+  if (same && !recover) {
     throw new Refusal(`lane lease lost or pool mismatch; restore the original grant or, only after confirming its loss, recover WORKTREE ${saved.id}`)
   }
   if (held) releaseSlot(pool, file, saved.id) // a replacement under the same admin name
@@ -541,7 +565,7 @@ function releaseRemoved(path) {
 function withLaneLease(worktree, action, options = {}) {
   const revParse = (...args) => scratchGit(['rev-parse', ...args], worktree).trim()
   const admin = realpathSync(revParse('--absolute-git-dir'))
-  return lockedDirectory(admin, options.lookup || options.expected !== undefined, () => {
+  return lockedDirectory(admin, options.lookup || (options.expected !== undefined && !options.verify), () => {
     if (revParse('--show-toplevel') !== worktree ||
         realpathSync(revParse('--absolute-git-dir')) !== admin) throw new Refusal('expected lane worktree root')
     const common = realpathSync(revParse('--path-format=absolute', '--git-common-dir'))
@@ -554,7 +578,9 @@ function withLaneLease(worktree, action, options = {}) {
     }
     const file = leaseFile(common, admin)
     const directory = statSync(common, { bigint: true })
+    options.verify?.(`${directory.dev}:${directory.ino}`)
     const identity = { admin, worktree, common, marker: basename(file),
+      linkInode: admin === common ? undefined : String(lstatSync(join(admin, 'commondir'), { bigint: true }).ino),
       commonInode: String(directory.ino), commonBirth: String(directory.birthtimeNs), namespace: mountView() }
     const grant = withPool(pool => claimSlot(pool, file, identity, options))
     if (!grant) return
@@ -563,8 +589,8 @@ function withLaneLease(worktree, action, options = {}) {
       const launcher = `node ${shellPath(join(ASSETS, 'provision-lane.mjs'))} run ${id} --`
       return action({ lease_file: file, launcher, environment: laneEnvironment(slot) }, id)
     } catch (error) {
-      // Activation can commit even if its acknowledgement is lost.
-      if (fresh && (!options.active || !entry(options.active))) withPool(pool => releaseSlot(pool, file, id))
+      // The durable run requires this checkout even if activation failed.
+      if (fresh && (!options.binding || !entry(options.binding))) withPool(pool => releaseSlot(pool, file, id))
       throw error
     }
   })
@@ -596,7 +622,7 @@ function provision(args) {
   if (refusal) throw new Refusal(`dispatch-preflight: ${refusal}`)
   // Scan one validated immutable copy before taking the plan mutex.
   const scanDir = mkdtempSync(join(tmpdir(), 'provision-scan-'))
-  let scanDigest, preparation, scannedHead, scannedReactivated
+  let scanDigest, preparation, scannedHead, scannedReactivated, scannedClone
   try {
     const scanPlan = join(scanDir, 'plan.json')
     writeFileSync(scanPlan, readFileSync(planFile))
@@ -611,6 +637,7 @@ function provision(args) {
     const reactivated = isReactivatedLane(document, revision.plan, lane, root, slate)
     scannedReactivated = reactivated
     const prepared = preparedWorktree(facts, lane, revision.plan, common, args, { allowAhead: reactivated })
+    scannedClone = prepared.cloneId
     scannedHead = prepared.entryHead
     if (reactivated && prepared.createWorktree) throw new Refusal('reactivated lane must resume in its existing worktree')
     if (prepared.createWorktree) {
@@ -664,11 +691,24 @@ function provision(args) {
     if (!lane) throw new Refusal(`unknown lane ${args.lane} in the last validated plan revision`)
     requireId('run-id', lane.run_id)
     const runDir = join(root, 'runs', lane.run_id)
-    if (existsSync(join(runDir, 'run.json'))) throw new Refusal(`${runDir}/run.json already exists`)
-    if (existsSync(runDir) && readdirSync(runDir).length) throw new Refusal(`${runDir} already contains state; inspect before provisioning`)
-    assertRunOwner(root, slate, lane.run_id)
+    const runFile = join(runDir, 'run.json')
+    const binding = join(runDir, 'lane-lease.json')
+    const generation = 1
+    const owner = assertRunOwner(root, slate, lane.run_id)
+    // Only an interrupted activation can resume. Never allocate a checkout
+    // for it, repeat a dispatch, or adopt another run's existing files.
+    let retry
+    if (entry(runFile)) {
+      retry = ownedRecord(binding)
+      if (owner !== slate || retry?.run_id !== lane.run_id || retry.generation !== generation ||
+          !uuid(retry.id) || !retry.activation || entry(join(runDir, 'monitor.json'))) {
+        throw new Refusal(`${runFile} already exists`)
+      }
+    } else if (existsSync(runDir) && readdirSync(runDir).length) {
+      throw new Refusal(`${runDir} already contains state; inspect before provisioning`)
+    }
     assertDisjointFences(plan, lane)
-    lanePolicyProjection(plan, lane, args.policy)
+    const policy = lanePolicyProjection(plan, lane, args.policy)
     // The plan digest is unchanged since the scan, so this is the same
     // reactivation verdict; HEAD must still be the one verified there.
     const reactivated = isReactivatedLane(document, plan, lane, root, slate)
@@ -694,23 +734,32 @@ function provision(args) {
     } catch {
       throw new Refusal('activation preflight returned an invalid predecessor snapshot')
     }
-    if (!activationPredecessor || activationPredecessor.run_id !== null || activationPredecessor.generation !== 0 ||
-        existsSync(active)) {
+    const absent = activationPredecessor?.run_id === null && activationPredecessor.generation === 0 && !entry(active)
+    const committed = retry && activationPredecessor?.run_id === lane.run_id && activationPredecessor.generation === generation
+    if (!absent && !committed) {
       throw new Refusal(`branch ${lane.branch} already has an active pointer; inspect terminal pointers with run-record.mjs prune --dry-run before provisioning`)
     }
     const directory = monitor(['orchestrator-dir', '--slate-id', slate, '--run-id', lane.run_id, '--nonce', args.nonce])
     if (existsSync(directory)) throw new Refusal('orchestrator attempt directory already exists')
-    const generation = 1
     const foreign = itemRepository(plan, lane) !== undefined && itemRepository(plan, lane) !== plan.repo
     const setup = foreign ? preparation ?? (taskPreparation(prepared, lane)
       ? { task: true, notice: PREPARED_NOTICE } : worktreeSetup(clone, true)) : undefined
     if (setup) facts.verified_facts_and_rulings += `\n\n${setup.notice}`
     // entry_head_sha marks a reactivated lane; a fresh lane enters at base_sha.
-    const { values, envelope } = buildBriefValues({ plan, lane, facts, nonce: args.nonce, at, generation, active, runDir, defaultBranch,
+    const started = retry && !args.at ? readJson(runFile, 'lane run').started_at : at
+    const { values, envelope } = buildBriefValues({ plan, lane, facts, nonce: args.nonce, at: started, generation, active, runDir, defaultBranch,
       entryHead: reactivated ? entryHead : undefined })
     if (!existsSync(join(root, 'locks', `${slate}.json`))) throw new Refusal('slate must already be reserved with lock acquire')
     checkSlateLock({ root, slate, session: args.session, ownerToken: args['owner-token'] })
     if (createWorktree) throw new Refusal('prepared worktree disappeared during the scan; retry')
+    // The path can be removed and reused between the scan and flock.
+    // Validate the checkout we actually locked before touching the pool.
+    function verify(lockedClone) {
+      const current = preparedWorktree(facts, lane, plan, common, args, { allowAhead: reactivated, expectedHead: scannedHead })
+      if (current.createWorktree || current.worktree !== worktree || current.cloneId !== scannedClone || lockedClone !== scannedClone) {
+        throw new Refusal('prepared checkout changed during the fence scan; retry')
+      }
+    }
     return withLaneLease(worktree, (lease, id) => {
       // A saved brief is a launcher, never a permanent grant of a slot.
       values['verified-facts-and-rulings'] += [
@@ -733,11 +782,17 @@ function provision(args) {
         rmSync(temporary, { recursive: true, force: true })
       }
       assertDispatchCapacity(root, plan, lane, slate)
-      clearDefaultBranchUpstream(worktree, lane.branch, defaultBranch)
-      laneInit({ slate, session: args.session, 'owner-token': args['owner-token'], lane: lane.lane, policy: args.policy, at })
-      // Bind before activation. Neither a removed marker nor a branch move
-      // can turn this generation into a legacy, unleased owner transaction.
-      publishJson(join(runDir, 'lane-lease.json'), { run_id: lane.run_id, generation, id }, 0o600)
+      if (!retry) {
+        clearDefaultBranchUpstream(worktree, lane.branch, defaultBranch)
+        laneInit({ slate, session: args.session, 'owner-token': args['owner-token'], lane: lane.lane, policy: args.policy, at })
+      }
+      // Replay only the exact kickoff and brief. The monitor's existing
+      // activate command adopts generation one if its reply was lost.
+      const activation = createHash('sha256').update(JSON.stringify([scanDigest, brief, provisionedModel, args.session,
+        policy, readJson(join(runDir, 'policy.json'), 'run policy'), readJson(runFile, 'lane run')])).digest('hex')
+      if (retry) {
+        if (retry.activation !== activation) throw new Refusal('activation retry differs from the original dispatch')
+      } else publishJson(binding, { run_id: lane.run_id, generation, id, activation }, 0o600)
       const activated = monitor(['activate', '--active-state', active, '--run-id', lane.run_id, '--branch', lane.branch,
         '--expected-predecessor', 'absent', '--expected-generation', '0',
         '--registry-revision', revision, '--writer', 'feature-owner'])
@@ -765,7 +820,7 @@ function provision(args) {
       validateFile('brief', briefPath, 'published lane brief')
       return JSON.stringify({ run_id: lane.run_id, branch: lane.branch, generation,
         active_state_path: active, record_directory: runDir, brief_path: briefPath, report_path: envelope.report_path, ...lease })
-    }, { active })
+    }, { binding, verify, expected: retry?.id })
   })
 }
 
