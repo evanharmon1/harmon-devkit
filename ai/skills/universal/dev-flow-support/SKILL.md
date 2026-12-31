@@ -174,10 +174,11 @@ throughout the run.
 
 Before dispatch, verify **timeout-safe lease support** in the approved,
 trusted `advance-to-integration.sh` and every nested gate runner. The owner
-must verify the lease, cancel the whole gate process group on timeout and
-wait for the task to exit before releasing the lease. The lease prefix alone
-cannot add cancellation to an older advance command. Never wrap one to
-run a leased `pre_pr` gate.
+must verify the lease and cancel the whole gate process group on timeout.
+Before releasing the lease, it must wait for the task to exit and stop any
+remaining group members, even on success. The lease prefix alone cannot
+add cancellation to an older advance command. Never wrap one to run a
+leased `pre_pr` gate.
 
 If either check fails or support is unknown, stop before writing or
 dispatching. Preserve all evidence and ask the operator for a compatible
@@ -191,6 +192,11 @@ The owner sets `DEVFLOW_LEASED_PRE_PR=1` for the gate. Nested runners inherit
 it and keep their tasks in the same group. Commands that clear the marker,
 detach or start a new session can escape cancellation. Do not dispatch a
 leased gate that does so.
+
+To cancel a leased `pre_pr` gate, send `SIGTERM` to the outer advance owner,
+the Node process running `advance-to-integration.mjs`. It stops the whole
+gate group. Signalling a nested runner alone can leave its task running
+until the owner's timeout.
 
 **In an orchestrated slate the lane starts its own full gate, with the command
 in its brief.** `lane-brief-values.mjs` writes the finished command into the
