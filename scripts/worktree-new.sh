@@ -507,6 +507,50 @@ branch_owned=0
 branch_owned_tip=""
 lane_admin=""
 probe_dir=""
+
+# The path and branch locks are already held, so worktree:rm cannot
+# reacquire them here. Allow only a narrower, provably clean rollback.
+rollback_lane_checkout() {
+    local selected backlink checkout changes flagged ignored records
+    [ "$tree" -ef /dev/fd/7 ] || return 1
+    if [ -z "$lane_admin" ]; then
+        # Before Git attached a checkout we own only the empty reservation.
+        rmdir "$tree"
+        return
+    fi
+    [ "$lane_admin" -ef /dev/fd/8 ] || return 1
+    if command -v flock >/dev/null; then
+        flock -n 8
+    else
+        perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or exit 1' <&8
+    fi || return 1
+
+    # Check the registration again under the same lock as lane commands.
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+    [ -f "$tree/.git" ] && [ ! -L "$tree/.git" ] || return 1
+    selected="$(git -C "$tree" rev-parse --absolute-git-dir)" || return 1
+    [ "$selected" -ef /dev/fd/8 ] || return 1
+    backlink="$(cat "$lane_admin/gitdir")" || return 1
+    case "$backlink" in /*) ;; *) backlink="$lane_admin/$backlink" ;; esac
+    [ "$backlink" -ef "$tree/.git" ] || return 1
+    records="$(git worktree list --porcelain)" || return 1
+    [ "$(grep -xcF "worktree $tree" <<<"$records")" = 1 ] || return 1
+    case "$records" in *"worktree $tree/"*) return 1 ;; esac
+    checkout="$(git -C "$tree" symbolic-ref -q HEAD)" || return 1
+    [ "$checkout" = "refs/heads/$branch" ] || return 1
+
+    # Refuse even clean skip-worktree or assume-unchanged entries. Only
+    # ignored output of the two dependency installers here is disposable.
+    flagged="$(git -C "$tree" ls-files -v | sed '/^H /d')" || return 1
+    [ -z "$flagged" ] || return 1
+    changes="$(git -C "$tree" status --porcelain --untracked-files=normal --ignore-submodules=none)" || return 1
+    [ -z "$changes" ] || return 1
+    ignored="$(git -C "$tree" ls-files --others --ignored --exclude-standard -- \
+        ':(exclude,glob)**/node_modules/**' ':(exclude,glob)**/.venv/**')" || return 1
+    [ -z "$ignored" ] || return 1
+    git worktree remove "$tree"
+}
+
 cleanup() {
     status=$?
     [ -n "$probe_dir" ] && rm -rf "$probe_dir"
@@ -553,15 +597,10 @@ cleanup() {
         # Refusing to delete anything non-empty makes that impossible without a
         # lock; the leftover is reported and `worktree:rm` clears it.
         if [ "$lane" -eq 1 ]; then
-            # Even an attach-time hook can leave work before lease acquisition.
-            # Git's normal removal protects tracked and untracked changes, but
-            # ignored files need an explicit check. Keep a surviving tree leased.
-            if [ ! -f "$tree/.git" ]; then
-                rmdir "$tree" 2>/dev/null || echo "worktree:new: inspect the remaining path $tree" >&2
-            elif ! checkout="$(git -C "$tree" symbolic-ref -q HEAD)" || [ "$checkout" != "refs/heads/$branch" ] ||
-                ! changes="$(git -C "$tree" status --porcelain --ignored --untracked-files=normal)" ||
-                [ -n "$changes" ] || ! git worktree remove "$tree"; then
+            if ! rollback_lane_checkout; then
                 echo "worktree:new: keeping $tree and its branch — inspect the failed lane setup before removal" >&2
+                release_locks
+                exit "$status"
             fi
         elif ! git worktree remove --force "$tree" >/dev/null 2>&1; then
             rmdir "$tree" 2>/dev/null ||
@@ -656,6 +695,8 @@ cleanup() {
     exit "$status"
 }
 trap cleanup EXIT
+# Pin the reservation and, after attach, its Git record across setup.
+if [ "$lane" -eq 1 ]; then exec 7<"$tree"; fi
 
 # Attach to the branch when it already exists, create it otherwise. git itself
 # refuses (loudly) when the branch is already checked out in another worktree,
@@ -855,6 +896,7 @@ fi
 
 if [ "$lane" -eq 1 ]; then
     lane_admin="$(git -C "$tree" rev-parse --absolute-git-dir)"
+    exec 8<"$lane_admin"
     launcher="$(node "$helper" lease "$tree")" || die "could not lease lane resources"
 fi
 

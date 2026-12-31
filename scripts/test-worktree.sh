@@ -3177,6 +3177,22 @@ printf 'post-checkout %s\n' "\$PWD" >>"$test_tmp/post-checkout.log"
 case "\$PWD" in
 */lease-empty) exit 1 ;;
 */lease-notes) echo keep >notes; exit 1 ;;
+*/lease-skip | */lease-assume)
+    flag=--skip-worktree
+    [ "\${PWD##*/}" != lease-assume ] || flag=--assume-unchanged
+    git update-index "\$flag" README.md || exit 1
+    echo hidden >README.md
+    exit 1 ;;
+*/lease-deps | */lease-env)
+    mkdir -p node_modules .venv
+    touch node_modules/installed .venv/installed
+    [ "\${PWD##*/}" != lease-env ] || echo private >.env
+    exit 1 ;;
+*/lease-busy)
+    touch "$test_tmp/busy-ready"
+    n=0
+    while [ ! -e "$test_tmp/busy-held" ] && [ "\$n" -lt 200 ]; do sleep 0.05; n=\$((n + 1)); done
+    exit 1 ;;
 */lease-tip) LEFTHOOK=0 git commit -q --allow-empty -m "hook commit"; exit 1 ;;
 esac
 EOF
@@ -3200,16 +3216,21 @@ echo "==> lane setup reserves before installation and preserves hook work on rol
     [ ! -s "$pnpm_marker" ] && [ ! -s "$test_tmp/post-checkout.log" ] || fail "lease refusal ran setup or post-checkout"
     refute_exists "$fixture/.worktrees/lease-full" "empty refused tree survived"
     rmdir "$DEVFLOW_GATE_DIR"/lane-{0..119}.json
-    for failed in lease-empty lease-notes lease-tip; do
+    printf 'node_modules/\n.venv/\n.env\n' >>"$fixture/.git/info/exclude"
+    for failed in lease-empty lease-deps lease-notes lease-tip lease-skip lease-assume lease-env; do
         if new "$failed" --lane >"$test_tmp/$failed.log" 2>&1; then fail "accepted failing hook for $failed"; fi
         grep -q 'post-checkout hook failed' "$test_tmp/$failed.log" || fail "did not reach hook for $failed"
         case "$failed" in
-        lease-empty)
+        lease-empty | lease-deps)
             refute_exists "$fixture/.worktrees/$failed" "empty failed tree survived"
             if git -C "$fixture" show-ref --verify --quiet "refs/heads/$failed"; then fail "empty failed branch survived"; fi
             ;;
-        lease-notes)
-            grep -qx keep "$fixture/.worktrees/$failed/notes" || fail "rollback discarded hook work"
+        lease-notes | lease-skip | lease-assume | lease-env)
+            case "$failed" in
+            lease-notes) grep -qx keep "$fixture/.worktrees/$failed/notes" || fail "rollback discarded hook work" ;;
+            lease-env) grep -qx private "$fixture/.worktrees/$failed/.env" || fail "rollback discarded ignored local state" ;;
+            *) grep -qx hidden "$fixture/.worktrees/$failed/README.md" || fail "rollback discarded hidden edit in $failed" ;;
+            esac
             [ -f "$DEVFLOW_GATE_DIR/lane-0.json" ] || fail "lost lease of retained checkout"
             rm_wt "$failed" --force >/dev/null
             ;;
@@ -3220,6 +3241,29 @@ echo "==> lane setup reserves before installation and preserves hook work on rol
         esac
         refute_exists "$DEVFLOW_GATE_DIR/lane-0.json" "rollback leaked an early grant"
     done
+
+    # Let setup fail while a real command still holds the shared admin lock.
+    (
+        if new lease-busy --lane >"$test_tmp/busy.log" 2>&1; then exit 1; fi
+        touch "$test_tmp/busy-done"
+    ) &
+    setup_pid=$!
+    for _ in {1..200}; do
+        [ ! -e "$test_tmp/busy-ready" ] || break
+        sleep 0.05
+    done
+    [ -e "$test_tmp/busy-ready" ] || fail "setup did not reach the busy hook"
+    busy_tree="$fixture/.worktrees/lease-busy"
+    busy_id="$(node -p 'require(process.argv[1]).id' "$DEVFLOW_GATE_DIR/lane-0.json")"
+    (cd "$busy_tree" && node "$fixture/.agents/skills/orchestrate/assets/provision-lane.mjs" run "$busy_id" -- bash -c '
+        touch "$1/busy-held"
+        for _ in {1..200}; do [ ! -e "$1/busy-done" ] || break; sleep 0.05; done
+        [ -f "$1/busy-done" ] && [ -f .git ] && [ -f "$DEVFLOW_GATE_DIR/lane-0.json" ]
+    ' _ "$test_tmp") || fail "rollback removed the checkout or grant from a running command"
+    wait "$setup_pid" || fail "busy setup did not fail as expected"
+    grep -q 'post-checkout hook failed' "$test_tmp/busy.log" || fail "wrong busy failure"
+    rm_wt lease-busy >/dev/null
+    refute_exists "$DEVFLOW_GATE_DIR/lane-0.json" "busy grant survived later teardown"
     unlink "$fixture/.agents/skills/orchestrate"
 )
 rm -f "$shared_hooks/post-checkout"
