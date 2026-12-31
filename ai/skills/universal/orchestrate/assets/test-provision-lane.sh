@@ -2457,11 +2457,13 @@ function reactivatedLane(name) {
   // The plan names no repository: the issue's address on GitHub does, and the
   // gate runner of the fix-round push reads the issue of the run from there.
   const f = fixture(undefined, 4, undefined, [], undefined, 'https://github.com/owner/repo/issues/1')
-  node(f.repo, command, f.args())
   // The conductor stands elsewhere; the lane keeps its own clean worktree.
   git(f.repo, 'switch', '-q', '--detach')
   const tree = join(temporary, `reactivated-${name}`)
   git(f.repo, 'worktree', 'add', '-q', tree, f.lane.branch)
+  f.facts.worktree_path = tree
+  f.saveFacts()
+  const original = JSON.parse(node(f.repo, command, f.args()))
   // reactivate folds the expansion into the fence, so the lane's own test exists.
   writeFileSync(join(tree, 'src/one'), 'lane change\n')
   mkdirSync(join(tree, 'tests'))
@@ -2478,15 +2480,84 @@ function reactivatedLane(name) {
   node(f.repo, writer, ['prune', '--repo-root', f.repo])
   node(f.repo, plansRevise, ['reactivate', ...owner, '--issue', '1', '--run-id', 'run-one-a2', '--reason', 'fixture catch-up', '--at', at])
   Object.assign(f.plan, JSON.parse(readFileSync(f.planFile, 'utf8')).revisions.at(-1).plan)
-  f.facts.worktree_path = tree
-  f.saveFacts()
-  return { f, tree, head: git(tree, 'rev-parse', 'HEAD') }
+  return { f, tree, head: git(tree, 'rev-parse', 'HEAD'), original }
 }
 {
-  const { f, tree, head } = reactivatedLane('provisioned')
+  const { f, tree, original } = reactivatedLane('replacement')
+  git(tree, 'switch', '-q', '--detach')
+  const sibling = join(temporary, 'replacement-sibling')
+  git(f.repo, 'worktree', 'add', '-q', sibling, f.lane.branch)
+  f.facts.worktree_path = sibling
+  f.saveFacts()
+  const lease = readFileSync(original.lease_file)
+  const before = snapshot(pool)
+  git(f.repo, 'config', `branch.${f.lane.branch}.remote`, 'origin')
+  git(f.repo, 'config', `branch.${f.lane.branch}.merge`, 'refs/heads/main')
+  refusal(f, /lane lease missing or reassigned/, command, f.args(), 'reactivation in a sibling')
+  assert.equal(upstreamMerge(f.repo, f.lane.branch), 'refs/heads/main')
+  assert.deepEqual(snapshot(pool), before)
+  assert.deepEqual(readFileSync(original.lease_file), lease)
+  assert.ok(!existsSync(join(f.repo, '.git/dev-flow-lease-linked-replacement-sibling.json')))
+  const other = node(sibling, command, ['lease', sibling])
+  const held = snapshot(pool)
+  refusal(f, /lane lease has changed/, command, f.args(), 'sibling with a different grant')
+  assert.deepEqual(snapshot(pool), held)
+  assert.equal(upstreamMerge(f.repo, f.lane.branch), 'refs/heads/main')
+
+  // A legacy predecessor has no binding to carry into the new run.
+  rmSync(join(original.record_directory, 'lane-lease.json'))
+  const legacy = JSON.parse(node(f.repo, command, f.args()))
+  assert.equal(legacy.launcher, other)
+  console.log('PASS: reactivation refuses a sibling with or without its own grant and supports legacy unbound drafts')
+}
+{
+  const { f, original } = reactivatedLane('binding')
+  const binding = join(original.record_directory, 'lane-lease.json')
+  const saved = readFileSync(binding)
+  const lease = JSON.parse(saved)
+  const before = snapshot(pool)
+  for (const change of [{ run_id: 'run-one-a2' }, { generation: 2 }, { id: 'invalid' }]) {
+    writeFileSync(binding, JSON.stringify({ ...lease, ...change }))
+    refusal(f, /invalid predecessor lane lease/)
+  }
+  writeFileSync(binding, saved)
+  renameSync(binding, binding + '.saved')
+  symlinkSync(binding + '.saved', binding)
+  refusal(f, /invalid predecessor lane lease/)
+  rmSync(binding)
+  renameSync(binding + '.saved', binding)
+  const branchPath = join(original.record_directory, 'branch.json')
+  const priorBranch = readFileSync(branchPath)
+  writeFileSync(branchPath, JSON.stringify({ ...JSON.parse(priorBranch), branch: 'other' }))
+  refusal(f, /invalid predecessor lane lease/)
+  writeFileSync(branchPath, priorBranch)
+  assert.deepEqual(snapshot(pool), before)
+
+  // Interrupt after publishing the fresh run. Its retry must still agree
+  // with the predecessor even when its own lease and activation are valid.
+  const fault = spawnSync(process.execPath, ['--import', join(temporary, 'fail-activation.mjs'), command, ...f.args()],
+    { cwd: f.repo, encoding: 'utf8' })
+  assert.match(fault.stderr, /activation fixture fault/)
+  writeFileSync(binding, JSON.stringify({ ...lease, id: '00000000-0000-4000-8000-000000000000' }))
+  refusal(f, /activation retry differs from the predecessor lane lease/)
+  assert.deepEqual(snapshot(pool), before)
+  writeFileSync(binding, saved)
+  assert.equal(JSON.parse(node(f.repo, command, f.args())).launcher, original.launcher)
+  console.log('PASS: reactivated lease evidence must be regular, valid and consistent on activation retry')
+}
+{
+  const { f, tree: initial, head, original } = reactivatedLane('provisioned')
+  const tree = join(temporary, 'reactivated-moved')
+  git(f.repo, 'worktree', 'move', initial, tree)
+  f.facts.worktree_path = tree
+  f.saveFacts()
   assert.notEqual(head, f.plan.base_sha, 'fixture lane must be ahead of the plan base')
   const result = JSON.parse(node(f.repo, command, f.args()))
   assert.equal(result.run_id, 'run-one-a2')
+  assert.equal(result.launcher, original.launcher)
+  assert.deepEqual(result.environment, original.environment)
+  assert.equal(JSON.parse(readFileSync(join(result.record_directory, 'lane-lease.json'))).id,
+    JSON.parse(readFileSync(join(original.record_directory, 'lane-lease.json'))).id)
   node(f.repo, validator, ['brief', result.brief_path])
   const envelope = JSON.parse(/```json\n(.*)\n```/.exec(readFileSync(result.brief_path, 'utf8'))[1])
   assert.equal(envelope.base_sha, f.plan.base_sha, 'brief base fact stays the plan base')
