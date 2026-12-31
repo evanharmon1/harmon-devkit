@@ -1583,6 +1583,20 @@ function requireConvergedRound(record, runDir, args, round, policy) {
   }
 }
 
+// Both the initial advance and an exact retry derive the entry and receipt
+// from the bound predecessor. A retry cannot supply its own failure cutoff.
+function transitionEvidence(record, stage, at) {
+  const epoch = replayed(() => nextEpoch(record, stage, stageInvocations(record, stage)))
+  const entry = { stage, entered_at: at, ...(epoch ? { epoch } : {}) }
+  const receipt = { kind: 'transition', stage, entered_at: at }
+  // Passes are already ordered here. Only a round with no pass needs
+  // the prefix of the append-only failure list visible at this entry.
+  if (epoch && epoch.invocations > stageInvocations({ receipts: record.receipts }, stage)) {
+    receipt.slot_failure_count = record.slot_failures.length
+  }
+  return { entry, receipt }
+}
+
 function checkAdvanceBinding(record, args, { root, recordDigest, atExplicit, holdPointerLock }) {
   const transitions = record.stage_transitions
   const last = transitions.at(-1)
@@ -1627,15 +1641,17 @@ function checkAdvanceBinding(record, args, { root, recordDigest, atExplicit, hol
   const previous = transitions.at(-2)
   if (recordDigest !== expected && last.stage === args.stage && last.exit === undefined &&
       previous?.stage === args['from-stage'] && previous.exit === args.exit && args.exit !== undefined &&
-      receipt?.kind === 'transition' && receipt.stage === args.stage && receipt.entered_at === last.entered_at &&
-      Object.keys(last).every((key) => ['stage', 'entered_at', 'epoch'].includes(key)) && Object.keys(receipt).length === 3) {
+      receipt?.kind === 'transition') {
     const before = structuredClone(record)
     before.stage_transitions.pop()
     delete before.stage_transitions.at(-1).exit
     before.receipts.pop()
     if (serializedDigest(before) === expected) {
-      if (!atExplicit) throw new Refusal(`this advance already landed at ${last.entered_at}; a retry adopts it only with the explicit --at it was written with`)
-      if (last.entered_at === args.at) return true
+      const landed = transitionEvidence(before, args.stage, last.entered_at)
+      if (canonicalJson(landed) === canonicalJson({ entry: last, receipt })) {
+        if (!atExplicit) throw new Refusal(`this advance already landed at ${last.entered_at}; a retry adopts it only with the explicit --at it was written with`)
+        if (last.entered_at === args.at) return true
+      }
     }
   }
 
@@ -1660,7 +1676,7 @@ const MUTATORS = {
     // an ended stage is not re-entered and a pending destination is not bypassed.
     const directed = replayed(() => transitionRefusal(record, stage))
     if (directed) throw new Refusal(directed)
-    const epoch = replayed(() => nextEpoch(record, stage, stageInvocations(record, stage)))
+    const { entry, receipt } = transitionEvidence(record, stage, args.at)
     const remediation = remediationRecord(record, stage, args)
     if (!remediation && stage === 'integration' && record.stage_transitions.some((t) => t.stage === 'integration')) {
       const runDir = join(context.root, 'runs', record.run_id)
@@ -1706,15 +1722,9 @@ const MUTATORS = {
       record.interventions.push({ kind: 'other', at: args.at, note: admission.note })
       remediation.pre_cycle = { admission_digest: admission.digest, findings: preCycle }
     }
-    record.stage_transitions.push({ stage, entered_at: args.at, ...(epoch ? { epoch } : {}), ...(remediation ? { remediation } : {}) })
     // dev-flow-exit reads the active stage from the receipts sequence, so the
     // transition and its receipt land in the same candidate.
-    const receipt = { kind: 'transition', stage, entered_at: args.at }
-    // Passes are already ordered here. Only a round with no pass needs
-    // the prefix of the append-only failure list visible at this entry.
-    if (epoch && epoch.invocations > stageInvocations({ receipts: record.receipts }, stage)) {
-      receipt.slot_failure_count = record.slot_failures.length
-    }
+    record.stage_transitions.push({ ...entry, ...(remediation ? { remediation } : {}) })
     record.receipts = [...(record.receipts ?? []), receipt]
     return afterValidate ? { summary: `transition → ${stage}`, afterValidate } : `transition → ${stage}`
   },
@@ -3594,17 +3604,27 @@ export function producerRefusal(resolution, slots, { stage, slot, finder, produc
   // An agent finder (harmon-devkit#2298) is admitted, at every tier, only as the
   // producer this run's own policy resolved for it: harness, model and tier, in
   // its own slot as a primary or in a primary's as a fallback.
-  const own = [resolution?.finder_models?.[stage]].flat().find((entry) => entry?.kind === 'agent' && entry.finder === finder)
-  if (own !== undefined) {
+  const own = [resolution?.finder_models?.[stage]].flat().find((entry) => entry?.finder === finder)
+  if (own?.kind === 'agent') {
     const { harness, model, tier } = producer ?? {}
     const primaries = resolution.policy_schema_version === 3 ? [...slots] : resolution.stages?.[stage]?.finders
     const ownSlot = own.slot === 'primary' ? slot === own.finder : own.slot === 'fallback' && primaries?.includes(slot)
     if (!ownSlot || order === null || own.model === null || harness !== own.harness || model !== own.cli_model || canonicalTier(tier, order) !== canonicalTier(own.tier, order)) {
       return `${harness}, ${model} at tier ${tier} in slot ${slot} is not the producer this run's policy resolved for agent finder ${own.finder}`
     }
-  } else if (order !== null && typeof resolvedTier === 'string' && order.includes(resolvedTier) &&
-      !(order.indexOf(canonicalTier(producer?.tier, order)) >= order.indexOf(resolvedTier))) {
-    return `its producer tier ${JSON.stringify(producer?.tier)} is below the run's resolved ${role} tier ${resolvedTier}`
+  } else if (order !== null && typeof resolvedTier === 'string' && order.includes(resolvedTier)) {
+    // A CLI can substitute a different model. When it runs the resolved
+    // model, both the reported tier and the model's tier must meet the floor.
+    const tiers = [producer?.tier]
+    if (own?.kind === 'cli' && own.harness === producer?.harness && typeof own.tier === 'string' &&
+        (own.cli_model === producer?.model || own.model === producer?.model)) {
+      tiers.push(own.tier)
+    }
+    for (const tier of tiers) {
+      if (order.indexOf(canonicalTier(tier, order)) < order.indexOf(resolvedTier)) {
+        return `its producer tier ${JSON.stringify(tier)} is below the run's resolved ${role} tier ${resolvedTier}`
+      }
+    }
   }
   return null
 }

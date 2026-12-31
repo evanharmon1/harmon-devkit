@@ -1202,10 +1202,15 @@ review_envelope_normalize() {
 # the runner shell, before interpolating any history into the prompt.
 review_envelope_context() {
     envelope_receiver="$(type -P "$1")" || exit 1
-    # An override registry may identify a CLI alias, but it cannot redirect
-    # another finder's history. The merge-base agent binding is checked earlier.
+    # A dirty registry or a caller's override cannot redirect history.
+    # Agent finders already bind to their merge-base registry at startup.
     if [ "$envelope_round" -gt 1 ] && [ "$2" != agent ]; then
-        finder_binding_check agent-registry.json "$envelope_finder" "$envelope_stage" "$2"
+        (
+            bound_registry="$(mktemp "${TMPDIR:-/tmp}/review-registry.XXXXXX")" || exit 2
+            trap 'rm -f -- "$bound_registry"' EXIT
+            finder_agent_file "$envelope_merge_base" agent-registry.json 4194304 >"$bound_registry" || exit 2
+            finder_binding_check "$bound_registry" "$envelope_finder" "$envelope_stage" "$2"
+        ) || exit "$?"
     fi
     envelope_prior="$(review_envelope_history "$3")" || exit "$?"
     envelope_data_token="$(node -p 'require("node:crypto").randomUUID()')" || exit 1
@@ -1303,7 +1308,11 @@ review_envelope_publish() {
         echo "prior findings changed during the review; no pass published" >&2
         exit 1
     }
-
+    # The checkout can move during the scanner and schema checks above.
+    [ "$(git rev-parse HEAD)" = "$envelope_head" ] || {
+        echo "HEAD moved off $envelope_head during validation; refusing the stale pass" >&2
+        exit 1
+    }
     if ! ln -- "$tmp_envelope" "$envelope_pass_path" 2>/dev/null; then
         if [ -e "$envelope_pass_path" ]; then
             echo "refusing: $envelope_pass_path already exists; a published pass is never overwritten" >&2
@@ -1388,6 +1397,9 @@ try {
   const policyBytes = existsSync(policyPath) ? readFileSync(policyPath) : null
   if (!policyBytes && (round > 1 || finder !== slot)) throw new Refusal('missing run policy')
   const policy = policyBytes && JSON.parse(policyBytes)
+  if (policy && Object.hasOwn(policy, 'run_id') && policy.run_id !== runId) {
+    throw new Refusal('run policy belongs to a different run')
+  }
   if (policy?.policy_schema_version === 3 && typeof confidenceFinderPlan !== 'function') {
     compatible = false
     throw Error()
@@ -1459,8 +1471,10 @@ try {
         throw new Refusal('prior pass has no receipt digest')
       }
       const slot = p.slot ?? p.finder
-      const role = p.stage === 'challenge' ? 'challenger' : 'reviewer'
-      if (envelope.role !== role || name !== p.stage + '-r' + p.round + '-' + slot ||
+      // Historical challenge passes may use the reviewer schema. Validate
+      // each by its declared role below, without relabelling the evidence.
+      const validRole = envelope.role === 'reviewer' || (p.stage === 'challenge' && envelope.role === 'challenger')
+      if (!validRole || name !== p.stage + '-r' + p.round + '-' + slot ||
           (p.finder === slot ? p.substitutes_for !== undefined : p.substitutes_for !== slot)) {
         throw new Refusal('pass does not bind its receipt')
       }
