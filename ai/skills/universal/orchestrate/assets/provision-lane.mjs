@@ -116,11 +116,21 @@ export function isReactivatedLane(document, plan, lane, root, slate) {
 // inherited override (a Git hook exports GIT_INDEX_FILE) never selects another
 // repository, object store or index.
 let localGitVars
-function isolatedGitEnv(selection = {}) {
-  localGitVars ??= execFileSync('git', ['rev-parse', '--local-env-vars'], { cwd: tmpdir(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+function repositoryVariables() {
+  return localGitVars ??= execFileSync('git', ['rev-parse', '--local-env-vars'], { cwd: tmpdir(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))) }).split('\n').filter(Boolean)
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !localGitVars.includes(key)))
+}
+
+function isolatedGitEnv(selection = {}) {
+  const variables = repositoryVariables()
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !variables.includes(key)))
   return { ...env, GIT_NO_REPLACE_OBJECTS: '1', ...selection }
+}
+
+function checkGitSelectors(cwd) {
+  if (!process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_COMMON_DIR) return
+  const args = ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--path-format=absolute', '--git-common-dir']
+  if (git(args, cwd) !== scratchGit(args, cwd).trim()) throw new Refusal('inherited Git selectors conflict with the lane checkout')
 }
 
 // Listings scale with the change, not with the repository, but a large change
@@ -218,6 +228,7 @@ function preparedWorktree(facts, lane, plan, common, args, entryRule = {}) {
   if (!base) throw new Refusal(`foreign lane ${targetRepo} needs a recorded base_sha`)
   const worktree = createWorktree ? worktreePath : realpathSync(worktreePath)
   if (createWorktree) return { worktree, clone, cloneId, createWorktree, base, entryHead: base }
+  entryRule.pin?.(git(['rev-parse', '--absolute-git-dir'], worktree))
   if (git(['rev-parse', '--show-toplevel'], worktree) !== worktree ||
       git(['rev-parse', '--path-format=absolute', '--git-common-dir'], worktree) !== targetCommon ||
       git(['branch', '--show-current'], worktree) !== lane.branch) {
@@ -329,7 +340,7 @@ function lockedDirectory(path, shared, action) {
     const held = fstatSync(fd, { bigint: true })
     const current = statSync(path, { bigint: true })
     if (held.dev !== current.dev || held.ino !== current.ino) throw new Refusal('lane directory changed during lock acquisition')
-    result = action()
+    result = action(held)
     return result
   } finally {
     if (result instanceof ChildProcess) result.once('close', () => closeSync(fd))
@@ -521,6 +532,10 @@ function claimSlot(pool, file, identity, { expected, lookup, recover }) {
   // Publish the private half first. A crash before the slot exists cannot
   // authorize a command and leaves no stranded reservation.
   if (!recover && dirname(file) !== identity.admin) {
+    // A proven replacement may still have its predecessor's private ID
+    // when the old pool was lost. Retire it before touching its anchor.
+    // An interruption now leaves either the old pair or no usable ID.
+    if (saved && !held) unlinkSync(file)
     rmSync(file + '.anchor', { force: true })
     linkSync(join(identity.admin, 'commondir'), file + '.anchor')
   }
@@ -565,7 +580,7 @@ function releaseRemoved(path) {
 function withLaneLease(worktree, action, options = {}) {
   const revParse = (...args) => scratchGit(['rev-parse', ...args], worktree).trim()
   const admin = realpathSync(revParse('--absolute-git-dir'))
-  return lockedDirectory(admin, options.lookup || (options.expected !== undefined && !options.verify), () => {
+  return lockedDirectory(admin, options.lookup || (options.expected !== undefined && !options.verify), locked => {
     if (revParse('--show-toplevel') !== worktree ||
         realpathSync(revParse('--absolute-git-dir')) !== admin) throw new Refusal('expected lane worktree root')
     const common = realpathSync(revParse('--path-format=absolute', '--git-common-dir'))
@@ -578,7 +593,7 @@ function withLaneLease(worktree, action, options = {}) {
     }
     const file = leaseFile(common, admin)
     const directory = statSync(common, { bigint: true })
-    options.verify?.(`${directory.dev}:${directory.ino}`)
+    options.verify?.(`${directory.dev}:${directory.ino}`, locked)
     const identity = { admin, worktree, common, marker: basename(file),
       linkInode: admin === common ? undefined : String(lstatSync(join(admin, 'commondir'), { bigint: true }).ino),
       commonInode: String(directory.ino), commonBirth: String(directory.birthtimeNs), namespace: mountView() }
@@ -597,7 +612,24 @@ function withLaneLease(worktree, action, options = {}) {
 }
 
 function provision(args) {
-  monitor(['check-assets'])
+  // Keep the selected directory open through the scan. Even a replacement
+  // with identical paths, branch and HEAD cannot reuse the pinned inode.
+  let fd
+  const pin = admin => { fd = openSync(admin, constants.O_RDONLY | constants.O_DIRECTORY) }
+  const verifyAdmin = locked => {
+    const selected = fstatSync(fd, { bigint: true })
+    if (selected.dev !== locked.dev || selected.ino !== locked.ino) {
+      throw new Refusal('prepared checkout changed during the fence scan; retry')
+    }
+  }
+  try {
+    return provisionLane(args, pin, verifyAdmin)
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
+function provisionLane(args, pin, verifyAdmin) {
   const slate = requireId('slate', args.slate)
   requireId('session', args.session)
   requireId('lane', args.lane)
@@ -605,11 +637,17 @@ function provision(args) {
   if (!args.facts) throw new UsageError('--facts is required')
   if (args.model !== undefined && !args.model.trim()) throw new UsageError('--model must be nonempty')
   const at = resolveAt(args.at)
+  const facts = readJson(args.facts, 'lane facts')
+  validateFacts(facts)
+  checkGitSelectors(process.cwd())
+  if (existsSync(facts.worktree_path)) checkGitSelectors(facts.worktree_path)
+  // Provisioning is a CLI entrypoint. Its Git calls, writers and preparation
+  // subprocesses must all discover the same repositories as the lock does.
+  for (const key of repositoryVariables()) delete process.env[key]
+  monitor(['check-assets'])
   const { common, root } = stateRoot()
   const planFile = join(root, 'slates', slate, 'plan.json')
   if (!existsSync(planFile)) throw new Refusal(`no plan for slate ${slate}`)
-  const facts = readJson(args.facts, 'lane facts')
-  validateFacts(facts)
   const factsModel = facts.codex_model_id !== 'n/a' ? facts.codex_model_id : undefined
   if (factsModel && args.model && factsModel !== args.model) {
     throw new Refusal(`facts.codex_model_id (${factsModel}) disagrees with --model (${args.model})`)
@@ -636,7 +674,7 @@ function provision(args) {
     if (revision.plan.repo !== undefined) revision.plan.repo = repository(revision.plan.repo)
     const reactivated = isReactivatedLane(document, revision.plan, lane, root, slate)
     scannedReactivated = reactivated
-    const prepared = preparedWorktree(facts, lane, revision.plan, common, args, { allowAhead: reactivated })
+    const prepared = preparedWorktree(facts, lane, revision.plan, common, args, { allowAhead: reactivated, pin })
     scannedClone = prepared.cloneId
     scannedHead = prepared.entryHead
     if (reactivated && prepared.createWorktree) throw new Refusal('reactivated lane must resume in its existing worktree')
@@ -664,7 +702,7 @@ function provision(args) {
           throw new Refusal('target task worktree:new failed; inspect its worktree before retrying')
         }
       } else git(['worktree', 'add', '-b', lane.branch, prepared.worktree, prepared.base], prepared.clone)
-      scannedHead = preparedWorktree(facts, lane, revision.plan, common, args).entryHead
+      scannedHead = preparedWorktree(facts, lane, revision.plan, common, args, { pin }).entryHead
       if (preparation.task) taskPreparation(prepared, lane, true)
     }
     // Scan the recorded base (scanRecordedBase). A refused scan retains the
@@ -746,18 +784,26 @@ function provision(args) {
       ? { task: true, notice: PREPARED_NOTICE } : worktreeSetup(clone, true)) : undefined
     if (setup) facts.verified_facts_and_rulings += `\n\n${setup.notice}`
     // entry_head_sha marks a reactivated lane; a fresh lane enters at base_sha.
-    const started = retry && !args.at ? readJson(runFile, 'lane run').started_at : at
+    const started = retry ? readJson(runFile, 'lane run').started_at : at
+    if (retry && args.at && at !== started) throw new Refusal('activation retry differs from the original start')
     const { values, envelope } = buildBriefValues({ plan, lane, facts, nonce: args.nonce, at: started, generation, active, runDir, defaultBranch,
       entryHead: reactivated ? entryHead : undefined })
+    function requireTime() {
+      if (!(Date.now() < Date.parse(envelope.deadline))) throw new Refusal('lane deadline reached or unavailable')
+    }
     if (!existsSync(join(root, 'locks', `${slate}.json`))) throw new Refusal('slate must already be reserved with lock acquire')
     checkSlateLock({ root, slate, session: args.session, ownerToken: args['owner-token'] })
     if (createWorktree) throw new Refusal('prepared worktree disappeared during the scan; retry')
     // The path can be removed and reused between the scan and flock.
     // Validate the checkout we actually locked before touching the pool.
-    function verify(lockedClone) {
+    function verify(lockedClone, locked) {
+      verifyAdmin(locked)
       const current = preparedWorktree(facts, lane, plan, common, args, { allowAhead: reactivated, expectedHead: scannedHead })
       if (current.createWorktree || current.worktree !== worktree || current.cloneId !== scannedClone || lockedClone !== scannedClone) {
         throw new Refusal('prepared checkout changed during the fence scan; retry')
+      }
+      if (foreign && taskPreparation(current, lane) !== setup.task) {
+        throw new Refusal('foreign worktree preparation changed during the fence scan; retry')
       }
     }
     return withLaneLease(worktree, (lease, id) => {
@@ -783,16 +829,21 @@ function provision(args) {
       }
       assertDispatchCapacity(root, plan, lane, slate)
       if (!retry) {
+        requireTime()
         clearDefaultBranchUpstream(worktree, lane.branch, defaultBranch)
         laneInit({ slate, session: args.session, 'owner-token': args['owner-token'], lane: lane.lane, policy: args.policy, at })
       }
-      // Replay only the exact kickoff and brief. The monitor's existing
-      // activate command adopts generation one if its reply was lost.
-      const activation = createHash('sha256').update(JSON.stringify([scanDigest, brief, provisionedModel, args.session,
+      // The kickoff and dispatch are immutable across a slate lock transfer.
+      // Authorize the current holder independently of those inputs.
+      const activation = createHash('sha256').update(JSON.stringify([scanDigest, brief, provisionedModel,
         policy, readJson(join(runDir, 'policy.json'), 'run policy'), readJson(runFile, 'lane run')])).digest('hex')
       if (retry) {
         if (retry.activation !== activation) throw new Refusal('activation retry differs from the original dispatch')
+        checkSlateLock({ root, slate, session: args.session, ownerToken: args['owner-token'] })
+        requireTime()
+        clearDefaultBranchUpstream(worktree, lane.branch, defaultBranch)
       } else publishJson(binding, { run_id: lane.run_id, generation, id, activation }, 0o600)
+      requireTime()
       const activated = monitor(['activate', '--active-state', active, '--run-id', lane.run_id, '--branch', lane.branch,
         '--expected-predecessor', 'absent', '--expected-generation', '0',
         '--registry-revision', revision, '--writer', 'feature-owner'])
@@ -808,6 +859,7 @@ function provision(args) {
       const tupleFlags = provisionedModel !== undefined
         ? ['--harness', facts.harness, '--model', provisionedModel, '--effort', facts.effort, '--role', 'implementer', '--stage', 'implement']
         : []
+      requireTime()
       monitor(['reserve-agent-run', '--state', state, '--event', `dispatch-${lane.lane}-${args.nonce}`,
         '--max-agent-runs', String(envelope.breadth.max_agent_runs), '--writer', 'feature-owner',
         '--active-state', active, '--run-id', lane.run_id, '--branch', lane.branch, '--generation', String(generation),
@@ -864,10 +916,7 @@ function main(argv) {
   if (argv[0] === 'run') {
     if (!argv[1] || argv[2] !== '--' || !argv[3]) throw new UsageError('run ID -- COMMAND [ARGS...]')
     const tree = realpathSync(scratchGit(['rev-parse', '--show-toplevel'], process.cwd()).trim())
-    if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_COMMON_DIR) {
-      const args = ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--path-format=absolute', '--git-common-dir']
-      if (git(args) !== scratchGit(args, process.cwd()).trim()) throw new Refusal('inherited Git selectors conflict with the lane checkout')
-    }
+    checkGitSelectors(process.cwd())
     withLaneLease(tree, ({ environment }) => runCommand(argv.slice(3), environment), { expected: argv[1] })
     return
   }
