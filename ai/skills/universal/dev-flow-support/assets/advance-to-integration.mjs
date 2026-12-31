@@ -242,12 +242,17 @@ async function main(o, bind) {
       child.once('error', error => resolve({ error }))
       if (!child.pid) return
       let error
+      const stopGroup = () => {
+        try { process.kill(-child.pid, 'SIGKILL') } catch (e) {
+          if (e.code === 'ESRCH') return
+          process.stderr.write(`${tool}: cannot stop gate group: ${e.message}\n`)
+          return e
+        }
+      }
       const cancel = code => {
         if (error) return
         error = { code }
-        try { process.kill(-child.pid, 'SIGKILL') } catch (e) {
-          if (e.code !== 'ESRCH') process.stderr.write(`${tool}: cannot stop gate group: ${e.message}\n`)
-        }
+        stopGroup()
       }
       const signals = ['SIGINT', 'SIGHUP', 'SIGTERM', 'SIGQUIT']
       for (const signal of signals) process.on(signal, cancel)
@@ -255,6 +260,12 @@ async function main(o, bind) {
       child.once('exit', (status, signal) => {
         clearTimeout(timer)
         for (const name of signals) process.off(name, cancel)
+        // Even a successful leader can leave children. Signal the group once,
+        // synchronously here if the timeout or an interrupt didn't already do it.
+        if (!error) {
+          const failure = stopGroup()
+          if (status === 0) error = failure
+        }
         resolve({ status, signal, error })
       })
     })
