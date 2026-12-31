@@ -159,10 +159,21 @@ fi
 # a checked-out tree as debris and delete its gitlink. Equivalent spellings must
 # not reach the comparisons at all.
 
-# A hook's repository selectors override even git -C. Discovery, guards,
-# locking and removal must all operate on the same physical checkout.
+# Match worktree-new.sh before taking locks. A hook's selectors override
+# even git -C, and clearing them silently could retarget a forced removal.
+checkout_identity() {
+    git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-common-dir
+}
+inherited_checkout=""
+if [ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_COMMON_DIR:-}" ]; then
+    inherited_checkout="$(checkout_identity)" || die "cannot resolve inherited Git selectors"
+fi
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
+if [ -n "$inherited_checkout" ]; then
+    actual_checkout="$(checkout_identity)" || die "cannot resolve the caller's checkout"
+    [ "$inherited_checkout" = "$actual_checkout" ] || die "inherited Git selectors conflict with the caller's checkout"
+fi
 
 main_root="$(awk '/^worktree /{print substr($0, 10); exit}' < <(git worktree list --porcelain))"
 [ -n "$main_root" ] && [ -d "$main_root" ] || die "could not resolve the main worktree root"
