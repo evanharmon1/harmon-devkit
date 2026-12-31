@@ -611,6 +611,15 @@ function withLaneLease(worktree, action, options = {}) {
   })
 }
 
+// A synchronous gate owner keeps its own timeout on the task. Both callers
+// hold the same shared checkout lock until the actual command finishes.
+export function withVerifiedLaneLease(cwd, id, action) {
+  if (!uuid(id)) throw new Refusal('invalid lane lease ID')
+  const worktree = realpathSync(scratchGit(['rev-parse', '--show-toplevel'], cwd).trim())
+  checkGitSelectors(cwd)
+  return withLaneLease(worktree, action, { expected: id })
+}
+
 function provision(args) {
   // Keep the selected directory open through the scan. Even a replacement
   // with identical paths, branch and HEAD cannot reuse the pinned inode.
@@ -861,9 +870,11 @@ function provisionLane(args, pin, verifyAdmin) {
         : []
       requireTime()
       monitor(['reserve-agent-run', '--state', state, '--event', `dispatch-${lane.lane}-${args.nonce}`,
+        '--deadline', envelope.deadline,
         '--max-agent-runs', String(envelope.breadth.max_agent_runs), '--writer', 'feature-owner',
         '--active-state', active, '--run-id', lane.run_id, '--branch', lane.branch, '--generation', String(generation),
         ...tupleFlags])
+      requireTime()
       // orchestrator-dir is deliberately the sole resolver of this layout.
       // mkdir is performed only after the complete brief passed validation.
       mkdirSync(directory, { recursive: true })
@@ -915,9 +926,7 @@ function main(argv) {
   if (argv.length === 2 && argv[0] === 'release') return releaseRemoved(argv[1])
   if (argv[0] === 'run') {
     if (!argv[1] || argv[2] !== '--' || !argv[3]) throw new UsageError('run ID -- COMMAND [ARGS...]')
-    const tree = realpathSync(scratchGit(['rev-parse', '--show-toplevel'], process.cwd()).trim())
-    checkGitSelectors(process.cwd())
-    withLaneLease(tree, ({ environment }) => runCommand(argv.slice(3), environment), { expected: argv[1] })
+    withVerifiedLaneLease(process.cwd(), argv[1], ({ environment }) => runCommand(argv.slice(3), environment))
     return
   }
   const flags = new Set(['slate', 'session', 'owner-token', 'lane', 'facts', 'policy', 'nonce', 'model', 'at', 'repo-root'])

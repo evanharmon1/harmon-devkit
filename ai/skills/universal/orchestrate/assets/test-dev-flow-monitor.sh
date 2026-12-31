@@ -2384,6 +2384,31 @@ tuple_active="$("$MONITOR" active-path --branch "$tuple_branch" --repo-root "$FI
 tuple_state="$("$MONITOR" state-path --run-id "$tuple_run" --repo-root "$FIXTURE_REPO")"
 activate_run "$FIXTURE_REPO" "$tuple_run" "$tuple_branch" "$FIXTURE_REV" >/dev/null
 
+# Force a real failed lock attempt. The fixture clock reaches the deadline
+# during the retry sleep, before the next attempt takes the pointer lock.
+deadline_args=(reserve-agent-run --state "$tuple_state" --event evt-legacy
+    --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active"
+    --run-id "$tuple_run" --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO")
+mkdir "$tmp/deadline-bin"
+cat >"$tmp/deadline-bin/sleep" <<'SH'
+#!/usr/bin/env bash
+set -eu
+: >"$EXPIRED"
+rm "$WAIT_LOCK"
+SH
+chmod +x "$tmp/deadline-bin/sleep"
+cat >"$tmp/clock.cjs" <<'JS'
+if (require('node:fs').existsSync(process.env.EXPIRED)) Date.now = () => Date.parse('2099-01-01T00:00:00Z')
+JS
+: >"$tuple_active.lock"
+if PATH="$tmp/deadline-bin:$PATH" WAIT_LOCK="$tuple_active.lock" EXPIRED="$tmp/expired" \
+    NODE_OPTIONS="--require=$tmp/clock.cjs" "$MONITOR" "${deadline_args[@]}" --deadline 2099-01-01T00:00:00Z \
+    >"$tmp/deadline.log" 2>&1; then
+    fail "reservation committed after waiting past its deadline"
+fi
+[ -e "$tmp/expired" ] && grep -q 'deadline' "$tmp/deadline.log" || fail "deadline test missed the lock wait"
+[ ! -e "$tuple_state" ] || fail "expiry in the lock wait initialized or charged monitor state"
+
 # Backwards-compatible call without tuple flags behaves identically.
 legacy_out="$("$MONITOR" reserve-agent-run --state "$tuple_state" --event evt-legacy \
     --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active" \
@@ -2392,6 +2417,34 @@ grep -qF 'reserved agent-run evt-legacy 1/4' <<<"$legacy_out" ||
     fail "legacy reserve-agent-run output changed: $legacy_out"
 jq -e '.agent_run_budget.reservations[0] == {event: "evt-legacy", ordinal: 1}' "$tuple_state" >/dev/null ||
     fail "legacy reserve-agent-run altered reservation shape"
+before_rearm="$(cat "$tuple_state")"
+# Advance only after jq has prepared the next reservation under the lock.
+cat >"$tmp/deadline-bin/jq" <<'SH'
+#!/usr/bin/env bash
+set -eu
+"$REAL_JQ" "$@"
+case "$*" in *'.agent_run_budget.reservations +='*) : >"$EXPIRED" ;; esac
+SH
+chmod +x "$tmp/deadline-bin/jq"
+real_jq="$(command -v jq)"
+if PATH="$tmp/deadline-bin:$PATH" REAL_JQ="$real_jq" EXPIRED="$tmp/expired-write" \
+    NODE_OPTIONS="--require=$tmp/clock.cjs" "$MONITOR" reserve-agent-run --state "$tuple_state" --event evt-late \
+    --max-agent-runs 4 --writer feature-owner --active-state "$tuple_active" --run-id "$tuple_run" \
+    --branch "$tuple_branch" --generation 1 --repo-root "$FIXTURE_REPO" --deadline 2099-01-01T00:00:00Z \
+    >"$tmp/deadline.log" 2>&1; then
+    fail "monitor committed an expired candidate"
+fi
+[ -e "$tmp/expired-write" ] && grep -q 'deadline' "$tmp/deadline.log" || fail "missed the final clock check"
+for boundary in invalid 2000-01-01T00:00:00Z; do
+    if "$MONITOR" "${deadline_args[@]}" --deadline "$boundary" >"$tmp/deadline.log" 2>&1; then
+        fail "re-armed a reservation with deadline $boundary"
+    fi
+    grep -q 'deadline' "$tmp/deadline.log" || fail "wrong refusal of deadline $boundary"
+done
+adopted="$("$MONITOR" "${deadline_args[@]}" --deadline 2099-01-01T00:00:00Z)"
+[ "$adopted" = 'adopt agent-run evt-legacy 1/4' ] && [ "$(cat "$tuple_state")" = "$before_rearm" ] ||
+    fail "deadline or re-arm changed the existing charge"
+pass "reservation deadline survives the pointer lock wait and re-arm cannot charge twice"
 
 # Partial tuple flags and stage outside run vocabulary must refuse without writes.
 before_invalid="$(cat "$tuple_state")"

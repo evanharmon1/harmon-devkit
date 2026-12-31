@@ -3174,6 +3174,11 @@ if [ -n "\$LEFTHOOK_BIN" ]; then
 fi
 [ -n "\$(cat "$pnpm_marker" 2>/dev/null)" ] || exit 1
 printf 'post-checkout %s\n' "\$PWD" >>"$test_tmp/post-checkout.log"
+case "\$PWD" in
+*/lease-empty) exit 1 ;;
+*/lease-notes) echo keep >notes; exit 1 ;;
+*/lease-tip) LEFTHOOK=0 git commit -q --allow-empty -m "hook commit"; exit 1 ;;
+esac
 EOF
 chmod +x "$shared_hooks/post-checkout"
 : >"$pnpm_marker"
@@ -3182,6 +3187,41 @@ new ordered-tree >/dev/null || fail "worktree-new.sh failed with a dependency-us
 grep -Fxq "post-checkout $fixture/.worktrees/ordered-tree" "$test_tmp/post-checkout.log" 2>/dev/null ||
     fail "post-checkout did not run in the new tree after provisioning"
 rm_wt ordered-tree >/dev/null || fail "cleanup of the ordered tree failed"
+echo "==> lane setup reserves before installation and preserves hook work on rollback"
+(
+    export DEVFLOW_GATE_DIR="$test_tmp/setup-pool"
+    mkdir "$DEVFLOW_GATE_DIR"
+    ln -s "$repo/ai/skills/universal/orchestrate" "$fixture/.agents/skills/orchestrate"
+    : >"$pnpm_marker"
+    : >"$test_tmp/post-checkout.log"
+    mkdir "$DEVFLOW_GATE_DIR"/lane-{0..119}.json
+    if new lease-full --lane >"$test_tmp/lease-full.log" 2>&1; then fail "accepted a full pool"; fi
+    grep -q 'no free lane port ranges' "$test_tmp/lease-full.log" || fail "wrong lease failure"
+    [ ! -s "$pnpm_marker" ] && [ ! -s "$test_tmp/post-checkout.log" ] || fail "lease refusal ran setup or post-checkout"
+    refute_exists "$fixture/.worktrees/lease-full" "empty refused tree survived"
+    rmdir "$DEVFLOW_GATE_DIR"/lane-{0..119}.json
+    for failed in lease-empty lease-notes lease-tip; do
+        if new "$failed" --lane >"$test_tmp/$failed.log" 2>&1; then fail "accepted failing hook for $failed"; fi
+        grep -q 'post-checkout hook failed' "$test_tmp/$failed.log" || fail "did not reach hook for $failed"
+        case "$failed" in
+        lease-empty)
+            refute_exists "$fixture/.worktrees/$failed" "empty failed tree survived"
+            if git -C "$fixture" show-ref --verify --quiet "refs/heads/$failed"; then fail "empty failed branch survived"; fi
+            ;;
+        lease-notes)
+            grep -qx keep "$fixture/.worktrees/$failed/notes" || fail "rollback discarded hook work"
+            [ -f "$DEVFLOW_GATE_DIR/lane-0.json" ] || fail "lost lease of retained checkout"
+            rm_wt "$failed" --force >/dev/null
+            ;;
+        lease-tip)
+            [ "$(git -C "$fixture" log -1 --format=%s "refs/heads/$failed")" = "hook commit" ] || fail "rollback deleted moved branch"
+            if [ -d "$fixture/.worktrees/$failed" ]; then rm_wt "$failed" >/dev/null; fi
+            ;;
+        esac
+        refute_exists "$DEVFLOW_GATE_DIR/lane-0.json" "rollback leaked an early grant"
+    done
+    unlink "$fixture/.agents/skills/orchestrate"
+)
 rm -f "$shared_hooks/post-checkout"
 
 echo "==> --no-install skips the dependency install"
