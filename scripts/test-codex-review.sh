@@ -2863,7 +2863,14 @@ jq '.receipts += [{kind:"transition",stage:"implement"}, {kind:"transition",stag
 cp "$env_root/run.json" "$record/run.json"
 payload "$env_root/r2.json" challenge 2 codex-adversarial \
     '.findings[0] |= (.fingerprint = "repeat-of:challenge-r1-codex-adversarial-1" | .provenance = "round:1")'
-echo '{"stages":{"challenge":{"finders":["codex-adversarial"]},"review":{"finders":["codex-verification"]}}}' >"$record/policy.json"
+echo '{"stages":{"challenge":{"finders":["codex-adversarial"]},"review":{"finders":["codex-verification"]}},
+    "tier_order":["micro","economy","standard","frontier","apex"],"roles":{"challenger":{"tier":"apex"}}}' >"$record/policy.json"
+rc=0
+ENV_ROUND=2 STUB_PROMPT="$env_root/under-tier" STUB_PAYLOAD="$env_root/r2.json" envelope_run challenge >"$env_root/out" 2>"$env_root/err" || rc=$?
+[ "$rc" -eq 1 ] && [ ! -s "$env_root/out" ] && [ ! -e "$env_root/under-tier" ] && grep -Fq 'producer' "$env_root/err" ||
+    fail "a below-floor primary reached Codex or failed for the wrong reason (rc $rc): $(cat "$env_root/err")"
+jq '.roles.challenger.tier = "frontier"' "$record/policy.json" >"$env_root/at-floor.json"
+cp "$env_root/at-floor.json" "$record/policy.json"
 mkdir -p "$ewd/tools"
 printf '#!/bin/sh\ntouch "%s"\ncat >/dev/null\necho "[]"\n' "$env_root/checkout-scanner" >"$ewd/tools/gitleaks"
 chmod +x "$ewd/tools/gitleaks"

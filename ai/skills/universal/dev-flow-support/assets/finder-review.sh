@@ -543,7 +543,7 @@ if [ -n "$focus" ]; then
 Additional focus from the invoker (weight it heavily): ${focus}"
 fi
 
-[ "$envelope_mode" = false ] || review_envelope_context "$bin" "$TOOL"
+[ "$envelope_mode" = false ] || review_envelope_context "$bin" "$TOOL" "$producer_model"
 instructions="${instructions}
 
 Authoritative changed-file manifest from git for this scope (status + path;
