@@ -307,6 +307,8 @@ fi
 # model call, when the projection cannot answer for this finder.
 # shellcheck source=lib/finder-policy.sh
 . "$script_dir/lib/finder-policy.sh"
+# Keep the checkout out of every envelope lookup, including the scanner.
+[ "$envelope_mode" = false ] || PATH="$(finder_trusted_path "$PWD")"
 agent_tmp=
 if [ "$TOOL" = agent ]; then
     [ "$envelope_mode" = true ] || {
@@ -317,8 +319,6 @@ if [ "$TOOL" = agent ]; then
         echo "an agent finder needs --finder and --policy, and takes no --finder-registry and no --reasoning: its registry entry is read at the merge base, its effort from the policy" >&2
         exit 2
     }
-    # From here on, for the lookups and for what the sandbox starts.
-    PATH="$(finder_trusted_path "$PWD")"
     agent_limit="${FINDER_REVIEW_TIMEOUT_SECONDS:-2400}"
     [[ "$agent_limit" =~ ^[1-9][0-9]{0,5}$ ]] || {
         echo "FINDER_REVIEW_TIMEOUT_SECONDS must be a positive number of seconds (got: '$agent_limit')" >&2
@@ -543,7 +543,7 @@ if [ -n "$focus" ]; then
 Additional focus from the invoker (weight it heavily): ${focus}"
 fi
 
-[ "$envelope_mode" = false ] || review_envelope_context
+[ "$envelope_mode" = false ] || review_envelope_context "$bin" "$TOOL"
 instructions="${instructions}
 
 Authoritative changed-file manifest from git for this scope (status + path;

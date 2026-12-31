@@ -217,12 +217,12 @@ follows the orchestrate skill's process-ending convention. Give every pass the
 run identity, policy, finder slot, producer identity, and the current time: a
 finder without a clock copies that time into `produced_at`.
 Include the complete
-validated finding records from earlier rounds of this stage’s current epoch
-so the finder can compare evidence before asserting `repeat-of` or `supersedes`.
-In envelope mode, the runner verifies receipt digests and retains findings
-and pass identities from the current head and its ancestors. It requires a
-clean local Gitleaks scan before sharing history as untrusted data. An empty
-list means none qualify. Verification checks provenance and fingerprints.
+validated finding records and pass identities from earlier adjudicated rounds
+in this stage’s current epoch for `repeat-of` and `supersedes` checks. Envelope
+runners verify receipt digests and retain findings from the current head and
+its first-parent ancestors. Only authorized finders receive this untrusted
+history after a local Gitleaks scan. An empty list means no findings qualify.
+Verification checks provenance and fingerprints.
 
 After the governing stage preflight, read the round's slots with
 `assets/record-pass.sh --plan <stage> --policy <record>/policy.json`.

@@ -942,7 +942,7 @@ review_envelope_package_roots=(
 review_envelope_package_present() {
     local required
     for required in validate-result-schemas.mjs dev-flow-exit.mjs run-record.mjs \
-        lib/directives.mjs lib/json-schema-subset.mjs schemas/run.schema.json \
+        lib/directives.mjs lib/json-schema-subset.mjs schemas/run.schema.json schemas/adjudication.schema.json \
         schemas/result.{envelope,challenger,reviewer,integrator}.schema.json; do
         [ -f "$1/$required" ] || return 1
     done
@@ -1057,10 +1057,8 @@ review_envelope_prepare() {
             echo "run.json does not bind run id '$envelope_run_id' to a valid initiated_by" >&2
             exit 1
         }
-    # A pass fills its own slot, or substitutes for another configured primary
-    # of this stage. Whether THIS finder is in that primary's fallback chain is
-    # policy, and the exit computation enforces it against .devflow.toml; the
-    # runner only refuses a slot that cannot exist for this stage at all.
+    # The registry establishes which slots exist. The run policy authorizes
+    # the actual receiver after the governing inputs have been checked.
     envelope_substitutes_for=
     if [ "$envelope_slot" != "$finder_slug" ]; then
         slot_entry="$(jq -c --arg slot "$envelope_slot" --arg stage "$mode" \
@@ -1203,7 +1201,13 @@ review_envelope_normalize() {
 # Only after the governing-input check and profile selection. Fail here, in
 # the runner shell, before interpolating any history into the prompt.
 review_envelope_context() {
-    envelope_prior="$(review_envelope_history)" || exit 1
+    envelope_receiver="$(type -P "$1")" || exit 1
+    # An override registry may identify a CLI alias, but it cannot redirect
+    # another finder's history. The merge-base agent binding is checked earlier.
+    if [ "$envelope_round" -gt 1 ] && [ "$2" != agent ]; then
+        finder_binding_check agent-registry.json "$envelope_finder" "$envelope_stage" "$2"
+    fi
+    envelope_prior="$(review_envelope_history)" || exit "$?"
     envelope_data_token="$(node -p 'require("node:crypto").randomUUID()')" || exit 1
     manifest="$(review_envelope_data MANIFEST "$manifest")"
 }
@@ -1243,7 +1247,7 @@ INSTRUCTIONS
 # the finder's payload; print the published path. Every failure exits 1 with
 # nothing under a `.json` name.
 review_envelope_publish() {
-    local raw="$1" model="$2" passes_dir tmp_payload tmp_envelope tmp_ids
+    local raw="$1" model="$2" passes_dir tmp_payload tmp_envelope
     passes_dir="$envelope_record_dir/passes"
     mkdir -p "$passes_dir" || {
         echo "could not create $passes_dir" >&2
@@ -1253,7 +1257,6 @@ review_envelope_publish() {
     # later mktemp failing cannot strand an earlier one.
     review_envelope_temp tmp_payload payload || exit 1
     review_envelope_temp tmp_envelope envelope || exit 1
-    review_envelope_temp tmp_ids known-ids || exit 1
 
     # Exactly one JSON object, then bound to what the caller captured.
     local answer
@@ -1295,18 +1298,11 @@ review_envelope_publish() {
     # Other slots can be receipted during the model call. Reserve their IDs,
     # but refuse a result if the earlier evidence in its prompt changed.
     local current_prior
-    current_prior="$(review_envelope_history "$tmp_ids")" || exit 1
+    current_prior="$(review_envelope_history "$tmp_envelope")" || exit 1
     [ "$current_prior" = "$envelope_prior" ] || {
         echo "prior findings changed during the review; no pass published" >&2
         exit 1
     }
-
-    node "$envelope_support_dir/validate-result-schemas.mjs" envelope "$tmp_envelope" \
-        --run-id "$envelope_run_id" --initiated-by "$envelope_initiated_by" \
-        --known-ids "$tmp_ids" --receipt >&2 || {
-            echo "envelope failed receipt validation; no pass published" >&2
-            exit 1
-        }
 
     if ! ln -- "$tmp_envelope" "$envelope_pass_path" 2>/dev/null; then
         if [ -e "$envelope_pass_path" ]; then
@@ -1323,32 +1319,52 @@ review_envelope_publish() {
 # crash between publication and receipt leaves an orphan with no authority.
 # Validate snapshots so the bytes shown to the finder are the bytes checked
 # by the exit engine, even if a path changes while its validator runs.
-# On publication, also write the run-wide ID set (including sibling slots,
-# earlier epochs and other stages) for validation of the new envelope.
+# On publication, validate the answer against all run-wide IDs, then check
+# the run again after the validators and scanner have finished.
 review_envelope_history() {
     node --input-type=module - "$envelope_support_dir" "$envelope_record_dir" \
-        "$envelope_run_id" "$envelope_initiated_by" "$envelope_stage" "$envelope_round" "$envelope_head" "$envelope_slot" "${1:-}" <<'NODE'
+        "$envelope_run_id" "$envelope_initiated_by" "$envelope_stage" "$envelope_round" "$envelope_head" "$envelope_merge_base" \
+        "$envelope_slot" "$envelope_finder" "$envelope_receiver" "$(type -P gitleaks || true)" "${1:-}" <<'NODE'
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [support, dir, runId, initiator, stage, roundArg, head, slot, idsFile] = process.argv.slice(2)
+const [support, dir, runId, initiator, stage, roundArg, head, base, slot, finder, receiver, scanner, answer] = process.argv.slice(2)
 const round = Number(roundArg)
 const load = file => import(pathToFileURL(join(support, file)))
-const { validateReceipts, isAncestorOrEqual } = await load('dev-flow-exit.mjs')
-const { epochBoundary, epochErrors, replayDirectives, offRouteDirective, nextConfidenceRound } = await load('lib/directives.mjs')
-const { adjudicatedRounds, resolvedSlots, stageInvocations, receiptDigest } = await load('run-record.mjs')
-const { createSchemaValidator } = await load('lib/json-schema-subset.mjs')
-const schema = JSON.parse(readFileSync(join(support, 'schemas/run.schema.json'), 'utf8'))
-const { validate } = createSchemaValidator(schema)
 const tmpDir = mkdtempSync(join(tmpdir(), 'review-history-'))
 // Only fixed diagnostics may escape. Parse errors, validator output and
 // scanner reports can all quote bytes that must never reach a terminal.
 class Refusal extends Error {}
+function trustedExecutable(path, label) {
+  const real = path.startsWith('/') && realpathSync(path)
+  if (!real || real.startsWith(process.cwd() + '/')) {
+    throw new Refusal('missing or untrusted ' + label)
+  }
+  return real
+}
+let compatible = false
 try {
-  const run = JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8'))
+  // Import only after the governing-input guard. An older pin can have
+  // every filename but lack an export or a transitive dependency.
+  const { validateReceipts, validateAdjudicationSchema, assembleLogicalRounds, isAncestorOrEqual, confidenceFinderPlan } = await load('dev-flow-exit.mjs')
+  const { epochBoundary, epochErrors, replayDirectives, offRouteDirective, nextConfidenceRound, exhaustedRounds } = await load('lib/directives.mjs')
+  const { adjudicatedRounds, resolvedSlots, stageInvocations, receiptDigest } = await load('run-record.mjs')
+  const { createSchemaValidator } = await load('lib/json-schema-subset.mjs')
+  const schema = JSON.parse(readFileSync(join(support, 'schemas/run.schema.json'), 'utf8'))
+  const { validate } = createSchemaValidator(schema)
+  if (![validate, validateReceipts, validateAdjudicationSchema, assembleLogicalRounds, isAncestorOrEqual,
+        epochBoundary, epochErrors, replayDirectives, offRouteDirective, nextConfidenceRound, exhaustedRounds,
+        adjudicatedRounds, resolvedSlots, stageInvocations, receiptDigest].every(fn => typeof fn === 'function')) {
+    throw Error()
+  }
+  compatible = true
+  trustedExecutable(receiver, 'finder executable')
+  const runPath = join(dir, 'run.json')
+  const runBytes = readFileSync(runPath)
+  const run = JSON.parse(runBytes)
   const { receipts = [], stage_transitions: transitions = [], slot_failures: failures = [] } = run
   if (run.run_id !== runId || run.initiated_by !== initiator || Object.hasOwn(run, 'receipts_partial') ||
       validate(failures, schema.properties.slot_failures, 'slot_failures').length ||
@@ -1366,23 +1382,33 @@ try {
       throw new Refusal('invalid or missing stage epoch')
     }
   }
-  // Match entries to this stage's transition receipts in append order.
-  // Failures have no timestamp. Only failures through the claimed cut can
-  // corroborate it, and no pass already receipted may be left out.
+  // Only pass receipts have a position in the transition log. Undated
+  // failures alone cannot tell which side of a reopening they belong to.
   const entries = transitions.filter(t => t.stage === stage)
   const starts = receipts.flatMap((r, i) => r.kind === 'transition' && r.stage === stage ? [i] : [])
   for (const [i, entry] of entries.entries()) {
     if (!entry.epoch) continue
     const { invocations } = entry.epoch
-    const earlier = { receipts: receipts.slice(0, starts[i]), slot_failures: failures.filter(f => f.round <= invocations) }
+    const earlier = { receipts: receipts.slice(0, starts[i]) }
     if (entries.length !== starts.length || stageInvocations(earlier, stage) !== invocations) {
-      throw new Refusal('stage epoch disagrees with receipt and failure evidence')
+      throw new Refusal('stage epoch lacks corroborating pass receipts')
     }
   }
   const boundary = epochBoundary(run, stage)
-  const slots = existsSync(join(dir, 'policy.json')) ? [...resolvedSlots(run, dir, stage)] : []
-  const { next } = nextConfidenceRound(run, stage, adjudicatedRounds(dir, stage), slots)
-  if (round <= boundary || round !== next || (slots.length && !slots.includes(slot)) ||
+  // A legacy first-round primary has no prior evidence to disclose.
+  const policyPath = join(dir, 'policy.json')
+  const policyBytes = existsSync(policyPath) ? readFileSync(policyPath) : null
+  if (!policyBytes && (round > 1 || finder !== slot)) throw new Refusal('missing run policy')
+  const policy = policyBytes && JSON.parse(policyBytes)
+  const slots = policy ? [...resolvedSlots(run, dir, stage, policy)] : []
+  const fallbacks = policy?.stages?.[stage]?.finder_fallbacks ?? []
+  if (policyBytes && (!policy || !slots.includes(slot))) throw new Refusal('slot is not selected by run policy')
+  if (!Array.isArray(fallbacks) || (finder !== slot && !fallbacks.includes(finder))) {
+    throw new Refusal('finder is not an authorized fallback')
+  }
+  const adjudicated = adjudicatedRounds(dir, stage)
+  const { next } = nextConfidenceRound(run, stage, adjudicated, slots)
+  if (round <= boundary || round !== next ||
       failures.some(f => f.stage === stage && f.round === round &&
       (f.slot === slot || (f.head && f.head !== head)))) {
     throw new Refusal('round or slot is not open for this head')
@@ -1435,22 +1461,78 @@ try {
   const { validPasses, diagnostics } = validateReceipts(run, passes, { validatorPath, tmpDir })
   if (diagnostics.length) throw new Refusal('invalid pass evidence')
 
+  // An exhausted round can precede another only when its own epoch
+  // closed. A later cut cannot consume two exhaustions at once.
+  const cuts = entries.filter(t => t.epoch?.number > 1 && t.epoch.round === 1).map(t => t.epoch.invocations)
+  for (const n of exhaustedRounds(run, stage, adjudicated, slots)) {
+    if (n < round && !cuts.includes(n)) throw new Refusal('exhaustion has no matching epoch boundary')
+  }
+  const stagePasses = validPasses.filter(p => p.payload.stage === stage)
+  const previous = n => n > boundary && n < round
+  const earlier = stagePasses.filter(p => previous(p.payload.round))
+  // Filenames tell the writer which round to attempt. Before disclosure,
+  // validate the actual decisions against snapshots of every source pass.
+  const decisions = []
+  for (const n of adjudicated.filter(previous)) {
+    const folder = join(dir, 'adjudications')
+    const name = stage + '-r' + n + '.json'
+    const source = join(folder, name)
+    const sources = earlier.filter(p => p.payload.round === n).map(p => p.file)
+    if (!sources.length || !lstatSync(folder).isDirectory() || !lstatSync(source).isFile()) {
+      throw new Refusal('missing or invalid adjudication evidence')
+    }
+    const file = join(tmpDir, name)
+    const bytes = readFileSync(source)
+    writeFileSync(file, bytes, { flag: 'wx' })
+    if (!validateAdjudicationSchema(validatorPath, file, sources).ok) throw new Refusal('invalid adjudication')
+    decisions.push({ name, file, doc: JSON.parse(bytes) })
+  }
+  const plan = policy?.policy_schema_version === 3 ? confidenceFinderPlan(policy, stage)
+    : { finders: slots, finder_fallbacks: fallbacks }
+  const priorRun = { ...run, slot_failures: failures.filter(f => previous(f.round)) }
+  let rounds
+  try {
+    rounds = assembleLogicalRounds(stage, earlier, decisions, plan, priorRun)
+  } catch {
+    throw new Refusal('incomplete or inconsistent prior round')
+  }
+  if (rounds.length !== round - boundary - 1 || rounds.some((r, i) =>
+      r.round !== boundary + i + 1 || r.status !== 'complete' || !r.hasAdjudication)) {
+    throw new Refusal('incomplete or unadjudicated prior round')
+  }
+
   // An ordinary implement/verify loop continues the epoch across fix
   // commits. A directive reopening the stage starts fresh. Rounds retain
   // their run-wide numbers. Never show one slot a peer's current answer.
   const prior = []
-  const heads = new Map()
   const headsFile = join(dir, 'heads.json')
   const headsMap = existsSync(headsFile) ? JSON.parse(readFileSync(headsFile, 'utf8')) : null
-  for (const { name, envelope, payload: p } of validPasses) {
-    if (p.stage !== stage) continue
-    if (p.round > round || (p.round === round && envelope.head !== head) ||
-        (heads.has(p.round) && heads.get(p.round) !== envelope.head)) {
-      throw new Refusal('inconsistent round or reviewed head')
+  let freshHeads
+  for (const { name, envelope, payload: p } of stagePasses) {
+    if (p.round > round || (p.round === round && (envelope.head !== head || p.finder === finder))) {
+      throw new Refusal('inconsistent current round, finder or reviewed head')
     }
-    heads.set(p.round, envelope.head)
-    if (p.round <= boundary || p.round >= round || !p.findings.length) continue
-    const retained = isAncestorOrEqual(envelope.head, head, { headsMap, repoRoot: process.cwd() })
+    if (!previous(p.round)) continue
+    const primary = p.slot ?? p.finder
+    if (!slots.includes(primary) || (p.finder !== primary && !fallbacks.includes(p.finder))) {
+      throw new Refusal('invalid prior slot or fallback')
+    }
+    if (!p.findings.length) continue
+    let retained = isAncestorOrEqual(envelope.head, head, { headsMap })
+    if (retained === 'unknown') {
+      // A stale head map cannot decide a new merge. Reproduce the writer's
+      // first-parent ledger with its explicit merge-base root.
+      if (!freshHeads) {
+        const walk = spawnSync('git', ['rev-list', '--first-parent', '--parents', base + '..' + head], { encoding: 'utf8' })
+        if (walk.status !== 0) throw new Refusal('cannot establish ancestry')
+        freshHeads = { [base]: { parent: null } }
+        for (const line of walk.stdout.trim().split('\n')) {
+          const [commit, parent] = line.split(' ')
+          freshHeads[commit] = { parent: parent ?? null }
+        }
+      }
+      retained = isAncestorOrEqual(envelope.head, head, { headsMap: freshHeads })
+    }
     if (retained === 'unknown') throw new Refusal('cannot establish ancestry')
     if (retained) {
       const { attack_scenarios, counts, invocation_observations, ...payload } = p
@@ -1465,7 +1547,7 @@ try {
     return value
   })
   if (prior.length) {
-    const scan = spawnSync('gitleaks', ['stdin', '--ignore-gitleaks-allow', '--no-banner', '--redact',
+    const scan = spawnSync(trustedExecutable(scanner, 'scanner'), ['stdin', '--ignore-gitleaks-allow', '--no-banner', '--redact',
       '--log-level', 'error', '-f', 'json', '-r', '-'], {
       cwd: tmpDir, env: { PATH: process.env.PATH }, input: [json, ...strings].join('\n'),
       encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore']
@@ -1474,15 +1556,31 @@ try {
       throw new Refusal('local secret scan detected sensitive data or failed')
     }
   }
-  if (idsFile) writeFileSync(idsFile, JSON.stringify(validPasses.flatMap(p => p.payload.findings.map(f => f.id))))
+  if (answer) {
+    const ids = join(tmpDir, 'known-ids')
+    writeFileSync(ids, JSON.stringify(validPasses.flatMap(p => p.payload.findings.map(f => f.id))))
+    const result = spawnSync(process.execPath, [validatorPath, 'envelope', answer, '--run-id', runId,
+      '--initiated-by', initiator, '--known-ids', ids, '--receipt'], { stdio: 'ignore' })
+    if (result.status !== 0) throw new Refusal('envelope failed receipt validation; no pass published')
+  }
+  // Re-read after the last subprocess, including the new answer's validator.
+  if (!readFileSync(runPath).equals(runBytes) ||
+      (policyBytes ? !readFileSync(policyPath).equals(policyBytes) : existsSync(policyPath))) {
+    throw new Refusal('run or policy changed during validation')
+  }
   // Bind publication to the same stage entry even with empty history. A
   // sibling receipt leaves this prefix unchanged. Only the JSON is shown.
   const start = starts.at(-1)
   const binding = receiptDigest(JSON.stringify([transitions.length, transitions.at(-1), start, receipts[start]]))
   console.log(binding + ' ' + json.replace(/[\u0085\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')))
 } catch (error) {
-  console.error('Cannot validate prior findings: ' + (error instanceof Refusal ? error.message : 'invalid history'))
-  process.exitCode = 1
+  if (!compatible) {
+    console.error('Envelope history is unavailable. Please upgrade dev-flow-support as a unit.')
+    process.exitCode = 2
+  } else {
+    console.error('Cannot validate prior findings: ' + (error instanceof Refusal ? error.message : 'invalid history'))
+    process.exitCode = 1
+  }
 } finally {
   rmSync(tmpDir, { recursive: true, force: true })
 }

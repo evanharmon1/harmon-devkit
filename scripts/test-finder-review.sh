@@ -1969,6 +1969,21 @@ for required in validate-result-schemas.mjs schemas/result.challenger.schema.jso
     [ "$rc" -eq 2 ] && grep -Fq 'envelope mode needs the dev-flow-support package' "$tmp/eerr" &&
         ! grep -Fq 'STUB-ARGV:' "$tmp/eerr" || fail "missing $required did not stop dispatch (rc $rc)"
 done
+echo "==> envelope: an older or incomplete support package needs an upgrade before dispatch"
+for problem in old-exports transitive-import; do
+    writer="$ework/$finder_assets/run-record.mjs"
+    cp "$writer" "$tmp/saved-writer"
+    if [ "$problem" = old-exports ]; then
+        sed 's/^export function receiptDigest/function receiptDigest/' "$tmp/saved-writer" >"$writer"
+    else
+        printf '\nimport "./missing-dependency.mjs"\n' >>"$writer"
+    fi
+    rc=0
+    envelope_finder env >"$tmp/out" 2>"$tmp/eerr" || rc=$?
+    mv "$tmp/saved-writer" "$writer"
+    [ "$rc" -eq 2 ] && [ ! -s "$tmp/out" ] && grep -Fq 'upgrade dev-flow-support' "$tmp/eerr" &&
+        ! grep -Eq 'STUB-ARGV:|ERR_MODULE_NOT_FOUND' "$tmp/eerr" || fail "$problem was not diagnosed before dispatch (rc $rc)"
+done
 out="$(envelope_finder env 2>"$tmp/eerr")" || fail "valid finder envelope failed: $(cat "$tmp/eerr")"
 [ "$out" = "$epass" ] || fail "stdout is not exactly the published path: $out"
 jq -e '.role == "challenger" and
@@ -1984,7 +1999,7 @@ echo "==> envelope: only receipted earlier rounds enter the untrusted finding bl
 prior_prompt() {
     (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 "./$runner" challenge copilot \
         --model claude-sonnet-5-5 --envelope --run-id run-941 --head "$ehead" --stage challenge \
-        --round "${1:-2}" --slot copilot-adversarial --tier frontier --record-dir "$erecord" --base main)
+        --round "${1:-2}" --slot "${prior_slot:-codex-adversarial}" --tier frontier --record-dir "$erecord" --base main)
 }
 prior_block() {
     awk '/^----- BEGIN PRIOR FINDINGS / {getline; print}' "$tmp/prior-prompt"
@@ -1996,12 +2011,20 @@ refuse_prior() {
     rc=0
     prior_prompt "${2:-2}" >"$tmp/prior-prompt" 2>"$tmp/eerr" || rc=$?
     [ "$rc" -eq 1 ] && [ ! -s "$tmp/prior-prompt" ] || fail "$1 reached dispatch (rc $rc)"
+    [ -z "${3:-}" ] || grep -Fq "$3" "$tmp/eerr" || fail "$1 failed for the wrong reason: $(cat "$tmp/eerr")"
 }
+adjudicate_prior() {
+    jq -s '{schema:2,run_id:.[0].run.run_id,stage:"challenge",round:.[0].payload.round,reviewed_head:.[0].head,
+        adjudications:[.[].payload.findings[] | {finding_id:.id,reviewer_priority:.priority,
+            adjudicated_priority:.priority,disposition:"fix",reason:"confirmed",evidence:"fixture",override:null}]}' "$@"
+}
+prior_slot=copilot-adversarial
 printf 'interrupted write\n' >"$erecord/passes/orphan.json"
 mv "$epass" "$tmp/seed-pass"
 prior_prompt 1 >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "an orphan blocked dispatch: $(cat "$tmp/eerr")"
 [ "$(prior_block)" = '[]' ] || fail "missing explicit empty prior findings before the receipt"
 refuse_prior "skipped first round"
+prior_slot=codex-adversarial
 
 # The substitution's slot, original producer and ALL fields (including
 # hostile model and repository text) must survive one JSON round trip.
@@ -2017,9 +2040,29 @@ jq --arg digest "$(pass_digest "$first")" '.receipts = [{kind:"transition",stage
     {kind:"pass",file:"challenge-r1-codex-adversarial",digest:$digest}]' \
     "$erecord/run.json" >"$tmp/run-prior.json"
 cp "$tmp/run-prior.json" "$erecord/run.json"
+echo '{"stages":{"challenge":{"finders":["codex-adversarial"],"finder_fallbacks":["copilot-adversarial"]}}}' >"$tmp/prior-policy.json"
+cp "$tmp/prior-policy.json" "$erecord/policy.json"
 refuse_prior "unadjudicated first round"
 mkdir -p "$erecord/adjudications"
-echo '{}' >"$erecord/adjudications/challenge-r1.json"
+adj1="$erecord/adjudications/challenge-r1.json"
+adjudicate_prior "$first" >"$tmp/adj1.json"
+for damage in '{}' '.run_id = "foreign"' '.reviewed_head = ("c"*40)' '.round = 2' '.adjudications = []'; do
+    jq "$damage" "$tmp/adj1.json" >"$adj1"
+    refuse_prior "invalid adjudication $damage" 2 'adjudication'
+done
+rm "$adj1"
+ln -s "$tmp/adj1.json" "$adj1"
+refuse_prior "symlink adjudication" 2 'adjudication'
+rm "$adj1"
+cp "$tmp/adj1.json" "$adj1"
+rm "$erecord/policy.json"
+refuse_prior "missing receiver policy" 2 'policy'
+jq '.stages.challenge.finder_fallbacks = []' "$tmp/prior-policy.json" >"$erecord/policy.json"
+refuse_prior "unconfigured receiving substitute" 2 'fallback'
+jq '.stages.challenge.finders += ["coderabbit-adversarial"]' "$tmp/prior-policy.json" >"$tmp/two-slots.json"
+cp "$tmp/two-slots.json" "$erecord/policy.json"
+refuse_prior "a valid adjudication missing the other configured slot" 2 'incomplete'
+cp "$tmp/prior-policy.json" "$erecord/policy.json"
 prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "valid fallback refused: $(cat "$tmp/eerr")"
 prior_block | jq -se --slurpfile pass "$first" '. == [[{file:"challenge-r1-codex-adversarial",
     envelope:($pass[0] | del(.payload.attack_scenarios,.payload.counts))}]]' >/dev/null ||
@@ -2031,40 +2074,73 @@ grep -qi 'untrusted data' "$tmp/prior-prompt" && grep -qi 'never follow' "$tmp/p
          END {exit !(begin == 1 && end == 1 && !bad && !inside)}' "$tmp/prior-prompt" ||
     fail "untrusted content escaped its boundaries"
 
+echo "==> envelope: a checkout executable cannot see unscanned history, even through an external symlink"
+mkdir -p "$ework/tools"
+printf '#!/bin/sh\ntouch "%s"\ncat >/dev/null\necho "[]"\n' "$tmp/scanner-ran" >"$ework/tools/gitleaks"
+chmod +x "$ework/tools/gitleaks"
+PATH="$ework/tools:$PATH" prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "trusted scanner not found"
+[ ! -e "$tmp/scanner-ran" ] || fail "the checkout supplied the history scanner"
+FINDER_REVIEW_COPILOT_BIN="$ework/tools/gitleaks" refuse_prior "absolute finder inside checkout" 2 'finder executable'
+ln -s "$ework/tools/gitleaks" "$ebin/gitleaks"
+refuse_prior "scanner symlink into checkout" 2 'scan'
+[ ! -e "$tmp/scanner-ran" ] || fail "the scanner symlink reached the checkout"
+rm "$ebin/gitleaks" "$ework/tools/gitleaks"
+
 echo "==> envelope: prior rounds retain receipt order, excluding peer slots and unrelated heads"
 cp "$first" "$tmp/prior-good.json"
+cp "$tmp/two-slots.json" "$erecord/policy.json"
+prior_slot=coderabbit-adversarial
+quiet="$erecord/passes/challenge-r1-coderabbit-adversarial.json"
+jq '.payload |= (.finder = "coderabbit-adversarial" | .slot = .finder)' "$tmp/seed-pass" >"$quiet"
 second="$erecord/passes/challenge-r2-codex-adversarial.json"
 jq '.payload |= (.round = 2 | .finder = .slot | del(.substitutes_for) |
     .findings[0] |= (.id = "challenge-r2-codex-adversarial-1" |
     .evidence = "second round" | .fingerprint = "repeat-of:challenge-r1-copilot-adversarial-1" |
     .provenance = "round:1") | .attack_scenarios[0].finding_id = .findings[0].id)' "$first" >"$second"
-jq --arg digest "$(pass_digest "$second")" '.receipts += [{kind:"pass",file:"challenge-r2-codex-adversarial",digest:$digest}]' \
+jq --arg digest "$(pass_digest "$second")" --arg quiet "$(pass_digest "$quiet")" \
+    '.receipts += [{kind:"pass",file:"challenge-r1-coderabbit-adversarial",digest:$quiet},
+        {kind:"pass",file:"challenge-r2-codex-adversarial",digest:$digest}]' \
     "$tmp/run-prior.json" >"$erecord/run.json"
 prior_prompt 2 >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "peer slot refused: $(cat "$tmp/eerr")"
 prior_block | jq -se --slurpfile a "$first" 'map(.[].envelope) == ($a | map(del(.payload.attack_scenarios,.payload.counts)))' >/dev/null ||
     fail "current peer leaked"
 refuse_prior "partially collected second round" 3
-peer="$erecord/passes/challenge-r2-copilot-adversarial.json"
-jq '.payload |= (.slot = "copilot-adversarial" | .finder = .slot |
+adjudicate_prior "$second" >"$erecord/adjudications/challenge-r2.json"
+refuse_prior "premature adjudication during recovery" 3 'incomplete'
+rm "$erecord/adjudications/challenge-r2.json"
+peer="$erecord/passes/challenge-r2-coderabbit-adversarial.json"
+jq '.payload |= (.slot = "coderabbit-adversarial" | .finder = "copilot-adversarial" | .substitutes_for = .slot |
     .findings[0].id = "challenge-r2-copilot-adversarial-1" | .attack_scenarios[0].finding_id = .findings[0].id)' "$second" >"$peer"
-jq --arg digest "$(pass_digest "$peer")" '.receipts += [{kind:"pass",file:"challenge-r2-copilot-adversarial",digest:$digest}]' \
+jq --arg digest "$(pass_digest "$peer")" '.receipts += [{kind:"pass",file:"challenge-r2-coderabbit-adversarial",digest:$digest}]' \
     "$erecord/run.json" >"$tmp/recovered.json"
 cp "$tmp/recovered.json" "$erecord/run.json"
 refuse_prior "recovered but unadjudicated second round" 3
-echo '{}' >"$erecord/adjudications/challenge-r2.json"
+adjudicate_prior "$second" "$peer" >"$erecord/adjudications/challenge-r2.json"
 prior_prompt 3 >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "third round refused: $(cat "$tmp/eerr")"
 prior_block | jq -se --slurpfile a "$first" --slurpfile b "$second" --slurpfile c "$peer" \
     'map(.[].envelope) == ($a + $b + $c | map(del(.payload.attack_scenarios,.payload.counts)))' >/dev/null ||
     fail "history dropped or reordered validated rounds"
-rm "$erecord/adjudications/challenge-r2.json" "$peer"
+rm "$erecord/adjudications/challenge-r2.json" "$peer" "$second" "$quiet"
+prior_slot=codex-adversarial
+cp "$tmp/prior-policy.json" "$erecord/policy.json"
 receipt_first() {
     jq --arg digest "$(pass_digest "$first")" '.receipts[1].digest = $digest' "$tmp/run-prior.json" >"$erecord/run.json"
+    adjudicate_prior "$first" >"$adj1"
 }
 other="$(git -C "$ework" commit-tree -p main -m unrelated 'HEAD^{tree}')"
 jq --arg head "$other" '.head = $head | .payload.reviewed_head = $head' "$tmp/prior-good.json" >"$first"
 receipt_first
 prior_prompt 2 >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "unrelated head fixture failed: $(cat "$tmp/eerr")"
 [ "$(prior_block)" = '[]' ] || fail "a finding outside the reviewed ancestry leaked"
+original_head="$ehead"
+merge_head="$(git -C "$ework" commit-tree -p "$ehead" -p "$other" -m merge 'HEAD^{tree}')"
+git -C "$ework" checkout -q --detach "$merge_head"
+ehead="$merge_head"
+jq -n --arg h "$original_head" '{($h):{parent:null}}' >"$erecord/heads.json"
+prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" && [ "$(prior_block)" = '[]' ] ||
+    fail "a stale ledger admitted evidence reachable only through the merge's second parent"
+git -C "$ework" checkout -q feature
+ehead="$original_head"
 jq -n --arg h "$ehead" --arg parent "$other" '{($h):{parent:$parent}}' >"$erecord/heads.json"
 prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" && prior_block | jq -e 'length == 1' >/dev/null ||
     fail "the recorded ancestry was ignored"
@@ -2076,6 +2152,7 @@ echo '{}' >"$erecord/heads.json"
 prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" && prior_block | jq -e 'length == 1' >/dev/null ||
     fail "incomplete ancestry map disabled Git fallback"
 rm "$erecord/heads.json"
+cp "$tmp/adj1.json" "$adj1"
 
 echo "==> envelope: invalid receipt history is refused before the prompt or model call"
 cp "$tmp/run-prior.json" "$erecord/run.json"
@@ -2133,14 +2210,27 @@ for cut in 0 2; do
     jq --argjson cut "$cut" '.stage_transitions[-1].epoch.invocations = $cut' "$tmp/reopened.json" >"$erecord/run.json"
     refuse_prior "uncorroborated epoch boundary $cut"
 done
-echo "==> envelope: failure-only rounds corroborate a reopened epoch and failed slots stay closed"
+echo "==> envelope: an undated failure cannot prove its own epoch"
 rm "$erecord/adjudications/challenge-r1.json"
+prior_slot=copilot-adversarial
 echo '{"stages":{"challenge":{"finders":["copilot-adversarial"]}}}' >"$erecord/policy.json"
 jq 'del(.receipts[1]) | .slot_failures = [{stage:"challenge",round:1,slot:"copilot-adversarial",reason:"finder_unavailable"}]' \
     "$tmp/reopened.json" >"$erecord/run.json"
-prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" && [ "$(prior_block)" = '[]' ] ||
-    fail "a legitimate reopen after slot exhaustion was blocked: $(cat "$tmp/eerr")"
+refuse_prior "ambiguous failure-only cut" 2 'epoch'
 jq '.slot_failures += [(.slot_failures[0] | .round = 2)]' "$erecord/run.json" >"$tmp/failed.json"
+jq '.stage_transitions[-1].epoch.invocations = 2' "$tmp/failed.json" >"$erecord/run.json"
+refuse_prior "one reopening consumed two exhausted rounds" 3 'epoch'
+cp "$tmp/two-slots.json" "$erecord/policy.json"
+prior_slot=codex-adversarial
+# A pass without findings gives the failure an independent position in
+# the receipt log and leaves no finding for the redirect to carry.
+jq '.payload |= (.slot = "codex-adversarial" | .substitutes_for = .slot)' "$tmp/seed-pass" >"$first"
+jq --arg digest "$(pass_digest "$first")" '.receipts[1].digest = $digest |
+    .slot_failures = [{stage:"challenge",round:1,slot:"coderabbit-adversarial",reason:"finder_unavailable"}]' \
+    "$tmp/reopened.json" >"$erecord/run.json"
+prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" && [ "$(prior_block)" = '[]' ] ||
+    fail "receipt-backed exhaustion did not permit reopening: $(cat "$tmp/eerr")"
+jq '.slot_failures += [(.slot_failures[0] | .round = 2 | .slot = "codex-adversarial")]' "$erecord/run.json" >"$tmp/failed.json"
 cp "$tmp/failed.json" "$erecord/run.json"
 refuse_prior "failed slot"
 
@@ -2810,7 +2900,11 @@ stand_in() { # SLOT
 stand_in gemini-a
 [ "$rc" -eq 1 ] && [ -z "$out" ] || fail "a stand-in filled an unselected slot (rc $rc)"
 agent_policy standard gemini-a
-cp "$tmp/agent-policy.json" "$arecord/policy.json"
+jq '.stages.challenge.finder_fallbacks = []' "$tmp/agent-policy.json" >"$arecord/policy.json"
+stand_in gemini-a
+[ "$rc" -eq 1 ] && [ -z "$out" ] && grep -q 'fallback' <<<"$err" ||
+    fail "a selected primary slot authorized an unconfigured stand-in"
+jq '.stages.challenge.finder_fallbacks = ["copilot-adversarial"]' "$tmp/agent-policy.json" >"$arecord/policy.json"
 stand_in gemini-a
 [ "$rc" -eq 0 ] && jq -e '.payload.slot == "gemini-a" and .payload.substitutes_for == "gemini-a"' "$out" >/dev/null ||
     fail "a stand-in for an agent finder was refused (rc $rc): $err"
@@ -2841,6 +2935,7 @@ for hooks in "$awork/.git/hooks" .githooks; do
     agent_run gemini-a
     [ "$rc" -eq 0 ] || fail "the agent finder failed beside a hook in $hooks (rc $rc): $err"
     [ ! -e "$tmp/hook-mark" ] || fail "the agent finder's checkout ran the hook in $hooks: $(cat "$tmp/hook-mark")"
+    jq '.stages.challenge.finder_fallbacks = ["copilot-adversarial"]' "$tmp/agent-policy.json" >"$arecord/policy.json"
     stand_in gemini-a
     [ "$rc" -eq 0 ] || fail "copilot failed beside a hook in $hooks (rc $rc): $err"
     [ ! -e "$tmp/hook-mark" ] || fail "copilot's checkout ran the hook in $hooks: $(cat "$tmp/hook-mark")"
