@@ -1903,7 +1903,11 @@ git -C "$ework" config user.email fixture@example.invalid
 git -C "$ework" config user.name 'Fixture Author'
 mkdir -p "$ework/ai/skills/universal"
 cp -R "$repo/ai/skills/universal/dev-flow-support" "$ework/ai/skills/universal/"
-cp "$repo/agent-registry.json" "$ework/"
+# The fixture broker offers a distinct ID on this harness. The same ID
+# on another harness must not change a recipient's tier.
+jq '(.families[].models[]? | select(.slug == "sol")).cli_ids["copilot-cli"] = "fixture-fallback" |
+    (.families[].models[]? | select(.slug == "terra")).cli_ids["codex-cli"] = "fixture-fallback"' \
+    "$repo/agent-registry.json" >"$ework/agent-registry.json"
 printf 'initial\n' >"$ework/app.txt"
 git -C "$ework" add -A
 git -C "$ework" commit -qm 'test: fixture base'
@@ -1969,20 +1973,45 @@ for required in validate-result-schemas.mjs schemas/result.challenger.schema.jso
     [ "$rc" -eq 2 ] && grep -Fq 'envelope mode needs the dev-flow-support package' "$tmp/eerr" &&
         ! grep -Fq 'STUB-ARGV:' "$tmp/eerr" || fail "missing $required did not stop dispatch (rc $rc)"
 done
+# Build an actual older pin in a private fixture. Dirty files in the candidate
+# checkout cannot stand in for a version committed at its merge base.
+legacy_package() {
+    local original="$ework" writer exit_module
+    ework="$tmp/package-$1"
+    cp -R "$original" "$ework"
+    git -C "$ework" checkout -q main
+    if [ "$1" = pre-v3 ]; then
+        # A finder installed elsewhere uses the package beside its runner.
+        cp -R "$ework/$finder_assets" "$ework/custom-assets"
+        finder_assets=custom-assets
+        runner="$finder_assets/finder-review.sh"
+    fi
+    writer="$ework/$finder_assets/run-record.mjs"
+    exit_module="$ework/$finder_assets/dev-flow-exit.mjs"
+    case "$1" in
+    old-exports) sed 's/^export function receiptDigest/function receiptDigest/' "$original/$finder_assets/run-record.mjs" >"$writer" ;;
+    transitive-import) printf '\nimport "./missing-dependency.mjs"\n' >>"$writer" ;;
+    pre-v3)
+        mv "$exit_module" "$exit_module.saved.mjs"
+        printf '%s\n' 'export * from "./dev-flow-exit.mjs.saved.mjs"' 'export const confidenceFinderPlan = undefined' >"$exit_module"
+        ;;
+    esac
+    git -C "$ework" add "$finder_assets"
+    git -C "$ework" commit -qm "test: pin $1 package"
+    git -C "$ework" checkout -qb candidate
+    printf 'changed\n' >"$ework/app.txt"
+    git -C "$ework" commit -qam 'test: candidate change'
+    ehead="$(git -C "$ework" rev-parse HEAD)"
+}
 echo "==> envelope: an older or incomplete support package needs an upgrade before dispatch"
 for problem in old-exports transitive-import; do
-    writer="$ework/$finder_assets/run-record.mjs"
-    cp "$writer" "$tmp/saved-writer"
-    if [ "$problem" = old-exports ]; then
-        sed 's/^export function receiptDigest/function receiptDigest/' "$tmp/saved-writer" >"$writer"
-    else
-        printf '\nimport "./missing-dependency.mjs"\n' >>"$writer"
-    fi
-    rc=0
-    envelope_finder env >"$tmp/out" 2>"$tmp/eerr" || rc=$?
-    mv "$tmp/saved-writer" "$writer"
-    [ "$rc" -eq 2 ] && [ ! -s "$tmp/out" ] && grep -Fq 'upgrade dev-flow-support' "$tmp/eerr" &&
-        ! grep -Eq 'STUB-ARGV:|ERR_MODULE_NOT_FOUND' "$tmp/eerr" || fail "$problem was not diagnosed before dispatch (rc $rc)"
+    (
+        legacy_package "$problem"
+        rc=0
+        envelope_finder env >"$tmp/out" 2>"$tmp/eerr" || rc=$?
+        [ "$rc" -eq 2 ] && [ ! -s "$tmp/out" ] && grep -Fq 'upgrade dev-flow-support' "$tmp/eerr" &&
+            ! grep -Eq 'STUB-ARGV:|ERR_MODULE_NOT_FOUND' "$tmp/eerr" || fail "$problem was not diagnosed before dispatch (rc $rc)"
+    )
 done
 out="$(envelope_finder env 2>"$tmp/eerr")" || fail "valid finder envelope failed: $(cat "$tmp/eerr")"
 [ "$out" = "$epass" ] || fail "stdout is not exactly the published path: $out"
@@ -2000,7 +2029,7 @@ prior_prompt() {
     local round="${1:-2}"
     [ "$#" -eq 0 ] || shift
     (cd "$ework" && PATH="$ebin:$PATH" FINDER_REVIEW_DRY_RUN=1 "./$runner" challenge copilot \
-        --model claude-sonnet-5-5 --envelope --run-id run-941 --head "$ehead" --stage challenge \
+        --model "${prior_model:-claude-sonnet-5-5}" --envelope --run-id run-941 --head "$ehead" --stage challenge \
         --round "$round" --slot "${prior_slot:-codex-adversarial}" --tier "${prior_tier:-frontier}" --record-dir "$erecord" "$@" --base main)
 }
 prior_block() {
@@ -2081,26 +2110,41 @@ jq '.run_id = "run-other"' "$tmp/prior-policy.json" >"$erecord/policy.json"
 refuse_prior "foreign policy" 2 'policy'
 jq '.run_id = "run-941"' "$tmp/prior-policy.json" >"$erecord/policy.json"
 prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "matching run policy refused: $(cat "$tmp/eerr")"
+echo "==> envelope: dirty validation modules never run, even in a CLI checkout with uncommitted edits"
+exit_module="$ework/$finder_assets/dev-flow-exit.mjs"
+cp "$exit_module" "$tmp/clean-exit.mjs"
+cat >>"$exit_module" <<'NODE'
+import { writeFileSync as markImport } from 'node:fs'
+markImport(process.env.DIRTY_EXIT, 'loaded')
+NODE
+DIRTY_EXIT="$tmp/imported" prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "clean merge-base module refused: $(cat "$tmp/eerr")"
+cp "$tmp/clean-exit.mjs" "$exit_module"
+[ ! -e "$tmp/imported" ] && prior_block | jq -e 'length == 1' >/dev/null || fail "history used a dirty validation module"
 echo "==> envelope: a CLI fallback must meet the writer's tier floor before seeing history"
 jq '.tier_order = ["micro","economy","standard","frontier","apex"] | .roles.challenger.tier = "frontier"' \
     "$tmp/prior-policy.json" >"$erecord/policy.json"
 prior_tier=standard refuse_prior "below-floor CLI fallback" 2 'producer'
 prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "at-floor fallback refused: $(cat "$tmp/eerr")"
+prior_model=fixture-fallback prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "another harness set the model floor: $(cat "$tmp/eerr")"
+jq '.roles.challenger.tier = "apex"' "$erecord/policy.json" >"$tmp/apex-policy.json"
+cp "$tmp/apex-policy.json" "$erecord/policy.json"
+prior_model=fixture-fallback prior_tier=apex refuse_prior "inflated fallback model" 2 'producer'
 jq '.tier_order = ["micro","economy","standard","frontier","apex"] | .roles.challenger.tier = "micro"' \
     "$tmp/prior-policy.json" >"$erecord/policy.json"
 prior_tier=local prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "bottom-tier alias refused: $(cat "$tmp/eerr")"
 echo "==> envelope: only a v3 policy needs the confidence finder plan export"
-exit_module="$ework/$finder_assets/dev-flow-exit.mjs"
-mv "$exit_module" "$exit_module.saved.mjs"
-printf '%s\n' 'export * from "./dev-flow-exit.mjs.saved.mjs"' 'export const confidenceFinderPlan = undefined' >"$exit_module"
-jq '.policy_schema_version = 3' "$tmp/prior-policy.json" >"$erecord/policy.json"
-rc=0
-prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || rc=$?
-[ "$rc" -eq 2 ] && [ ! -s "$tmp/prior-prompt" ] && grep -Fq 'upgrade dev-flow-support' "$tmp/eerr" ||
-    fail "missing v3 finder plan did not require an upgrade (rc $rc): $(cat "$tmp/eerr")"
+(
+    legacy_package pre-v3
+    jq '.policy_schema_version = 3' "$tmp/prior-policy.json" >"$erecord/policy.json"
+    rc=0
+    prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || rc=$?
+    [ "$rc" -eq 2 ] && [ ! -s "$tmp/prior-prompt" ] && grep -Fq 'upgrade dev-flow-support' "$tmp/eerr" ||
+        fail "missing v3 finder plan did not require an upgrade (rc $rc): $(cat "$tmp/eerr")"
+    cp "$tmp/prior-policy.json" "$erecord/policy.json"
+    prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "pre-v3 policy refused by older pin: $(cat "$tmp/eerr")"
+)
 cp "$tmp/prior-policy.json" "$erecord/policy.json"
 prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "valid fallback refused: $(cat "$tmp/eerr")"
-mv "$exit_module.saved.mjs" "$exit_module"
 prior_block | jq -se --slurpfile pass "$first" '. == [[{file:"challenge-r1-codex-adversarial",
     envelope:($pass[0] | del(.payload.attack_scenarios,.payload.counts))}]]' >/dev/null ||
     fail "missing or rewritten fallback pass"
