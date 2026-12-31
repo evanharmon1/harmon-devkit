@@ -597,7 +597,7 @@ pass "legacy and digested confidence receipts validate, malformed digests do not
     dir="$state/runs/run-cut"
     head="$(git -C "$repo" rev-parse HEAD)"
     echo '{"branch":"fixture-run-cut"}' >"$dir/branch.json"
-    echo '{"stages":{"challenge":{"finders":["codex-adversarial"]}}}' >"$dir/policy.json"
+    echo '{"stages":{"challenge":{"finders":["codex-adversarial"]},"review":{"finders":["codex-verification"]}}}' >"$dir/policy.json"
     cut_write() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-cut)" node "$writer" "$@" --slate s-cut --session alice --run-id run-cut) >/dev/null; }
     for stage in claim implement verify challenge; do
         cut_write transition --stage "$stage" --exit fixture --at 2026-01-01T00:01:00Z
@@ -613,14 +613,37 @@ pass "legacy and digested confidence receipts validate, malformed digests do not
     cp "$tmp/cut-run.json" "$dir/run.json"
     cut_write directive --kind stop-stage --to-stage review --actor maintainer --source session --instruction 'Stop challenge' --head "$head"
     advance_bound run-cut challenge cut_write transition --stage review --exit 'ended by directive #0'
+    jq --arg head "$head" '.slot_failures += [{stage:"review",round:1,slot:"codex-verification",reason:"finder_unavailable",head:$head}]' \
+        "$dir/run.json" >"$tmp/cut-review.json"
+    cp "$tmp/cut-review.json" "$dir/run.json"
     cut_write directive --kind move-to-stage --to-stage challenge --actor maintainer --source session --instruction 'Reopen challenge' --head "$head"
     for stage in implement verify challenge; do
         cut_write transition --stage "$stage" --exit fixture
     done
     jq -e '.stage_transitions[-1].epoch == {number:2,round:1,invocations:2} and
-        .receipts[-1].stage == "challenge" and .receipts[-1].slot_failure_count == 1 and
+        .receipts[-1].stage == "challenge" and .receipts[-1].slot_failure_count == 2 and
         all(.receipts[:-1][]; has("slot_failure_count") | not)' "$dir/run.json" >/dev/null ||
         fail "the reopening receipt did not anchor exactly the preceding slot failures"
+    # Reopening review from challenge is a bound advance. A lost acknowledgement
+    # must allow an exact retry, including the writer's original failure cutoff.
+    cut_write directive --kind move-to-stage --to-stage review --actor maintainer --source session --instruction 'Reopen review' --head "$head"
+    at="$(jq -r '.directives[-1].at' "$dir/run.json")"
+    binding=()
+    while IFS= read -r line; do binding+=("$line"); done < <(bind_advance run-cut challenge)
+    advance=(transition --stage review --exit fixture "${binding[@]}")
+    cut_write "${advance[@]}" --at "$at"
+    jq -e '.receipts[-1].slot_failure_count == 2 and .stage_transitions[-1].epoch.invocations == 1' "$dir/run.json" >/dev/null ||
+        fail "missing review cutoff on bound advance"
+    cp "$dir/run.json" "$tmp/cut-landed.json"
+    cut_write "${advance[@]}" --at "$at" || fail "exact retry with a failure cutoff refused"
+    cmp -s "$dir/run.json" "$tmp/cut-landed.json" || fail "retry rewrote the advance"
+    expect_refused 'cutoff retry without --at' 'explicit --at' cut_write "${advance[@]}"
+    expect_refused 'cutoff retry with different --at' 'run is in stage review' cut_write "${advance[@]}" --at 2026-01-01T00:00:00Z
+    for change in 'del(.receipts[-1].slot_failure_count)' '.receipts[-1].slot_failure_count = 1' '.slot_failures[0].reason = "breadth_exhausted"'; do
+        jq "$change" "$tmp/cut-landed.json" >"$dir/run.json"
+        expect_refused "different cutoff or bound record: $change" 'run is in stage review' cut_write "${advance[@]}" --at "$at"
+    done
+    cp "$tmp/cut-landed.json" "$dir/run.json"
     (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-cut)" node "$writer" lock release --slate s-cut --session alice) >/dev/null
     pass "a failure-only round has an ordered receipt boundary on directed reopening"
 )
@@ -6504,8 +6527,10 @@ JS
 an agent finder on another model@@apex@.producer.model = "fixture-gemini-neon"
 an agent finder on another harness@@apex@.producer.harness = "claude-code"
 an agent finder at another tier@@apex@.producer.tier = "frontier"
+a new reviewer-shaped challenge pass@stage challenge is filled only by a challenger envelope@apex@.role = "reviewer" | del(.payload.attack_scenarios)
 a primary agent finder in the slot of another primary@@apex@.payload.slot = "codex-adversarial" | .payload.substitutes_for = "codex-adversarial"
 a primary cli finder below the role tier, exactly as an override resolved it@below the run's resolved challenger tier apex@apex@.producer = {harness: "codex-cli", model: "gpt-6.1-terra", tier: "standard"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"
+a lowered cli model labelled at the role tier@below the run's resolved challenger tier apex@apex@.producer = {harness: "codex-cli", model: "gpt-6.1-terra", tier: "apex"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"
 an agent finder on another harness at the role tier@@apex@.producer = {harness: "claude-code", model: "claude-opus-5-5", tier: "apex"}
 an agent finder on its own harness and model, but at the role tier@@apex@.producer.tier = "apex"
 an agent finder on another harness above the role tier@@frontier@.producer = {harness: "claude-code", model: "claude-opus-5-5", tier: "apex"}
