@@ -3003,6 +3003,13 @@ function writeScenario(name, db) {
     aggregate.issues.push({ number: pr, pull_request: {} });
     aggregate.comments[pr] = [ev];
   }
+  // An independently chained registration claims the same PR for another issue.
+  const conflictingId = "run-802-extra";
+  const other = evidenceSummaryComment(TRUSTED_ORCHESTRATOR, "orchestrator", conflictingId, "integration", "pr", null, 1, at);
+  const conflicting = { ...prOnlyBody, run_id: conflictingId, pr: { number: 9901, url: "https://github.com/o/r/pull/9901" },
+    evidence_comments: [{ ...prOnlyBody.evidence_comments[0], id: String(other.id), digest: payloadDigest(other.body),
+      marker: { ...prOnlyBody.evidence_comments[0].marker, run_id: conflictingId } }] };
+  writeFileSync(path.join("${tmp}", "other-binding.json"), JSON.stringify({ ...conflicting, ...deriveDefaultChains(conflicting) }));
   // Valid digests isolate time, schema and tie failures from chain corruption.
   const versions = {
     precision: [{ ...defect, at: "2026-09-01T00:00:00.0001Z" }],
@@ -4505,6 +4512,29 @@ out="$("${escape_stats[@]}")"
 grep -Fq 'recurring escape classes: stale-cache=2' <<<"$out" || fail "recurrence missing: $out"
 out="$("${escape_stats[@]}" --since 2026-09-01T00:03:00Z --json)"
 jq -e '.escapes.total == 0' <<<"$out" >/dev/null || fail "escape outside window counted"
+echo "== reconcile missing, malformed and unbound evidence before counting retries =="
+failed_gaps=()
+for gap in deleted malformed unbound unrelated; do
+    jq --arg gap "$gap" '
+        if $gap == "deleted" then .comments["9901"] = []
+        elif $gap == "unbound" then .comments["9901"][0].body |= sub("run-801-2";"unknown")
+        else (if $gap == "unrelated" then .issues += [{number:9999,pull_request:{}}] |
+                .comments["9999"] = .comments["9901"] else . end) |
+            .comments[if $gap == "unrelated" then "9999" else "9901" end][0].body = "<!-- dev-flow-v2-evidence: malformed -->" |
+            if $gap == "unrelated" then .comments["9999"][0].body += "\n<!-- devflow:evidence v2 run_id=quoted stage=integration dest=pr round=- seq=1 -->" else . end end' \
+        "$DFSTATS_DB" >"$tmp/$gap-gap.json"
+    out="$(DFSTATS_DB="$tmp/$gap-gap.json" "${escape_stats[@]}" --json)"
+    text_out="$(DFSTATS_DB="$tmp/$gap-gap.json" "${escape_stats[@]}")"
+    if [ "$gap" = unrelated ]; then
+        jq -e '.escapes | .provisional and .unscoped_prs == [9999] and .recurring_classes == null' <<<"$out" >/dev/null &&
+            grep -Fq 'escape counts provisional' <<<"$text_out" || failed_gaps+=("$gap")
+    else
+        jq -e '.escapes | .incomplete_issues == [801] and .incomplete_prs == [9901] and .total == 2 and .by_finder.old == null' \
+            <<<"$out" >/dev/null && grep -Fq 'recorded escapes: 2' <<<"$text_out" || failed_gaps+=("$gap")
+    fi
+done
+[ "${#failed_gaps[@]}" = 0 ] || fail "unreconciled evidence gaps: ${failed_gaps[*]}"
+
 echo "== unavailable PR 9901 must not revive the older attribution on 9801 =="
 cutoff=2026-09-01T00:30:00Z
 jq '.comments["9901"][0] |= (.updated_at = "2026-09-01T01:00:00Z" | .body |= sub("run-801-2";"run-802-1"))' \
@@ -4527,10 +4557,28 @@ jq -e '.escapes | .unscoped_prs == [9999] and .total == 3 and has("recurring_cla
 out="$(DFSTATS_FAIL_COMMENTS=9999 DFSTATS_DB="$tmp/unscoped.json" "${escape_stats[@]}")"
 grep -Fq 'escape counts provisional, recurrence unavailable' <<<"$out" || fail "unscoped text warning missing: $out"
 mv "$tmp/local-records/run-801-2" "$tmp/hidden-801"
+mkdir "$tmp/local-records/run-802-extra"
+printf '%s\n' '{"run_id":"run-802-extra","pr":{"number":9901}}' >"$tmp/local-records/run-802-extra/run.json"
+out="$(DFSTATS_FAIL_COMMENTS=9901 "${escape_stats[@]}" --json)"
+jq -e '.escapes | .unscoped_prs == [9901] and .provisional and .recurring_classes == null and .by_finder.bot == 1' \
+    <<<"$out" >/dev/null || fail "flat PR hint cleared uncertainty: $out"
+mv "$tmp/local-records/run-802-extra" "$tmp/invalid-binding"
 out="$("${escape_stats[@]}" --json)"
 jq -e '.escapes.incomplete_issues == [801] and .escapes.total == 2 and .escapes.recurring_classes == {}' <<<"$out" >/dev/null ||
     fail "a missing retry must not leave an older attribution final: $out"
 mv "$tmp/hidden-801" "$tmp/local-records/run-801-2"
+mkdir "$tmp/local-records/run-802-extra"
+cp "$tmp/other-binding.json" "$tmp/local-records/run-802-extra/run.json"
+out="$(DFSTATS_FAIL_COMMENTS=9901 "${escape_stats[@]}" --json)"
+jq -e '.escapes | .incomplete_issues == [801,802] and .unscoped_prs == [9901] and .provisional and .recurring_classes == null' \
+    <<<"$out" >/dev/null || fail "conflicting registrations cleared uncertainty: $out"
+mv "$tmp/local-records/run-802-extra" "$tmp/conflicting-binding"
+mkdir "$tmp/limited"
+cp -R "$tmp/local-records"/run-80[123]-* "$tmp/limited/"
+node -e 'for(let i=0;i<1025;i++) require("node:fs").mkdirSync(process.argv[1]+"/other-"+i)' "$tmp/limited"
+out="$(DFSTATS_FAIL_COMMENTS=9901 node "$stats" --repo o/r --trusted-actor-id 9001 --record-dir "$tmp/limited" --json)"
+jq -e '.escapes | .provisional and .recurring_classes == null and .incomplete_issues == [] and .total == 3' \
+    <<<"$out" >/dev/null || fail "partial inventory changed counts: $out"
 echo "== a recognizable malformed PR retry excludes the earlier attribution =="
 jq '.comments["9901"][0].body = "<!-- dev-flow-v2-evidence: {\"run_id\":\"run-801-2\"} -->"' "$DFSTATS_DB" >"$tmp/broken-retry.json"
 out="$(DFSTATS_DB="$tmp/broken-retry.json" "${escape_stats[@]}" --json)"
@@ -4747,6 +4795,8 @@ out="$(DFSTATS_DB="$tmp/ambiguous.json" "${escape_stats[@]}" --json)"
 jq -e '.escapes.incomplete_issues == [187,188] and .escapes.total == 0' <<<"$out" >/dev/null ||
     fail "ambiguous run counted or lost: $out"
 
+out="$(DFSTATS_DB="$tmp/scenarios/mixed-registration.json" "${escape_stats[@]}" --json)"
+jq -e '.escapes.incomplete_issues == []' <<<"$out" >/dev/null || fail "present legacy segment treated as missing: $out"
 echo "== a PR-only current marker is fetched and authenticated through the local PR binding =="
 export DFSTATS_DB="$tmp/scenarios/evidence-pr-only.json"
 run_id="$(meta evidence-pr-only .meta.runId)"
@@ -4822,6 +4872,20 @@ for damage in null nested marker timestamp sequence directory; do
 done
 rmdir "$run_file"
 cp "$tmp/issue-original" "$run_file"
+
+for damage in deep nul; do
+    if [ "$damage" = deep ]; then
+        node -e 'const fs=require("node:fs"), raw=fs.readFileSync(process.argv[1],"utf8");
+            fs.writeFileSync(process.argv[1], raw.replace("{", "{\"nested\":"+"[".repeat(12000)+"0"+"]".repeat(12000)+","))' "$run_file"
+    else
+        cp "$tmp/issue-original" "$run_file"
+        printf '%s\n' '{"rigor":{"level":"bad\u0000level","source":"config"},"rounds":{"challenge":2,"review":2,"integration":2,"remediation":2,"min_rounds":1}}' >"${run_file%/*}/policy.json"
+    fi
+    out="$(DFSTATS_DB="$tmp/combined-issue.json" "${escape_stats[@]}" --json)"
+    jq -e --argjson baseline "$baseline" '.escapes.incomplete_issues == [187] and del(.escapes) == ($baseline | del(.escapes))' \
+        <<<"$out" >/dev/null || fail "unusable retained input ($damage) suppressed cohort: $out"
+done
+mv "${run_file%/*}/policy.json" "$tmp/invalid-rigor.json"
 
 echo "== malformed trusted PR evidence propagates beyond the local binding probe =="
 cp "$tmp/scenarios/evidence-pr-only.json" "$tmp/scenarios/evidence-pr-only.json.saved"
