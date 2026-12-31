@@ -50,6 +50,12 @@ async function main(o, bind) {
     return r
   }
   const git = (...a) => must(EXIT.blocked, `git ${a[0]}`, run('git', a)).stdout.trim()
+  // Siblings can share both the run record and HEAD. Check the checkout
+  // before using inherited Git selectors to discover any of its state.
+  const identity = ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--path-format=absolute', '--git-common-dir']
+  const isolated = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')))
+  const actual = must(EXIT.blocked, 'git rev-parse', run('git', identity, { env: isolated })).stdout.trim()
+  if (git(...identity) !== actual) stop(EXIT.blocked, 'inherited Git selectors conflict with the requested checkout')
   const read = (p) => JSON.parse(readFileSync(p, 'utf8'))
   const support = here
   const { branchHead, assertRunOwner, checkSlateLock, outstandingOverrides, stateRoot } = await import(pathToFileURL(join(support, 'run-record.mjs')).href)
@@ -235,7 +241,15 @@ async function main(o, bind) {
     const admin = git('rev-parse', '--absolute-git-dir')
     const key = admin === common ? 'main' : 'linked-' + basename(admin)
     const file = binding ? runLease : join(common, `dev-flow-lease-${key}.json`)
-    const marker = binding ?? lstatSync(file, { throwIfNoEntry: false })
+    let marker = binding ?? lstatSync(file, { throwIfNoEntry: false })
+    if (!binding && marker?.isFile() && admin !== common) {
+      // Like provision-lane's superseded check, only a detached, single-link
+      // anchor proves that this admin name belonged to a previous checkout.
+      const anchor = lstatSync(file + '.anchor', { bigint: true })
+      const current = lstatSync(join(admin, 'commondir'), { bigint: true })
+      if (anchor.isFile() && current.isFile() && anchor.dev === current.dev &&
+          anchor.nlink === 1n && anchor.ino !== current.ino) marker = undefined
+    }
     if (marker) {
       if (!marker.isFile()) throw new Error('invalid lane lease')
       const lease = read(file)

@@ -246,7 +246,7 @@ console.log('PASS: only an advance verdict on the captured head starts the chain
   mkdirSync(pool)
   const env = { DEVFLOW_GATE_DIR: pool, DEVFLOW_PORT_START: 'ambient', DEVFLOW_PORT_END: 'ambient',
     DEVFLOW_SANDBOX: 'ambient', STUB_LEASE: trace, STUB_SECURITY: '1' }
-  const advance = (mode = '1', root = lane.repo) => lane.advance({ ...env, STUB_SECURITY: mode },
+  const advance = (mode = '1', root = lane.repo, selectors = {}) => lane.advance({ ...env, ...selectors, STUB_SECURITY: mode },
     ['--repo-root', root, '--security-timeout-sec', '1'], { cwd: tmp })
   resetStubs()
   expect(advance(), 3, 'terminal-blocker', 'legacy unleased task')
@@ -267,6 +267,45 @@ console.log('PASS: only an advance verdict on the captured head starts the chain
   expect(advance(), 3, 'terminal-blocker', 'lost standalone grant')
   assert.equal(calls(), '', 'lost standalone lease reached the gate')
   renameSync(join(pool, 'lost'), join(pool, 'lane-0.json'))
+
+  const sibling = join(tmp, 'reused')
+  const subdir = join(lane.repo, 'subdir')
+  mkdirSync(subdir)
+  const attach = () => lane.sh('git', ['worktree', 'add', '-q', '--detach', sibling, lane.head])
+  attach()
+  const selectors = { GIT_DIR: lane.sh('git', ['-C', sibling, 'rev-parse', '--absolute-git-dir']), GIT_WORK_TREE: sibling }
+  for (const root of [lane.repo, subdir]) {
+    const conflict = advance('1', root, selectors)
+    assert.equal(calls(), '', 'same-head sibling redirected the gate')
+    assert.equal(conflict.status, 2)
+    assert.match(conflict.stderr, /inherited Git selectors conflict/)
+  }
+  expect(advance('1', lane.repo, { GIT_DIR: join(lane.repo, '.git'), GIT_WORK_TREE: lane.repo }),
+    3, 'terminal-blocker', 'matching selectors')
+  assert.equal(calls(), 'task security\n')
+  assert.match(readFileSync(trace, 'utf8'), /locked\n$/)
+
+  // A missing anchor is ambiguous. Only a proven replacement can run
+  // without the predecessor's lease, and a run binding still wins.
+  execFileSync(process.execPath, [launcher, 'lease', sibling], { cwd: tmp, env: { ...baseEnv, ...env } })
+  const linked = join(lane.repo, '.git/dev-flow-lease-linked-reused.json')
+  const anchor = linked + '.anchor'
+  resetStubs()
+  renameSync(anchor, anchor + '.saved')
+  expect(advance('1', sibling), 3, 'terminal-blocker', 'missing anchor')
+  assert.equal(calls(), '')
+  renameSync(anchor + '.saved', anchor)
+  lane.sh('git', ['worktree', 'remove', sibling])
+  attach()
+  put(binding, { ...lease, id: read(linked).id })
+  expect(advance('1', sibling), 3, 'terminal-blocker', 'bound predecessor')
+  assert.equal(calls(), '')
+  rmSync(binding)
+  renameSync(launcher, launcher + '.trusted')
+  expect(advance('1', sibling), 3, 'terminal-blocker', 'unleased replacement')
+  renameSync(launcher + '.trusted', launcher)
+  assert.equal(calls(), 'task security\n', 'stale marker blocked an ordinary replacement')
+  assert.equal(readFileSync(trace, 'utf8'), 'ambient ambient ambient\n')
   put(binding, lease)
   expect(advance(), 3, 'terminal-blocker', 'leased task fails')
   assert.equal(readFileSync(trace, 'utf8'), [environment.DEVFLOW_PORT_START, environment.DEVFLOW_PORT_END,
@@ -303,8 +342,6 @@ exec "${execFileSync('which', ['git'], { encoding: 'utf8' }).trim()}" "$@"
   renameSync(launcher, launcher + '.trusted')
   symlinkSync(feature, launcher)
   expect(advance(), 3, 'terminal-blocker', 'feature launcher')
-  const subdir = join(lane.repo, 'subdir')
-  mkdirSync(subdir)
   const nested = advance('1', subdir)
   expect(nested, 3, 'terminal-blocker', 'feature launcher outside caller subdirectory')
   assert.match(nested.stderr, /cannot load a lane launcher from the feature worktree/)

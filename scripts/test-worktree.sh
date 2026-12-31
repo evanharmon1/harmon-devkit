@@ -1275,22 +1275,30 @@ git -C "$fixture" branch --unset-upstream "$(git -C "$fixture" symbolic-ref --sh
 # registered and the branch created while the command still exits non-zero. The
 # rollback contract has to cover that, not just failures after it returns.
 echo "==> a partially successful 'git worktree add' is rolled back"
-cat >"$shared_hooks/post-checkout" <<'EOF'
+cat >"$shared_hooks/post-checkout" <<EOF
 #!/bin/sh
+echo "\$PWD" >>"$test_tmp/half-made.log"
 exit 1
 EOF
 chmod +x "$shared_hooks/post-checkout"
-if new half-made >/dev/null 2>&1; then
-    fail "worktree-new.sh reported success despite a failing post-checkout hook"
-fi
+ln -s "$repo/ai/skills/universal/orchestrate" "$fixture/.agents/skills/orchestrate"
+for partial in half-made half-made-lane; do
+    partial_args=("$partial")
+    [ "$partial" != half-made-lane ] || partial_args+=(--lane)
+    if new "${partial_args[@]}" >/dev/null 2>&1; then
+        fail "worktree-new.sh reported success despite a failing post-checkout hook"
+    fi
+    grep -Fxq "$fixture/.worktrees/$partial" "$test_tmp/half-made.log" || fail "missed attach hook for $partial"
+    refute_exists "$fixture/.worktrees/$partial" "a partially created worktree was not rolled back"
+    if grep -Fxq "worktree $fixture/.worktrees/$partial" < <(git -C "$fixture" worktree list --porcelain); then
+        fail "a partially created worktree stayed in the registry"
+    fi
+    if git -C "$fixture" show-ref --verify --quiet "refs/heads/$partial"; then
+        fail "the branch from a partially created worktree was not rolled back"
+    fi
+done
+unlink "$fixture/.agents/skills/orchestrate"
 rm -f "$shared_hooks/post-checkout"
-refute_exists "$fixture/.worktrees/half-made" "a partially created worktree was not rolled back"
-if grep -Fxq "worktree $fixture/.worktrees/half-made" < <(git -C "$fixture" worktree list --porcelain); then
-    fail "a partially created worktree stayed in the registry"
-fi
-if git -C "$fixture" show-ref --verify --quiet refs/heads/half-made; then
-    fail "the branch from a partially created worktree was not rolled back"
-fi
 
 echo "==> rollback preserves the branch when its registry verification fails"
 rollback_enum_bin="$test_tmp/rollback-enum-bin"
@@ -3176,7 +3184,12 @@ fi
 printf 'post-checkout %s\n' "\$PWD" >>"$test_tmp/post-checkout.log"
 case "\$PWD" in
 */lease-empty) exit 1 ;;
-*/lease-notes) echo keep >notes; exit 1 ;;
+*/lease-notes)
+    echo keep >notes
+    # A setup descendant still holding inherited descriptors at rollback.
+    (n=0; while [ -e notes ] && [ "\$n" -lt 200 ]; do sleep 0.05; n=\$((n + 1)); done) >/dev/null 2>&1 &
+    echo "\$!" >"$test_tmp/notes-child"
+    exit 1 ;;
 */lease-skip | */lease-assume)
     flag=--skip-worktree
     [ "\${PWD##*/}" != lease-assume ] || flag=--assume-unchanged
@@ -3227,7 +3240,13 @@ echo "==> lane setup reserves before installation and preserves hook work on rol
             ;;
         lease-notes | lease-skip | lease-assume | lease-env)
             case "$failed" in
-            lease-notes) grep -qx keep "$fixture/.worktrees/$failed/notes" || fail "rollback discarded hook work" ;;
+            lease-notes)
+                grep -qx keep "$fixture/.worktrees/$failed/notes" || fail "rollback discarded hook work"
+                kill -0 "$(cat "$test_tmp/notes-child")" || fail "setup descendant already exited"
+                admin="$(git -C "$fixture/.worktrees/$failed" rev-parse --absolute-git-dir)"
+                perl -MFcntl=:flock -e 'open(my $d, "<", shift) or die; flock($d, LOCK_EX | LOCK_NB) or die' "$admin" ||
+                    fail "setup descendant retained the rollback lock"
+                ;;
             lease-env) grep -qx private "$fixture/.worktrees/$failed/.env" || fail "rollback discarded ignored local state" ;;
             *) grep -qx hidden "$fixture/.worktrees/$failed/README.md" || fail "rollback discarded hidden edit in $failed" ;;
             esac
