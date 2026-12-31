@@ -3066,6 +3066,19 @@ function writeScenario(name, db) {
     return { seq, at, reason, plan };
   }));
   writeFileSync(path.join("${tmp}", "legacy-plan.json"), JSON.stringify(history));
+
+  // Reactivation keeps delivery PR 1935 while the new run is still in review.
+  const reactivated = JSON.parse(readFileSync("ai/schemas/fixtures/plan/valid/retained-pending-lane.json"));
+  const previous = reactivated.revisions.at(-1);
+  const plan = structuredClone(previous.plan);
+  const retained = plan.retained_lanes[0];
+  retained.state = "working";
+  retained.lane.run_id = "evidence-run-arbitrary";
+  retained.lane.fence.push(...retained.lane.expansions.map(entry => entry.path));
+  retained.lane.expansions = [];
+  const revision = { seq: previous.seq + 1, at: "2026-10-24T20:01:00Z", reason: "reactivate", plan };
+  reactivated.revisions.push({ ...revision, prev_digest: previous.digest, digest: entryDigest(revision, previous.digest) });
+  writeFileSync(path.join("${tmp}", "reactivated-plan.json"), JSON.stringify(reactivated));
   writeScenario("escapes", aggregate);
 
   const unverifiedRunId = "run-189-unverified-pr";
@@ -4706,6 +4719,13 @@ printf '%s\n' '{"version":1,"run_id":"evidence-run-arbitrary","branch":"935-plan
 jq '.issues[0].number = 935 | .comments = {"935":.comments["187"]}' "$tmp/scenarios/arbitrary-evidence-run.json" >"$tmp/retired.json"
 out="$(DFSTATS_DB="$tmp/retired.json" "${planned[@]}")"
 jq -e '.escapes | .total == 1 and (.provisional | not)' <<<"$out" >/dev/null || failed_cases+=(retired)
+cp "$tmp/reactivated-plan.json" "$state/slates/milestone-8/plan.json"
+out="$(DFSTATS_DB="$tmp/retired.json" "${planned[@]}")"
+jq -e '.escapes | .total == 1 and .incomplete_issues == [] and .recurring_classes == {}' <<<"$out" >/dev/null ||
+    failed_cases+=(reactivated-aggregate)
+single="$(DFSTATS_DB="$tmp/retired.json" "${planned[@]}" --run evidence-run-arbitrary 2>&1)" &&
+    jq -e '.issue == 935 and .pr == null and .escape.class == "stale-cache"' <<<"$single" >/dev/null ||
+    failed_cases+=(reactivated-single)
 cp "$tmp/legacy-plan.json" "$state/slates/milestone-8/plan.json"
 out="$(DFSTATS_DB="$tmp/retired.json" "${planned[@]}")"
 jq -e '.escapes | .total == 1 and (.provisional | not)' <<<"$out" >/dev/null || failed_cases+=(legacy-url)
