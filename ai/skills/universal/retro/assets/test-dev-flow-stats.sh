@@ -2949,6 +2949,11 @@ function writeScenario(name, db) {
   writeFileSync(path.join(localRunDir, "run.json"), JSON.stringify({ ...runBody, ...deriveDefaultChains(runBody) }, null, 2));
   writeZeroFindingAdjudication(localRunDir, runId);
   writeCompletedZeroFindingPass(localRunDir, runId);
+  const extraPr = evidenceSummaryComment(TRUSTED_ORCHESTRATOR, "orchestrator", runId, "review", "pr", null, 1, at);
+  writeScenario("extra-pr", {
+    issues: [{ number: 187, pull_request: null }, { number: 9999, pull_request: {} }],
+    comments: { "187": [ev], "9999": [extraPr] }, commits: {},
+  });
   writeScenario("arbitrary-evidence-run", {
     issues: [{ number: 187, pull_request: null }], comments: { "187": [ev] }, commits: {},
     meta: { runId, trustedActorIds: [TRUSTED_ORCHESTRATOR], issueNumber: 187 },
@@ -3020,6 +3025,11 @@ function writeScenario(name, db) {
     ...retry, stage_transitions: chain(closedStages), outcome: "ready-for-review",
     promotion: { head: "1".repeat(40), promoted_at: at, gate_fingerprint: "abc" },
     outcome_transitions: chain([{ at: "2026-09-01T00:05:00Z", outcome: "ready-for-review" }]),
+  }));
+  writeFileSync(path.join("${tmp}", "earlier-outcome-retry.json"), JSON.stringify({
+    ...retry, stage_transitions: chain(closedStages), outcome: "ready-for-review",
+    promotion: { head: "1".repeat(40), promoted_at: "2026-09-01T00:05:00Z", gate_fingerprint: "abc" },
+    outcome_transitions: chain([{ at, outcome: "ready-for-review" }]),
   }));
   writeScenario("escapes", aggregate);
 
@@ -4495,6 +4505,27 @@ out="$("${escape_stats[@]}")"
 grep -Fq 'recurring escape classes: stale-cache=2' <<<"$out" || fail "recurrence missing: $out"
 out="$("${escape_stats[@]}" --since 2026-09-01T00:03:00Z --json)"
 jq -e '.escapes.total == 0' <<<"$out" >/dev/null || fail "escape outside window counted"
+echo "== unavailable PR 9901 must not revive the older attribution on 9801 =="
+cutoff=2026-09-01T00:30:00Z
+jq '.comments["9901"][0] |= (.updated_at = "2026-09-01T01:00:00Z" | .body |= sub("run-801-2";"run-802-1"))' \
+    "$DFSTATS_DB" >"$tmp/edited-retry.json"
+unread="$(DFSTATS_FAIL_COMMENTS=9901 "${escape_stats[@]}" --json)"
+edited="$(DFSTATS_DB="$tmp/edited-retry.json" "${escape_stats[@]}" --as-of "$cutoff" --json)"
+for out in "$unread" "$edited"; do
+    jq -e '.escapes | .incomplete_issues == [801] and .incomplete_prs == [9901] and .total == 2 and
+        .by_finder == {bot:1,other:1} and .recurring_classes == {}' <<<"$out" >/dev/null ||
+        fail "uncertain destination revived stale attribution: unread=$unread edited=$edited"
+done
+jq '.comments["9901"][0].created_at = "2026-09-01T01:00:00Z"' "$DFSTATS_DB" >"$tmp/new-retry.json"
+out="$(DFSTATS_DB="$tmp/new-retry.json" "${escape_stats[@]}" --as-of "$cutoff" --json)"
+jq -e '.escapes | .incomplete_issues == [] and .total == 3 and .by_finder.old == 1' <<<"$out" >/dev/null ||
+    fail "post-cutoff retry invalidated historical attribution: $out"
+jq '.issues += [{number:9999,pull_request:{}}]' "$DFSTATS_DB" >"$tmp/unscoped.json"
+out="$(DFSTATS_FAIL_COMMENTS=9999 DFSTATS_DB="$tmp/unscoped.json" "${escape_stats[@]}" --json)"
+jq -e '.escapes | .unscoped_prs == [9999] and .total == 3 and has("recurring_classes") and .recurring_classes == null' \
+    <<<"$out" >/dev/null || fail "unscoped failure allowed definitive recurrence: $out"
+out="$(DFSTATS_FAIL_COMMENTS=9999 DFSTATS_DB="$tmp/unscoped.json" "${escape_stats[@]}")"
+grep -Fq 'escape counts provisional, recurrence unavailable' <<<"$out" || fail "unscoped text warning missing: $out"
 mv "$tmp/local-records/run-801-2" "$tmp/hidden-801"
 out="$("${escape_stats[@]}" --json)"
 jq -e '.escapes.incomplete_issues == [801] and .escapes.total == 2 and .escapes.recurring_classes == {}' <<<"$out" >/dev/null ||
@@ -4522,7 +4553,7 @@ for damage in extra-pr wrong-destination other-issue; do
 done
 retry="$tmp/local-records/run-801-2/run.json"
 cp "$retry" "$tmp/original-retry.json"
-for version in tie conflict precision unsafe invalid backwards ended promoted; do
+for version in tie conflict precision unsafe invalid backwards ended promoted earlier-outcome; do
     cp "$tmp/$version-retry.json" "$retry"
     out="$("${escape_stats[@]}" --json)"
     if [ "$version" = tie ]; then
@@ -4708,9 +4739,7 @@ echo "$out" | jq -e '.status == "evidence-only" and (.marker_facts | length) == 
 echo "== duplicate issue bindings make attribution incomplete =="
 out="$("${escape_stats[@]}" --json)"
 jq -e '.escapes.total == 1' <<<"$out" >/dev/null || fail "single binding must contribute before duplication: $out"
-jq '.issues += [{number:9999,pull_request:{}}] | .comments["9999"] = .comments["187"] |
-    .comments["9999"][0].body |= sub("issue";"pr")' "$DFSTATS_DB" >"$tmp/extra-pr.json"
-out="$(DFSTATS_DB="$tmp/extra-pr.json" "${escape_stats[@]}" --json)"
+out="$(DFSTATS_DB="$tmp/scenarios/extra-pr.json" "${escape_stats[@]}" --json)"
 jq -e '.escapes.incomplete_issues == [187] and .escapes.incomplete_prs == [9999] and .escapes.total == 0' <<<"$out" >/dev/null ||
     fail "issue binding hid conflicting PR: $out"
 jq '.issues += [{number:188,pull_request:null}] | .comments["188"] = .comments["187"]' "$DFSTATS_DB" >"$tmp/ambiguous.json"
@@ -4730,6 +4759,9 @@ out="$("${escape_stats[@]}" --as-of 2026-09-01T00:30:00Z --json)"
 jq -e '.escapes.by_stage == {challenge:1}' <<<"$out" >/dev/null || fail "future correction masked earlier escape"
 out="$("${escape_stats[@]}" --run "$run_id" --as-of 2026-09-01T00:30:00Z --json)"
 jq -e '.escape.missed_stage == "challenge"' <<<"$out" >/dev/null || fail "single-run cutoff disagrees"
+out="$("${escape_stats[@]}" --run "$run_id" --as-of 2026-09-01T00:30:00Z)"
+grep -Fq 'recorded at 2026-09-01T00:00:00Z · selected through 2026-09-01T00:30:00Z' <<<"$out" ||
+    fail "historical attribution missing selection time: $out"
 jq '.comments = {}' "$DFSTATS_DB" >"$tmp/no-markers.json"
 out="$(DFSTATS_DB="$tmp/no-markers.json" "${escape_stats[@]}" --json)"
 jq -e '.escapes.total == 0' <<<"$out" >/dev/null || fail "unauthenticated local attribution counted"
@@ -4772,10 +4804,11 @@ jq -s '.[0] as $legacy | .[1] as $current | $legacy | .issues += $current.issues
 baseline="$(DFSTATS_DB="$tmp/combined-issue.json" node "$stats" --repo o/r --trusted-actor-id 9001 --json)"
 run_file="$tmp/local-records/$(meta arbitrary-evidence-run .meta.runId)/run.json"
 cp "$run_file" "$tmp/issue-original"
-for damage in null nested marker timestamp directory; do
+for damage in null nested marker timestamp sequence directory; do
     case "$damage" in
     null) echo null >"$run_file" ;;
     marker) jq '.evidence_comments[0].marker = null' "$tmp/issue-original" >"$run_file" ;;
+    sequence) jq '.stage_transitions[0].seq = {"toString":null}' "$tmp/issue-original" >"$run_file" ;;
     timestamp) jq '.stage_transitions[0].entered_at = {"toString":null}' "$tmp/issue-original" >"$run_file" ;;
     nested) jq '.stage_transitions = [null]' "$tmp/issue-original" >"$run_file" ;;
     directory)
