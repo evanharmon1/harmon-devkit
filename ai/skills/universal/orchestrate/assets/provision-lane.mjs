@@ -527,7 +527,7 @@ function claimSlot(pool, file, identity, { expected, lookup, recover }) {
   const id = recover ?? randomUUID()
   const assignment = randomUUID()
   const poolKey = poolId(pool, true)
-  if (!poolKey) throw new Refusal('cannot establish lane pool identity')
+  if (!uuid(poolKey)) throw new Refusal('cannot establish lane pool identity')
   const record = slotPath(pool, slot)
   // Publish the private half first. A crash before the slot exists cannot
   // authorize a command and leaves no stranded reservation.

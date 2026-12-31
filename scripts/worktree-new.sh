@@ -511,27 +511,39 @@ probe_dir=""
 # The path and branch locks are already held, so worktree:rm cannot
 # reacquire them here. Allow only a narrower, provably clean rollback.
 rollback_lane_checkout() {
-    local selected backlink checkout changes flagged ignored records
+    local admin="$lane_admin" selected backlink checkout changes flagged ignored records common
     [ "$tree" -ef /dev/fd/7 ] || return 1
-    if [ -z "$lane_admin" ]; then
-        # Before Git attached a checkout we own only the empty reservation.
-        rmdir "$tree"
-        return
-    fi
-    [ "$lane_admin" -ef /dev/fd/8 ] || return 1
-    if command -v flock >/dev/null; then
-        flock -n 8
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+    if [ -z "$admin" ]; then
+        # A handwritten hook can fail after Git registered the tree but
+        # before we acquired a grant. Keep lane_admin empty for release.
+        if [ ! -e "$tree/.git" ]; then
+            rmdir "$tree"
+            return
+        fi
+        [ -f "$tree/.git" ] && [ ! -L "$tree/.git" ] || return 1
+        admin="$(git -C "$tree" rev-parse --absolute-git-dir)" || return 1
+        common="$(git rev-parse --path-format=absolute --git-common-dir)" || return 1
+        [ "${admin%/*}" -ef "$common/worktrees" ] && [ ! -L "$admin" ] || return 1
     else
-        perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or exit 1' <&8
+        [ "$admin" -ef /dev/fd/8 ] || return 1
+    fi
+    # Hooks may have passed fd 8 to a background process. Take the lock
+    # on a fresh open description of the same admin directory.
+    exec 9<"$admin" || return 1
+    [ -z "$lane_admin" ] || [ /dev/fd/9 -ef /dev/fd/8 ] || return 1
+    if command -v flock >/dev/null; then
+        flock -n 9
+    else
+        perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or exit 1' <&9
     fi || return 1
 
     # Check the registration again under the same lock as lane commands.
-    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
     [ -f "$tree/.git" ] && [ ! -L "$tree/.git" ] || return 1
     selected="$(git -C "$tree" rev-parse --absolute-git-dir)" || return 1
-    [ "$selected" -ef /dev/fd/8 ] || return 1
-    backlink="$(cat "$lane_admin/gitdir")" || return 1
-    case "$backlink" in /*) ;; *) backlink="$lane_admin/$backlink" ;; esac
+    [ "$selected" -ef /dev/fd/9 ] || return 1
+    backlink="$(cat "$admin/gitdir")" || return 1
+    case "$backlink" in /*) ;; *) backlink="$admin/$backlink" ;; esac
     [ "$backlink" -ef "$tree/.git" ] || return 1
     records="$(git worktree list --porcelain)" || return 1
     [ "$(grep -xcF "worktree $tree" <<<"$records")" = 1 ] || return 1
