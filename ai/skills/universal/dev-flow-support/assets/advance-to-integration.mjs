@@ -5,7 +5,7 @@
 import { readFileSync, existsSync, lstatSync, realpathSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { join, resolve, dirname } from 'node:path'
+import { join, resolve, dirname, basename } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -228,28 +228,38 @@ async function main(o, bind) {
   })
   let gate
   try {
-    const file = join(directory, 'lane-lease.json')
-    const binding = lstatSync(file, { throwIfNoEntry: false })
-    if (binding) {
-      if (!binding.isFile()) throw new Error('invalid run lease')
+    const runLease = join(directory, 'lane-lease.json')
+    const binding = lstatSync(runLease, { throwIfNoEntry: false })
+    // Solo runs can have only a worktree:new --lane marker. It supplies
+    // an expected ID, never the gate environment or proof of a live grant.
+    const admin = git('rev-parse', '--absolute-git-dir')
+    const key = admin === common ? 'main' : 'linked-' + basename(admin)
+    const file = binding ? runLease : join(common, `dev-flow-lease-${key}.json`)
+    const marker = binding ?? lstatSync(file, { throwIfNoEntry: false })
+    if (marker) {
+      if (!marker.isFile()) throw new Error('invalid lane lease')
       const lease = read(file)
-      if (lease.run_id !== pointer.run_id || lease.generation !== pointer.generation) {
+      if (binding && (lease.run_id !== pointer.run_id || lease.generation !== pointer.generation)) {
         throw new Error('invalid lane lease for this run generation')
       }
       // Load only the trusted stage owner's sibling, never a lane copy.
       const launcher = realpathSync(join(support, '../../orchestrate/assets/provision-lane.mjs'))
-      if (launcher.startsWith(root + '/')) throw new Error('cannot load a lane launcher from the feature worktree')
+      const worktree = realpathSync(git('rev-parse', '--show-toplevel'))
+      if (launcher.startsWith(worktree + '/')) throw new Error('cannot load a lane launcher from the feature worktree')
       const { withVerifiedLaneLease } = await import(pathToFileURL(launcher).href)
       gate = withVerifiedLaneLease(root, lease.id, grant => {
         const current = read(pointerPath)
-        if (current.run_id !== lease.run_id || current.generation !== lease.generation) {
+        if (current.run_id !== pointer.run_id || current.generation !== pointer.generation) {
           throw new Error('active run changed before the gate')
         }
         cleanCheckout('before the pre_pr gate')
         return runGate(grant)
       })
     } else gate = runGate()
-  } catch (error) { stop(EXIT.security, `pre_pr gate could not verify lane lease: ${error.message}`) }
+  } catch (error) {
+    if (error instanceof Stop) throw error
+    stop(EXIT.security, `pre_pr gate could not verify lane lease: ${error.message}`)
+  }
   if (gate.error || gate.status !== 0) stop(EXIT.security, `pre_pr gate task ${target} did not pass (${gate.error?.code ?? (gate.status === null ? `signal ${gate.signal}` : `exit ${gate.status}`)})`)
   cleanCheckout('after the pre_pr gate')
 
