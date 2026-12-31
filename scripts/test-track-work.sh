@@ -46,6 +46,8 @@ guide = (skills / "track-work/SKILL.md").read_text().split("### Escaped defects"
 recipe = 'dev-flow-stats.mjs --repo "$repo" --trusted-actor-id "$actor" --record-dir "$runs" --repo-root "$policy_root"'
 if recipe not in guide or ".devflow.toml" not in guide:
     missing.append("retained archive policy checkout")
+if not all(term in guide for term in ("single actor", "repeat `--trusted-actor-id`", "--trusted-actors-file", "mixed-policy")):
+    missing.append("actor scope and mixed-policy coverage")
 if missing:
     raise SystemExit("TEST FAIL: missing escape guidance for " + ", ".join(missing))
 PY_ESCAPE_STARTUP

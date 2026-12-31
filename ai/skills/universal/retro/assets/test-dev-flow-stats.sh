@@ -3021,6 +3021,14 @@ function writeScenario(name, db) {
   versions.tie = [first];
   versions.conflict = [{ ...first, class: "different" }];
   const retry = JSON.parse(readFileSync(path.join("${tmp}", "local-records/run-801-2/run.json")));
+  const unpublished = { ...retry, run_id: "run-801-unpublished", pr: null, pr_bindings: [],
+    evidence_comments: [], evidence_registrations: [],
+    escaped_defects: chain([{ ...defect, at: "2026-09-01T01:00:00Z", finder: "local-only", class: "local-only" }]) };
+  writeFileSync(path.join("${tmp}", "unpublished.json"), JSON.stringify(unpublished));
+  const excluded = { ...unpublished, evidence_comments: [{ ...retry.evidence_comments[0], author_actor_id: 9002,
+    marker: { ...retry.evidence_comments[0].marker, run_id: unpublished.run_id } }] };
+  delete excluded.evidence_registrations;
+  writeFileSync(path.join("${tmp}", "excluded.json"), JSON.stringify({ ...excluded, ...deriveDefaultChains(excluded) }));
   for (const [name, entries] of Object.entries(versions)) {
     writeFileSync(path.join("${tmp}", name + "-retry.json"), JSON.stringify({ ...retry, escaped_defects: chain(entries) }));
   }
@@ -4580,6 +4588,33 @@ out="$("${escape_stats[@]}")"
 grep -Fq 'recurring escape classes: stale-cache=2' <<<"$out" || fail "recurrence missing: $out"
 out="$("${escape_stats[@]}" --since 2026-09-01T00:03:00Z --json)"
 jq -e '.escapes.total == 0' <<<"$out" >/dev/null || fail "escape outside window counted"
+echo "== an unpublished retry warns without replacing verified attribution =="
+unpublished="$archive/run-801-unpublished"
+mkdir "$unpublished"
+cp "$tmp/unpublished.json" "$unpublished/run.json"
+printf '%s\n' '{"version":1,"run_id":"run-801-unpublished","branch":"retry","repo":"o/r"}' >"$unpublished/branch.json"
+out="$("${escape_stats[@]}" --json)"
+jq -e '.cohort_size == 0 and (.escapes | .unverified_retained and .provisional and .recurring_classes == null
+    and .total == 3 and .by_finder == {bot:2,other:1} and .incomplete_issues == [])' <<<"$out" >/dev/null ||
+    fail "unpublished retry distorted coverage: $out"
+out="$("${escape_stats[@]}")"
+grep -Fq 'recurrence unavailable: unverified retained attribution' <<<"$out" || fail "missing coverage warning: $out"
+if grep -Eq 'local-only|recurring escape classes:' <<<"$out"; then fail "unverified result published: $out"; fi
+out="$("${escape_stats[@]}" --as-of 2026-09-01T00:30:00Z --json)"
+jq -e '.escapes.recurring_classes == {"stale-cache":2}' <<<"$out" >/dev/null || fail "future retry changed coverage: $out"
+out="$("${escape_stats[@]}" --since 2026-09-01T02:00:00Z --json)"
+jq -e '.escapes.recurring_classes == {}' <<<"$out" >/dev/null || fail "old retry changed coverage: $out"
+printf '%s\n' '{"version":1,"run_id":"run-801-unpublished","branch":"retry","repo":"other/repo"}' >"$unpublished/branch.json"
+out="$("${escape_stats[@]}" --json)"
+jq -e '.escapes.recurring_classes == {"stale-cache":2}' <<<"$out" >/dev/null || fail "foreign retry changed coverage: $out"
+mv "$unpublished/branch.json" "$tmp/unpublished-branch.json"
+jq 'del(.escaped_defects)' "$tmp/unpublished.json" >"$unpublished/run.json"
+out="$("${escape_stats[@]}" --json)"
+jq -e '.escapes.recurring_classes == {"stale-cache":2}' <<<"$out" >/dev/null || fail "ordinary run changed coverage: $out"
+cp "$tmp/excluded.json" "$unpublished/run.json"
+out="$("${escape_stats[@]}" --json)"
+jq -e '.escapes.recurring_classes == {"stale-cache":2}' <<<"$out" >/dev/null || fail "excluded actor changed coverage: $out"
+mv "$unpublished" "$tmp/unpublished"
 echo "== each unknown observation needs its own binding =="
 failed_cases=()
 for id in run-802-copied loose-retry; do

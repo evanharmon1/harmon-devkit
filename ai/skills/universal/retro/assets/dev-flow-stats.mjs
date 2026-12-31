@@ -3186,7 +3186,8 @@ function archiveOwner(root, id, pr, plans = new Map()) {
 }
 
 // Local records can reveal gaps, never select runs for counting.
-function reconcileRegistrations(repo, options, candidates, destinations, coverage, plans) {
+function reconcileRegistrations(repo, options, candidates, destinations, coverage, plans, cutoff) {
+  const since = options.since ? Date.parse(options.since) : -Infinity;
   let dir;
   try {
     const root = realpathSync(options.recordDir);
@@ -3208,10 +3209,22 @@ function reconcileRegistrations(repo, options, candidates, destinations, coverag
         const chains = verifyRunRecordChains({ evidence_registrations, pr_bindings, outcome_transitions });
         verifyProjections(body, chains);
         const registrations = chains.evidence_registrations.filter(reg => options.trustedActorIds.has(reg.author_actor_id));
-        if (!registrations.length) continue;
+        // An unpublished fix may end before its first registration.
+        // Registrations exclusively outside the trust set remain excluded.
+        const unpublished = !candidate && !evidence_registrations.length && Array.isArray(body.escaped_defects) &&
+          body.escaped_defects.some(entry => {
+            const at = typeof entry?.at === "string" ? Date.parse(entry.at) : NaN;
+            return at >= since && at <= cutoff;
+          });
+        if (!registrations.length && !unpublished) continue;
         const owner = archiveOwner(root, id, body.pr, plans);
         if (owner.repo && owner.repo !== repo.toLowerCase()) {
           if (candidate) candidate.invalid = true;
+          continue;
+        }
+        if (unpublished) {
+          // Never select local data or displace a verified run for this issue.
+          coverage.unverified = true;
           continue;
         }
         const issue = owner.issue ?? (candidate?.issues.size === 1 ? [...candidate.issues][0] : null);
@@ -3316,7 +3329,7 @@ function discoverEscapes(repo, issues, options) {
   }
 
   const archivePlans = new Map();
-  reconcileRegistrations(repo, options, candidates, destinations, coverage, archivePlans);
+  reconcileRegistrations(repo, options, candidates, destinations, coverage, archivePlans, cutoff);
   for (const [requestedRunId, candidate] of candidates) {
     const [number] = candidate.issues;
     let selected;
@@ -3595,12 +3608,13 @@ function summarizeEscapes(coverage, since) {
     for (const entry of escapes) totals.set(entry[field], (totals.get(entry[field]) ?? 0) + 1);
     return Object.fromEntries([...totals].filter(([, n]) => n >= minimum).sort(([a], [b]) => a.localeCompare(b)));
   }
-  const provisional = coverage?.partial || coverage?.unscoped.size > 0;
+  const provisional = coverage?.partial || coverage?.unverified || coverage?.unscoped.size > 0;
   return {
     total: escapes.length, by_stage: counts("missed_stage"), by_finder: counts("finder"),
     recurring_classes: !coverage || provisional ? null : counts("class", 2),
     ...(provisional ? { provisional: true } : {}),
     ...(coverage?.partial ? { incomplete_inventory: true } : {}),
+    ...(coverage?.unverified ? { unverified_retained: true } : {}),
     ...(coverage?.unscoped.size ? { unscoped_prs: [...coverage.unscoped].sort((a, b) => a - b) } : {}),
     incomplete_issues: [...(coverage?.issues ?? [])].sort((a, b) => a - b),
     ...(coverage?.prs.size ? { incomplete_prs: [...coverage.prs].sort((a, b) => a - b) } : {}),
@@ -4504,7 +4518,7 @@ function cliMetrics(args) {
   const coverage = paths.recordDir ? {} : null;
   let metric;
   try {
-    metric = discoverAllRuns(args.repo, { trustedActorIds, asOf: effectiveAsOf, ...paths }, coverage,
+    metric = discoverAllRuns(args.repo, { trustedActorIds, asOf: effectiveAsOf, since, ...paths }, coverage,
       (runs) => computeClosedCohortMetric(args.repo, groupRunsByIssue(runs), { staleAfterDays, asOf: effectiveAsOf, since }));
   } catch (err) {
     console.error(`dev-flow-stats: ${err.message}`);
@@ -4531,8 +4545,11 @@ function cliMetrics(args) {
       console.log(`escapes by missed stage: ${formatCounts(metric.escapes.by_stage)}`);
       console.log(`escapes by finder: ${formatCounts(metric.escapes.by_finder)}`);
       if (metric.escapes.provisional) {
-        const reason = coverage.partial ? "incomplete retained inventory" : `unscoped PRs [${metric.escapes.unscoped_prs}]`;
-        console.log(`escape counts provisional, recurrence unavailable: ${reason}`);
+        const reasons = [];
+        if (coverage.unverified) reasons.push("unverified retained attribution");
+        if (coverage.partial) reasons.push("incomplete retained inventory");
+        if (coverage.unscoped.size) reasons.push(`unscoped PRs [${metric.escapes.unscoped_prs}]`);
+        console.log(`escape counts provisional, recurrence unavailable: ${reasons.join(", ")}`);
       } else console.log(`recurring escape classes: ${coverage ? formatCounts(metric.escapes.recurring_classes) : "unavailable"}`);
     }
     console.log(`post-ready human fixes: ${metric.post_ready_fix_count}`);
