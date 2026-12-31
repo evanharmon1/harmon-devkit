@@ -452,6 +452,21 @@ DEVFLOW_GATE_DIR="$gates" expect 0 run verify --wait-max 0
 status_json | jq -e '.machine.keep_free == 0.25' >/dev/null || fail "simulation read HOME"
 pass "simulated gates ignore the caller's memory reservation"
 
+# A skills swap can remove the entry path after Node has loaded its source.
+# A static dependency moves only this disposable copy before its body runs.
+mkdir "$tmp/swap"
+ln -s "$asset_dir/lib" "$tmp/swap/lib"
+ln -s "$asset_dir/devflow-policy.mjs" "$tmp/swap/devflow-policy.mjs"
+cp "$runner" "$tmp/swap/gate-runner.mjs"
+echo "import './move.mjs'" >>"$tmp/swap/gate-runner.mjs"
+echo 'import { renameSync } from "node:fs"; renameSync(process.argv[1], process.argv[1] + ".old")' >"$tmp/swap/move.mjs"
+bounded "$tmp/out" "$tmp/err" in_work node "$tmp/swap/gate-runner.mjs" status --json
+[ -s "$tmp/out" ] && [ -f "$tmp/swap/gate-runner.mjs.old" ] || fail "runner silently skipped CLI after a skills swap"
+ln -s "$runner" "$tmp/linked-runner.mjs"
+bounded "$tmp/out" "$tmp/err" in_work node "$tmp/linked-runner.mjs" status --json
+[ -s "$tmp/out" ] || fail "runner skipped a symlinked CLI"
+pass "the loaded runner remains the entry point across a skills swap or a symlink"
+
 fresh
 settings="$machine_root/.config/dev-flow/machine.toml"
 mkdir -p "$(dirname "$settings")"

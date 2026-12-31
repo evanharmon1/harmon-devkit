@@ -2158,18 +2158,23 @@ function recordMutation(command, args, { check = false } = {}) {
   const runId = requireId('run-id', args['run-id'])
   const atExplicit = args.at !== undefined
   args.at = resolveAt(args.at)
+  const canonical = join(root, 'runs', runId, 'run.json')
   assertRunOwner(root, slate, runId)
   if (check) {
     checkSlateLock({ root, slate, session, ownerToken: args['owner-token'], milestone: args.milestone, issues: args.issues })
     assertRunCanBindToSlate(root, slate, runId)
   } else {
     acquireSlateLock({ root, slate, session, ownerToken: args['owner-token'], milestone: args.milestone, issues: args.issues })
-    bindRunToSlate(root, slate, runId)
+    if (command === 'escaped-defect') {
+      // Attribution must never claim a planned lane before lane-init.
+      if (readRegularRunOwner(root, runId) !== slate || !lstatSync(canonical, { throwIfNoEntry: false })?.isFile()) {
+        throw new Refusal('escaped-defect requires an existing owned run')
+      }
+    } else bindRunToSlate(root, slate, runId)
   }
   if (command !== 'transition' && ADVANCE_FLAGS.some((name) => args[name] !== undefined)) {
     throw new UsageError('--from-stage, --record-digest and --generation apply only to transition')
   }
-  const canonical = join(root, 'runs', runId, 'run.json')
   // A lock a mutator takes (the active pointer's) is held through publication
   // and released before the run.json mutex, the reverse of the order taken.
   const held = []

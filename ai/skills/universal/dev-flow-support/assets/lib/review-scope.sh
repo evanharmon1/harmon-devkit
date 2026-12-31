@@ -1453,10 +1453,11 @@ try {
       throw new Refusal('invalid or missing stage epoch')
     }
   }
-  // A legacy first-round primary has no prior evidence to disclose.
+  // The writer needs the run policy even for a bound first-round primary.
+  // Only an unbound first-round primary can proceed without it.
   const policyPath = join(dir, 'policy.json')
   const policyBytes = existsSync(policyPath) ? readFileSync(policyPath) : null
-  if (!policyBytes && (round > 1 || finder !== slot)) throw new Refusal('missing run policy')
+  if (!policyBytes && (branchBytes !== null || round > 1 || finder !== slot)) throw new Refusal('missing run policy')
   const policy = policyBytes && JSON.parse(policyBytes)
   if (policy && Object.hasOwn(policy, 'run_id') && policy.run_id !== runId) {
     throw new Refusal('run policy belongs to a different run')

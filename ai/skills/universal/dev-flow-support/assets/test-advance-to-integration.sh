@@ -37,6 +37,11 @@ if [ "$1" = security ] && [ -n "\${STUB_LEASE:-}" ]; then
     printf '%s %s %s\\n' "$DEVFLOW_PORT_START" "$DEVFLOW_PORT_END" "$DEVFLOW_SANDBOX" >"$STUB_LEASE"
     perl -MFcntl=:flock -e 'open(my $d, "<", shift) or die; exit(flock($d, LOCK_EX | LOCK_NB) ? 1 : 0)' "$(git rev-parse --absolute-git-dir)" &&
         echo locked >>"$STUB_LEASE"
+    if [ "$STUB_SECURITY" = descendant ]; then
+        (echo child-started; echo child-stderr >&2; sleep 2; echo survived >"$STUB_LEASE.late") &
+        wait
+        exit 0
+    fi
 fi
 case "$1" in security) mode="\${STUB_SECURITY:-0}" ;; guard:closing-keywords) mode="\${STUB_GUARD:-0}"; [ -n "\${PR_BODY:-}" ] || exit 7 ;; *) mode=missing ;; esac
 case "$mode" in missing) echo "task: Task \\"$1\\" does not exist" >&2; exit 200 ;; sleep) sleep 30 ;; kill) kill -9 $$ ;; commit) git commit -q --allow-empty -m gate ;; *) exit "$mode" ;; esac
@@ -374,10 +379,20 @@ exec task "${read(join(lane.dir, 'policy.json')).gates.pre_pr}"
   expect(advance(), 3, 'terminal-blocker', 'leased task fails')
   assert.equal(readFileSync(trace, 'utf8'), [environment.DEVFLOW_PORT_START, environment.DEVFLOW_PORT_END,
     environment.DEVFLOW_SANDBOX].join(' ') + '\nlocked\n')
-  const timeout = advance('sleep')
+  resetStubs()
+  const beforeTimeout = lane.record()
+  // The child inherits the captured streams, so a survivor writes its
+  // sentinel before spawnSync can see EOF. No timing guess or PID probe.
+  const timeout = advance('descendant')
   expect(timeout, 3, 'terminal-blocker', 'leased task timeout')
   assert.match(timeout.stderr, /ETIMEDOUT/)
-  assert.ok(!calls().includes('gh '))
+  assert.match(timeout.stderr, /child-started/)
+  assert.match(timeout.stderr, /child-stderr/)
+  expect(advance(), 3, 'terminal-blocker', 'immediate leased retry')
+  assert.equal(calls(), 'task security\ntask security\n')
+  assert.match(readFileSync(trace, 'utf8'), /locked\n$/)
+  assert.deepEqual(lane.record(), beforeTimeout)
+  assert.ok(!existsSync(trace + '.late'), 'timed-out gate child survived the task')
   for (const change of [{ generation: 2 }, { run_id: 'other' }, { id: undefined }, { id: '00000000-0000-4000-8000-000000000000' }]) {
     resetStubs()
     put(binding, { ...lease, ...change })

@@ -33,7 +33,7 @@
 //   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot it runs in,
 //                            or `none`. A runner started inside does not wait.
 //   DEVFLOW_GATE_PROBE_ROOT  Tests only: root for /proc, /sys and .config/dev-flow.
-import { accessSync, closeSync, constants as fsConstants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, homedir } from "node:os";
@@ -870,7 +870,17 @@ async function main() {
   else throw new Refusal(USAGE);
 }
 
-if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+// A skills swap can remove the entry path after Node loads this module.
+// Older Node releases supply an absolute script argument. Compare it before
+// resolving symlinks, and fail visibly if the link can no longer be resolved.
+function legacyMain() {
+  const entry = process.argv[1];
+  if (!entry || !isAbsolute(entry)) return false;
+  const loaded = fileURLToPath(import.meta.url);
+  return entry === loaded || realpathSync(entry) === loaded;
+}
+
+if (import.meta.main ?? legacyMain()) {
   try {
     await main();
   } catch (e) {
