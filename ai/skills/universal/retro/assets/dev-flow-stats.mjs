@@ -2097,7 +2097,7 @@ function recordedRigorLevel(runDir) {
   }
   const level = projection?.rigor?.level;
   const source = projection?.rigor?.source;
-  if (typeof level !== "string" || level.length === 0 || typeof source !== "string" || source.length === 0) {
+  if (typeof level !== "string" || level.length === 0 || level.includes("\0") || typeof source !== "string" || source.length === 0) {
     throw new EvidenceError(
       `${policyFile} exists but its "rigor.level"/"rigor.source" is missing or malformed (ai/schemas/README.md requires both whenever policy.json exists)`,
     );
@@ -2329,7 +2329,14 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
         }
         canonicalRun[field] = canonicalRun[field].map(({ seq: _seq, digest: _digest, prev_digest: _previous, ...entry }) => entry);
       }
-      writeFileSync(canonicalRunFile, `${JSON.stringify(canonicalRun, null, 2)}\n`);
+      let serialized;
+      try {
+        serialized = JSON.stringify(canonicalRun);
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        throw new EvidenceError(`${runFile} exceeds JSON serialization limits`);
+      }
+      writeFileSync(canonicalRunFile, serialized);
       const runValidationArgs = ["run", canonicalRunFile];
       // --receipts now requires the bound file to carry a receipts array
       // (harmon-devkit#1000): bind strictly only when this record actually has
@@ -3090,25 +3097,22 @@ function discoverAllRuns(repo, options, coverage = null, summarize = (runs) => r
   return result;
 }
 
-// Local bindings can exclude a stale result, never authenticate one. On
-// gaps only, inspect direct children once. Bound both directory work and
-// total JSON input. A partial scan cannot establish complete coverage.
-function scopeUnavailablePrs(recordDir, unavailable, candidates, coverage) {
-  if (!unavailable.size) return unavailable;
-  const unresolved = new Set(unavailable);
+// Inventory registrations, never attribution values. Only a complete scan
+// may exclude issues. A truncated prefix depends on directory order.
+function retainedRegistrations(options, candidates, destinations, cutoff) {
+  const registrations = [];
   let bytes = MAX_SYNC_BUFFER_BYTES;
   let remaining = 1024;
   let dir;
   try {
-    const root = realpathSync(recordDir);
+    const root = realpathSync(options.recordDir);
     dir = opendirSync(root);
     for (let entry; (entry = dir.readSync());) {
-      if (--remaining < 0) return unavailable;
+      if (--remaining < 0) return null;
       if (!entry.isDirectory()) continue;
       const id = entry.name;
-      const issue = issueNumberFromRunId(id);
       const observed = candidates.get(id)?.issues;
-      if (issue === null && !observed?.size) continue;
+      const issue = issueNumberFromRunId(id) ?? (observed?.size === 1 ? [...observed][0] : null);
       const file = path.join(root, id, "run.json");
       if (!existsSync(file)) continue;
       try {
@@ -3116,54 +3120,104 @@ function scopeUnavailablePrs(recordDir, unavailable, candidates, coverage) {
         const info = statSync(source);
         if (!info.isFile()) continue;
         bytes -= info.size;
-        if (bytes < 0) return unavailable;
+        if (bytes < 0) return null;
         const body = readJsonFile(source);
-        if (body?.run_id !== id || !unavailable.has(body.pr?.number)) continue;
-        if (issue !== null) coverage.issues.add(issue);
-        for (const number of observed ?? []) coverage.issues.add(number);
-        unresolved.delete(body.pr.number);
+        if (body?.run_id !== id || !Array.isArray(body.evidence_registrations)) continue;
+        const pr = body.pr?.number;
+        if (!destinations.has(pr) && !destinations.has(issue)) continue;
+        // A flat PR number is not a binding. Require matching chained
+        // projections and a trusted registration at that destination.
+        const { evidence_registrations, pr_bindings, outcome_transitions } = body;
+        const chains = verifyRunRecordChains({ evidence_registrations, pr_bindings, outcome_transitions });
+        verifyProjections(body, chains);
+        for (const reg of chains.evidence_registrations) {
+          const dest = reg.marker?.destination;
+          const number = dest === "pr" ? pr : issue;
+          if (!destinations.has(number) || destinations.get(number).dest !== dest ||
+              reg.marker.run_id !== id || !options.trustedActorIds.has(reg.author_actor_id) ||
+              typeof reg.registered_at !== "string" || !(Date.parse(reg.registered_at) <= cutoff)) continue;
+          registrations.push({ number, issue, id, comment: reg.id });
+        }
       } catch (error) {
-        if (!(error instanceof EvidenceError || error.syscall)) throw error;
+        if (!(error instanceof EvidenceError || error instanceof RangeError || error.syscall)) throw error;
       }
     }
-    return unresolved;
+    return registrations;
   } catch (error) {
     if (!error.syscall) throw error;
-    return unavailable;
+    return null;
   } finally {
     dir?.closeSync();
+  }
+}
+
+// Reconcile in both directions. An absent registration target and an
+// unidentified observation are gaps. Neither can create a candidate.
+function reconcileDestinations(options, candidates, destinations, cutoff, coverage) {
+  const inventory = retainedRegistrations(options, candidates, destinations, cutoff);
+  coverage.unscoped = new Set();
+  coverage.partial = inventory === null;
+  for (const { number, issue, id, comment } of inventory ?? []) {
+    const target = destinations.get(number);
+    const seen = target.comments.get(comment);
+    if (seen === null) continue; // GitHub creation time is after the cutoff.
+    if (issue !== null) target.issues.add(issue);
+    if (seen !== id) target.gap = true;
+  }
+  for (const [number, target] of destinations) {
+    if (!target.gap) continue;
+    if (target.dest === "issue") {
+      coverage.issues.add(number);
+      continue;
+    }
+    coverage.prs.add(number);
+    for (const issue of target.issues) coverage.issues.add(issue);
+    if (target.issues.size !== 1) coverage.unscoped.add(number);
   }
 }
 
 function discoverEscapes(repo, issues, options, coverage) {
   const candidates = new Map();
   const issueNumbers = new Set();
-  const unavailable = new Set();
+  const destinations = new Map();
   const cutoff = options.asOf ? Date.parse(options.asOf) : Infinity;
   for (const { number, pull_request } of issues) {
     const dest = pull_request ? "pr" : "issue";
     if (!pull_request) issueNumbers.add(number);
+    const target = { dest, comments: new Map(), issues: new Set(), gap: false };
+    destinations.set(number, target);
     let comments;
     try {
       comments = options.commentsFor(number);
     } catch (error) {
       if (!(error instanceof GhError)) throw error;
-      unavailable.add(number);
+      target.gap = true;
       continue;
     }
     for (const comment of comments) {
-      if (!options.trustedActorIds.has(commentActorId(comment)) || Date.parse(comment.created_at) > cutoff) continue;
+      if (Date.parse(comment.created_at) > cutoff) {
+        target.comments.set(String(comment.id), null);
+        continue;
+      }
+      if (!options.trustedActorIds.has(commentActorId(comment))) continue;
       // The comment existed then, but its current text cannot identify its
       // historical run. Scope uncertainty by the actual destination only.
       if (!isCommentVisibleAsOf(comment, cutoff)) {
-        (pull_request ? unavailable : coverage.issues).add(number);
+        target.gap = true;
         continue;
       }
       const marker = parseEvidenceSummaryMarker(comment.body);
-      if (!marker && !EVIDENCE_SUMMARY_PREFIX_RE.test(comment.body)) continue;
+      if (!marker && !EVIDENCE_SUMMARY_PREFIX_RE.test(comment.body)) {
+        // A first-line legacy segment can satisfy a mixed registration,
+        // but cannot select a run or mask a malformed current marker.
+        const legacy = parseMarker((comment.body || "").split(/\r?\n/, 1)[0]);
+        if (legacy?.kind === "evidence" && legacy.dest === dest) target.comments.set(String(comment.id), legacy.runId);
+        continue;
+      }
       const id = marker?.runId ?? malformedEvidenceSummaryRunId(comment.body);
       const invalid = marker?.dest !== dest;
-      if (invalid) (pull_request ? coverage.prs : coverage.issues).add(number);
+      if (invalid) target.gap = true;
+      else target.comments.set(String(comment.id), id);
       if (!id) continue;
       if (!candidates.has(id)) candidates.set(id, { issues: new Set(), prs: new Set(), invalid: false });
       const candidate = candidates.get(id);
@@ -3174,13 +3228,15 @@ function discoverEscapes(repo, issues, options, coverage) {
     }
   }
 
-  for (const pr of unavailable) coverage.prs.add(pr);
-  coverage.unscoped = scopeUnavailablePrs(options.recordDir, unavailable, candidates, coverage);
   for (const [requestedRunId, candidate] of candidates) {
     const [number] = candidate.issues;
+    // A visible issue binding also scopes a missing local record.
+    for (const pr of candidate.prs) {
+      for (const issue of candidate.issues) destinations.get(pr).issues.add(issue);
+    }
     if (candidate.invalid || candidate.issues.size !== 1 || !issueNumbers.has(number)) {
       for (const issue of candidate.issues) coverage.issues.add(issue);
-      for (const pr of candidate.prs) coverage.prs.add(pr);
+      for (const pr of candidate.prs) destinations.get(pr).gap = true;
       continue;
     }
     let selected;
@@ -3191,13 +3247,14 @@ function discoverEscapes(repo, issues, options, coverage) {
     }
     for (const pr of candidate.prs) {
       if (selected?.record?.body.pr?.number !== pr) {
-        coverage.prs.add(pr);
+        destinations.get(pr).gap = true;
         coverage.issues.add(number);
       }
     }
     if (selected?.status !== "ok") coverage.issues.add(number);
     else if (selected.state.escape) coverage.runs.push({ issueNumber: number, entry: selected.state.escape });
   }
+  reconcileDestinations(options, candidates, destinations, cutoff, coverage);
 }
 
 function discoverRunsForId(repo, runId, options) {
@@ -3446,9 +3503,12 @@ function summarizeEscapes(coverage, since) {
     for (const entry of escapes) totals.set(entry[field], (totals.get(entry[field]) ?? 0) + 1);
     return Object.fromEntries([...totals].filter(([, n]) => n >= minimum).sort(([a], [b]) => a.localeCompare(b)));
   }
+  const provisional = coverage?.partial || coverage?.unscoped.size > 0;
   return {
     total: escapes.length, by_stage: counts("missed_stage"), by_finder: counts("finder"),
-    recurring_classes: coverage?.unscoped.size ? null : counts("class", 2),
+    recurring_classes: provisional ? null : counts("class", 2),
+    ...(provisional ? { provisional: true } : {}),
+    ...(coverage?.partial ? { incomplete_inventory: true } : {}),
     ...(coverage?.unscoped.size ? { unscoped_prs: [...coverage.unscoped].sort((a, b) => a - b) } : {}),
     incomplete_issues: [...(coverage?.issues ?? [])].sort((a, b) => a - b),
     ...(coverage?.prs.size ? { incomplete_prs: [...coverage.prs].sort((a, b) => a - b) } : {}),
@@ -4375,8 +4435,9 @@ function cliMetrics(args) {
     console.log(`recorded escapes: ${metric.escapes.total}`);
     console.log(`escapes by missed stage: ${formatCounts(metric.escapes.by_stage)}`);
     console.log(`escapes by finder: ${formatCounts(metric.escapes.by_finder)}`);
-    if (metric.escapes.unscoped_prs) {
-      console.log(`escape counts provisional, recurrence unavailable for unscoped PRs [${metric.escapes.unscoped_prs}]`);
+    if (metric.escapes.provisional) {
+      const reason = coverage.partial ? "incomplete retained inventory" : `unscoped PRs [${metric.escapes.unscoped_prs}]`;
+      console.log(`escape counts provisional, recurrence unavailable: ${reason}`);
     } else console.log(`recurring escape classes: ${formatCounts(metric.escapes.recurring_classes)}`);
     console.log(`post-ready human fixes: ${metric.post_ready_fix_count}`);
     // shepherd round 3, Codex-confirmed (P2): computeClosedCohortMetric
