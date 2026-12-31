@@ -3286,6 +3286,13 @@ function receiptedPassNames(record) {
   return (record.receipts ?? []).filter((receipt) => receipt.kind === 'pass').map((receipt) => receipt.file)
 }
 
+// The envelope runners check the same round admission evidence as receipt.
+export { adjudicatedRounds, resolvedSlots, stageInvocations }
+
+export function receiptDigest(bytes) {
+  return 'sha256:' + createHash('sha256').update(bytes).digest('hex')
+}
+
 function adjudicatedRounds(runDir, stage) {
   const directory = join(runDir, 'adjudications')
   if (!existsSync(directory)) return []
@@ -3911,8 +3918,12 @@ const SIDE_EFFECTS = {
       throw new Refusal(`pass ${JSON.stringify(name)} is not admissible: its stage, round and slot do not form a safe file name`)
     }
     const canonical = join(runDir, 'passes', `${name}.json`)
-    const receipted = receiptedPassNames(record).includes(name)
-    if (receipted && existsSync(canonical) && readFileSync(canonical).equals(bytes)) return null
+    const receipted = (record.receipts ?? []).find(r => r.kind === 'pass' && r.file === name)
+    const digest = integrator ? undefined : receiptDigest(bytes)
+    // A replay of a legacy receipt stays a no-op. Never attest old bytes
+    // retroactively, or accept a replacement just because it is canonical.
+    if (receipted && (receipted.digest === undefined || receipted.digest === digest) &&
+        existsSync(canonical) && readFileSync(canonical).equals(bytes)) return null
     // No new evidence enters a stage a directive ended, or a cancelled run
     // (harmon-devkit#1008): the directive was recorded only after every
     // receipted round of that stage was adjudicated, so nothing is lost.
@@ -3961,7 +3972,7 @@ const SIDE_EFFECTS = {
     )
     if (failure !== null) throw new Refusal(`pass ${args.pass} failed receipt validation; nothing was published:\n${failure}`)
     if (!orphan) publishExclusive(canonical, bytes, 'pass')
-    record.receipts = [...(record.receipts ?? []), { kind: 'pass', file: name }]
+    record.receipts = [...(record.receipts ?? []), { kind: 'pass', file: name, ...(integrator ? {} : { digest }) }]
     return { write: true, summary: `pass receipt ${name}` }
   },
   adjudicate(record, args, { runDir, canonical: runPath }) {

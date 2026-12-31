@@ -138,8 +138,7 @@ usage() {
 . "$script_dir/lib/review-scope.sh"
 # This runner ships beside its validator and schemas, even in a synced checkout.
 review_envelope_support_dir() {
-    [ -f "$script_dir/validate-result-schemas.mjs" ] &&
-        [ -f "$script_dir/schemas/result.challenger.schema.json" ] && printf '%s\n' "$script_dir"
+    review_envelope_package_present "$script_dir" && printf '%s\n' "$script_dir"
 }
 
 MODE="${1:-}"
