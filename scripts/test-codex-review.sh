@@ -2489,11 +2489,11 @@ jq -e '.outcome == "abandoned"' "$record/run.json" >/dev/null || fail "fixture d
 [ "$rc" -eq 1 ] && [ ! -s "$env_root/out" ] || fail "a run closed during validation still published"
 assert_nothing_published "closure during validation"
 
-echo "==> envelope: a valid challenge pass is bound, validated and published once"
+echo "==> envelope: a valid challenge pass is published despite an inherited schema override"
 reset_record
 run_json_before="$(cat "${record}/run.json")"
 payload "${env_root}/p.json" challenge 1 codex-adversarial
-out="$(STUB_PAYLOAD="${env_root}/p.json" STUB_LOG="${env_root}/stub.log" STUB_PROMPT="${env_root}/prompt" \
+out="$(RESULT_SCHEMAS_DIR="$env_root/missing-schemas" STUB_PAYLOAD="${env_root}/p.json" STUB_LOG="${env_root}/stub.log" STUB_PROMPT="${env_root}/prompt" \
     envelope_run challenge 2>"${env_root}/err")" || fail "valid envelope run failed: $(cat "${env_root}/err")"
 pass_file="${record}/passes/challenge-r1-codex-adversarial.json"
 [ "$out" = "$pass_file" ] || fail "stdout is not exactly the published path: $out"
@@ -2571,11 +2571,17 @@ grep -Fq "WARNING: could not publish advisory effort metadata $effort_file" "${e
 [ "$(find "${record}/passes" -type f | wc -l)" -eq 1 ] || fail "metadata collision left pass temporaries"
 [ "$(find "${record}/finder-effort" -type f | wc -l)" -eq 1 ] || fail "metadata collision left effort temporaries"
 
-echo "==> envelope: null optionals in an answer are normalized away, then validated"
+echo "==> envelope: the Codex prompt and null normalization use the captured payload schema"
 reset_record
+payload_schema="$ewd/ai/skills/universal/dev-flow-support/assets/schemas/result.challenger.schema.json"
+cp "$payload_schema" "$env_root/base-schema.json"
+jq '.title = "DIRTY CODEX SCHEMA" | .required += ["substitutes_for"]' "$env_root/base-schema.json" >"$payload_schema"
 payload "${env_root}/p.json" challenge 1 codex-adversarial '.substitutes_for = null'
-out="$(STUB_PAYLOAD="${env_root}/p.json" envelope_run challenge 2>"${env_root}/err")" ||
+out="$(STUB_PROMPT="$env_root/schema-prompt" STUB_PAYLOAD="${env_root}/p.json" envelope_run challenge 2>"${env_root}/err")" ||
     fail "a payload with null optionals was refused: $(cat "${env_root}/err")"
+cp "$env_root/base-schema.json" "$payload_schema"
+grep -Fq "$(jq -r .title "$env_root/base-schema.json")" "$env_root/schema-prompt" && ! grep -Fq 'DIRTY CODEX SCHEMA' "$env_root/schema-prompt" ||
+    fail "the Codex prompt did not use the captured schema"
 jq -e '.payload | has("substitutes_for") | not' "$out" >/dev/null || fail "a null optional survived normalization"
 node "${repo}/ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs" envelope "$out" \
     --run-id run-941 --initiated-by human --known-ids <(echo '[]') --receipt >/dev/null ||
@@ -2794,9 +2800,7 @@ STUB_PAYLOAD="${env_root}/p.json" envelope_run challenge >/dev/null 2>"${env_roo
     fail "a receipted-but-missing pass did not fail closed (rc $rc): $(cat "${env_root}/err")"
 assert_nothing_published "receipted-but-missing pass"
 
-echo "==> envelope: only RECEIPTED passes reserve finding ids; an orphan does not"
-# One finder filling two slots of a round (its own, and another primary's as
-# a fallback) is the one way two passes can mint the same finding id.
+echo "==> envelope: an orphan does not reserve its finder, a receipt prevents reuse before dispatch"
 reset_record
 payload "${env_root}/p.json" challenge 1 codex-adversarial
 STUB_PAYLOAD="${env_root}/p.json" envelope_run challenge >/dev/null 2>&1 || fail "own-slot publication failed"
@@ -2804,13 +2808,16 @@ payload "${env_root}/sub.json" challenge 1 codex-adversarial '.slot = "copilot-a
 sub_pass="${record}/passes/challenge-r1-copilot-adversarial.json"
 echo '{"stages":{"challenge":{"finders":["copilot-adversarial"],"finder_fallbacks":["codex-adversarial"]}}}' >"$record/policy.json"
 ENV_SLOT=copilot-adversarial STUB_PAYLOAD="${env_root}/sub.json" envelope_run challenge >/dev/null 2>"${env_root}/err" ||
-    fail "an orphan's ids were treated as reserved: $(cat "${env_root}/err")"
+    fail "an orphan prevented finder reuse: $(cat "${env_root}/err")"
 jq -e '.payload.substitutes_for == "copilot-adversarial"' "$sub_pass" >/dev/null || fail "fallback pass lost substitutes_for"
 rm -f "$sub_pass"
 receipt_pass "$pass_file"
 rc=0
-ENV_SLOT=copilot-adversarial STUB_PAYLOAD="${env_root}/sub.json" envelope_run challenge >/dev/null 2>"${env_root}/err" || rc=$?
-[ "$rc" -eq 1 ] && [ ! -e "$sub_pass" ] || fail "a receipted pass's finding id was reusable (rc $rc)"
+ENV_SLOT=copilot-adversarial STUB_PROMPT="$env_root/reused-finder" STUB_PAYLOAD="${env_root}/sub.json" \
+    envelope_run challenge >"$env_root/out" 2>"$env_root/err" || rc=$?
+[ "$rc" -eq 1 ] && [ ! -e "$env_root/reused-finder" ] && [ ! -s "$env_root/out" ] && [ ! -e "$sub_pass" ] &&
+    grep -Fq 'inconsistent current round, finder or reviewed head' "$env_root/err" ||
+    fail "a receipted finder was not refused before dispatch (rc $rc): $(cat "$env_root/err")"
 
 echo "==> envelope: a runner-published pass flows through receipt, verification, adjudication and exit"
 # The envelope-mode MECHANISM end to end, with a stub standing in for a
@@ -2956,7 +2963,7 @@ wait "$orig_pid" || rc=$?
     [ ! -e "$record/passes/challenge-r3-codex-adversarial.json" ] || fail "digest-valid evidence change went undetected: $(cat "$env_root/err")"
 cp "$env_root/first.json" "$pass_file"
 
-echo "==> envelope: review receives only its own stage's findings, even on the same head"
+echo "==> envelope: the review prompt excludes challenge findings but publication reserves their IDs"
 # A pre-migration challenge pass can use the reviewer schema. It must
 # still validate by its role and remain excluded from the review prompt.
 jq '.role = "reviewer" | del(.payload.attack_scenarios)' "$env_root/first.json" >"$pass_file"
@@ -2964,10 +2971,22 @@ jq --arg digest "$(pass_digest "$pass_file")" '.receipts[1].digest = $digest |
     .receipts += [{kind:"transition",stage:"review"}]
     | .stage_transitions += [{stage:"review"}]' "$env_root/after-second.json" >"$record/run.json"
 payload "$env_root/review.json" review 1 codex-verification
-STUB_PROMPT="$env_root/prompt" STUB_PAYLOAD="$env_root/review.json" envelope_run review >"$env_root/out" 2>"$env_root/err" ||
+# IDs also encode the finder. Observe the real answer validator's input
+# because a fabricated collision would fail that independent check too.
+cat >"$env_root/observe-ids.mjs" <<'NODE'
+import { copyFileSync } from 'node:fs'
+if (process.argv[1]?.endsWith('/validate-result-schemas.mjs') && process.argv[2] === 'envelope' &&
+    process.argv[3]?.includes('/passes/.envelope.') && process.argv.includes('--known-ids')) {
+  copyFileSync(process.argv[process.argv.indexOf('--known-ids') + 1], process.env.STUB_IDS)
+}
+NODE
+NODE_OPTIONS="--import=$env_root/observe-ids.mjs" STUB_IDS="$env_root/review-ids" \
+    STUB_PROMPT="$env_root/review-prompt" STUB_PAYLOAD="$env_root/review.json" envelope_run review >"$env_root/out" 2>"$env_root/err" ||
     fail "review after challenge refused: $(cat "$env_root/err")"
-[ "$(awk '/^----- BEGIN PRIOR FINDINGS / {getline; print}' "$env_root/prompt")" = '[]' ] ||
+[ "$(awk '/^----- BEGIN PRIOR FINDINGS / {getline; print}' "$env_root/review-prompt")" = '[]' ] ||
     fail "challenge evidence leaked into review"
+jq -e 'sort == ["challenge-r1-codex-adversarial-1","challenge-r2-codex-adversarial-1"]' "$env_root/review-ids" >/dev/null ||
+    fail "the review answer validator did not receive both receipted challenge IDs"
 review_pass="$(cat "$env_root/out")"
 receipt_pass "$review_pass"
 adjudicate_pass "$review_pass" "$record/adjudications/review-r1.json"

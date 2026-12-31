@@ -964,7 +964,7 @@ review_envelope_support_dir() {
 # review_envelope_prepare MODE FINDER_SLUG HARNESS — validate every
 # envelope input before any model call, and set the derived values the later
 # steps use: envelope_role, envelope_initiated_by, envelope_substitutes_for,
-# envelope_support_dir, envelope_payload_schema, envelope_pass_path.
+# envelope_support_dir, envelope_pass_path.
 # Usage errors exit 2; a binding that is well-formed but false (HEAD moved,
 # run.json names another run) exits 1.
 review_envelope_prepare() {
@@ -1072,7 +1072,6 @@ review_envelope_prepare() {
     envelope_finder="$finder_slug"
     envelope_role=challenger
     [ "$mode" = review ] && envelope_role=reviewer
-    envelope_payload_schema="$envelope_support_dir/schemas/result.${envelope_role}.schema.json"
     envelope_pass_path="$envelope_record_dir/passes/${mode}-r${envelope_round}-${envelope_slot}.json"
     # Refused up front as well as at publication: a slot already published is
     # not worth a model call. Publication re-checks atomically, which is the
@@ -1214,6 +1213,12 @@ review_envelope_context() {
         )" || exit "$?"
     fi
     envelope_prior="$(review_envelope_history "$3")" || exit "$?"
+    # Use the same merge-base blob for the prompt and normalization, even
+    # when the selected package has uncommitted changes.
+    local support_path
+    support_path="${envelope_support_dir#"$(pwd -P)"/}"
+    envelope_payload_schema="$(finder_agent_file "$envelope_merge_base" \
+        "$support_path/schemas/result.${envelope_role}.schema.json" 4194304)" || exit 2
     envelope_data_token="$(node -p 'require("node:crypto").randomUUID()')" || exit 1
     manifest="$(review_envelope_data MANIFEST "$manifest")"
 }
@@ -1245,7 +1250,7 @@ $(review_envelope_data "PRIOR FINDINGS" "${envelope_prior#* }")
 
 The result.${envelope_role} JSON Schema:
 
-$(cat "$envelope_payload_schema")
+$envelope_payload_schema
 INSTRUCTIONS
 }
 
@@ -1270,7 +1275,7 @@ review_envelope_publish() {
         echo "finder output is not exactly one JSON object; no pass published" >&2
         exit 1
     }
-    review_envelope_normalize "$envelope_payload_schema" <(printf '%s\n' "$answer") >"$tmp_payload" || {
+    review_envelope_normalize <(printf '%s\n' "$envelope_payload_schema") <(printf '%s\n' "$answer") >"$tmp_payload" || {
         echo "could not normalize the finder payload; no pass published" >&2
         exit 1
     }
@@ -1368,6 +1373,9 @@ try {
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, git('cat-file', 'blob', match[1]), { flag: 'wx' })
   }
+  // Pin the schema directory before loading any module. The receipt and
+  // adjudication validators inherit it, as does the final answer check.
+  process.env.RESULT_SCHEMAS_DIR = join(support, 'schemas')
   // Older pins can have every filename but lack an export or dependency.
   const { validateReceipts, validateAdjudicationSchema, assembleLogicalRounds, isAncestorOrEqual, confidenceFinderPlan } = await load('dev-flow-exit.mjs')
   const { epochBoundary, epochErrors, replayDirectives, offRouteDirective, nextConfidenceRound, exhaustedRounds } = await load('lib/directives.mjs')
