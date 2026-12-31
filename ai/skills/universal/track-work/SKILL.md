@@ -852,12 +852,17 @@ node "$support/run-record.mjs" escaped-defect --slate "$slate" --session "$sessi
 ```
 
 Attribution known before kickoff is metadata. Record any actual human
-intervention separately as usual. Repeating the same attribution is safe.
-A correction appends a later entry to `escaped_defects`, preserving history.
+intervention separately as usual. An immediate retry of the latest value
+adds nothing. A correction must have a later timestamp and appends to
+`escaped_defects`. The writer defaults to UTC with millisecond precision.
+For a retry that may arrive after another correction, supply the original
+UTC timestamp with `--at` on both attempts. A stale correction is refused.
+Without that timestamp, replaying an older value records a new correction.
 
 Use `dev-flow-stats.mjs --repo "$repo" --trusted-actor-id "$actor" --record-dir "$runs"`
 with the parent of the retained run directories. Retro counts the latest
-attribution per fix issue within the reporting window. For each recurring
+attribution per fix issue within the reporting window. Conflicting values
+at the latest timestamp make that issue incomplete. For each recurring
 class, search for an existing deterministic check issue and follow §3 to
 file or update it with examples and a regression test proposal.
 

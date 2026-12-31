@@ -24,7 +24,10 @@
       "missed_stage": "bot",
       "finder": "bot",
       "at": "2026-08-29T09:00:00Z",
-      "class": "stale-cache"
+      "class": "stale-cache",
+      "prev_digest": "genesis",
+      "digest": "6f267de8f24893eccf2de847adc54a1a6477ea8b83280164b42eb61e90063a26",
+      "seq": 0
     }
   ]
 }

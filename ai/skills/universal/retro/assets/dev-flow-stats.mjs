@@ -1550,14 +1550,20 @@ function verifyProjections(body, chains) {
   }
 }
 
+const ESCAPE_FIELDS = ["introducing_pr", "missed_stage", "finder", "class", "at"];
+
 // Only a validated retained run can supply attribution. Check the complete
 // history before projecting it, even when a correction is past the cutoff.
 function recordedEscape(body, cutoff) {
   let latest = null;
   let previous = -Infinity;
-  for (const entry of body.escaped_defects ?? []) {
+  const history = verifyChain(body.escaped_defects ?? [], ESCAPE_FIELDS);
+  if (!history.ok) throw new EvidenceError(`invalid escaped defect chain: ${history.reason}`);
+  const terminal = body.outcome_transitions?.[0]?.at;
+  const end = terminal ? Date.parse(terminal) : Infinity;
+  for (const entry of history.entries) {
     const at = Date.parse(entry.at);
-    if (!parseIsoDateArg("at", entry.at).ok || at < Date.parse(body.started_at) || at <= previous) {
+    if (!parseIsoDateArg("at", entry.at).ok || at < Date.parse(body.started_at) || at > end || at <= previous) {
       throw new EvidenceError("invalid escaped defect chronology");
     }
     if (at <= cutoff) latest = entry;
@@ -2268,14 +2274,15 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
   // of this function from that one frozen copy.
   const engineSnapshotDir = mkdtempSync(path.join(tmpdir(), "dev-flow-stats-snapshot-"));
   try {
-    const runBytes = readFileSync(runFile, "utf8");
-    writeFileSync(path.join(engineSnapshotDir, "run.json"), runBytes);
-    let body;
+    let runBytes, body;
     try {
+      runBytes = readFileSync(runFile, "utf8");
       body = JSON.parse(runBytes);
     } catch (err) {
+      if (!(err instanceof SyntaxError || err.syscall)) throw err;
       throw new EvidenceError(`${runFile} is not readable JSON: ${err.message}`);
     }
+    writeFileSync(path.join(engineSnapshotDir, "run.json"), runBytes);
     // Byte-for-byte, unconditionally, exactly as round 2 established for
     // the engine's own consumption — a malformed file must still reach
     // whatever later reads it (this function's own `localPasses`/
@@ -2313,6 +2320,15 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
       }
     }
 
+    // Reconstruction reads these entries before the full run validator.
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new EvidenceError(`${runFile} must contain a run object`);
+    for (const key of [...Object.keys(CHAIN_FIELDS), "evidence_comments"]) {
+      const entries = body[key];
+      if (entries !== undefined && (!Array.isArray(entries) ||
+          entries.some((entry) => !entry || typeof entry !== "object" || Array.isArray(entry)))) {
+        throw new EvidenceError(`${runFile} contains malformed ${key}`);
+      }
+    }
     if (body.run_id !== runId) throw new EvidenceError(`${runFile} declares run_id ${JSON.stringify(body.run_id)}, expected ${runId}`);
     if (!Array.isArray(body.evidence_comments)) throw new EvidenceError(`${runFile} does not contain an evidence_comments array`);
     // A retained local directory has no historical snapshot semantics. GitHub
@@ -2959,6 +2975,14 @@ function loadLocalEvidenceRun(repo, recordRoot, runId, issueNumber, issueComment
       legacyAlsoPresent,
       unverifiedEvidenceDestinations: [...unverifiedEvidenceDestinations],
     };
+  } catch (err) {
+    // A read failure in this retained run is local to its evidence. Propagate
+    // failures in the temporary workspace, tools and unrelated code.
+    if (err.syscall && err.path?.startsWith(runDir + path.sep) &&
+        ["EISDIR", "ENOTDIR", "ENOENT", "EACCES", "EPERM", "ELOOP"].includes(err.code)) {
+      throw new EvidenceError(`${runId} cannot read retained evidence: ${err.message}`);
+    }
+    throw err;
   } finally {
     rmSync(engineSnapshotDir, { recursive: true, force: true });
   }
@@ -3058,6 +3082,11 @@ function escapeCandidates(comments, destination, number, options, coverage) {
     if (marker?.dest === destination) ids.add(marker.runId);
     if (!marker && EVIDENCE_SUMMARY_PREFIX_RE.test(comment.body)) {
       (destination === "issue" ? coverage.issues : coverage.prs).add(number);
+      // A scoped malformed retry can invalidate an older attribution, never supply one.
+      if (destination === "pr") {
+        const issue = issueNumberFromRunId(malformedEvidenceSummaryRunId(comment.body));
+        if (issue !== null) coverage.issues.add(issue);
+      }
     }
   }
   return ids;
@@ -3075,7 +3104,8 @@ function discoverAllRuns(repo, options, coverage = null) {
         for (const id of ids) {
           const number = issueNumberFromRunId(id);
           if (number === null) {
-            unbound.set(id, pr.number);
+            if (!unbound.has(id)) unbound.set(id, new Set());
+            unbound.get(id).add(pr.number);
             continue;
           }
           if (!prCandidates.has(number)) prCandidates.set(number, new Set());
@@ -3113,7 +3143,7 @@ function discoverAllRuns(repo, options, coverage = null) {
       try {
         const [selected] = harvestRunsForIssue(repo, number, { ...options, requestedRunId, retainedOnly: true }, comments);
         if (selected?.status !== "ok") coverage.issues.add(number);
-        else if (selected.state.escape) coverage.runs.push({ issueNumber: number, runId: requestedRunId, entry: selected.state.escape });
+        else if (selected.state.escape) coverage.runs.push({ issueNumber: number, entry: selected.state.escape });
       } catch (error) {
         if (!(error instanceof EvidenceError || error instanceof GhError)) throw error;
         coverage.issues.add(number);
@@ -3121,7 +3151,7 @@ function discoverAllRuns(repo, options, coverage = null) {
     }
   }
   for (const number of prCandidates.keys()) coverage.issues.add(number);
-  for (const number of unbound.values()) coverage.prs.add(number);
+  for (const numbers of unbound.values()) for (const number of numbers) coverage.prs.add(number);
   return runs;
 }
 
@@ -3351,13 +3381,21 @@ function firstKickoffEpoch(issueRuns) {
 // formats. A later explicit attribution supersedes the earlier one.
 function summarizeEscapes(coverage, since) {
   const byIssue = new Map();
-  for (const { issueNumber, runId, entry } of coverage?.runs ?? []) {
+  for (const { issueNumber, entry } of coverage?.runs ?? []) {
     if (coverage.issues.has(issueNumber) || (since && Date.parse(entry.at) < Date.parse(since))) continue;
     const previous = byIssue.get(issueNumber);
     const delta = previous && Date.parse(entry.at) - Date.parse(previous.entry.at);
-    if (!previous || delta > 0 || (delta === 0 && runId > previous.runId)) byIssue.set(issueNumber, { runId, entry });
+    if (!previous || delta > 0) {
+      byIssue.set(issueNumber, { entry, conflict: false });
+    } else if (delta === 0 && ESCAPE_FIELDS.some((key) => key !== "at" && entry[key] !== previous.entry[key])) {
+      previous.conflict = true;
+    }
   }
-  const escapes = [...byIssue.values()].map(({ entry }) => entry);
+  const escapes = [];
+  for (const [issue, { entry, conflict }] of byIssue) {
+    if (conflict) coverage.issues.add(issue);
+    else escapes.push(entry);
+  }
   function counts(field, minimum = 1) {
     const totals = new Map();
     for (const entry of escapes) totals.set(entry[field], (totals.get(entry[field]) ?? 0) + 1);

@@ -706,10 +706,18 @@ pass "a plan whose digest chain is tampered is refused before any lock or owners
 # Escape metadata can come from the issue before kickoff. It is independent
 # of any genuine intervention already on this run.
 escape_args=(escaped-defect --run-id run-a --introducing-pr 123 --missed-stage challenge --finder bot --class stale-cache)
+for flag in missed-stage finder class; do
+    case "$flag" in
+    missed-stage) rest=(--finder bot --class stale-cache) ;;
+    finder) rest=(--missed-stage challenge --class stale-cache) ;;
+    class) rest=(--missed-stage challenge --finder bot) ;;
+    esac
+    expect_usage "missing $flag" "--$flag" rr alice escaped-defect --run-id run-a --introducing-pr 123 "${rest[@]}"
+done
 jq '.interventions' "$run" >"$tmp/before-escape"
 rr alice "${escape_args[@]}" --at 2026-01-01T00:03:41Z >/dev/null
 rr alice "${escape_args[@]}" --at 2026-01-01T00:03:42Z >/dev/null
-jq -e --slurpfile before "$tmp/before-escape" '.interventions == $before[0] and .escaped_defects == [{
+jq -e --slurpfile before "$tmp/before-escape" '.interventions == $before[0] and (.escaped_defects | map(del(.seq,.digest,.prev_digest))) == [{
     introducing_pr:123,missed_stage:"challenge",finder:"bot",class:"stale-cache",at:"2026-01-01T00:03:41Z"}]' "$run" >/dev/null ||
     fail "escape retry duplicated metadata or changed interventions"
 rr alice "${escape_args[@]:0:9}" --class cache-race --at 2026-01-01T00:03:43Z >/dev/null
@@ -719,6 +727,15 @@ expect_usage "unsafe PR" "introducing-pr" rr alice escaped-defect --run-id run-a
     --missed-stage review --finder bot --class test
 jq -e '.escaped_defects | length == 2 and .[1].class == "cache-race"' "$run" >/dev/null ||
     fail "correction history lost or invalid write persisted"
+expect_refused "early close" "attribution" rr alice close --run-id run-a --outcome abandoned \
+    --exit early --at 2026-01-01T00:03:42Z
+node --input-type=module - "$asset_dir/../../retro/assets/dev-flow-stats.mjs" "$run" <<'NODE'
+import { readFileSync } from 'node:fs'
+const { verifyChain } = await import(process.argv[2])
+const entries = JSON.parse(readFileSync(process.argv[3])).escaped_defects
+const result = verifyChain(entries, ['introducing_pr', 'missed_stage', 'finder', 'class', 'at'])
+if (!result.ok || result.entries.length !== 2) throw Error(result.reason || "missing correction")
+NODE
 pass "escaped defect metadata is idempotent, chronological and independent of interventions"
 
 # -- interventions and ruling digests -------------------------------------
