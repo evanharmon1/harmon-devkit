@@ -117,7 +117,22 @@ case "/$name/" in
 *//* | */./*) die "invalid name '$name': path components must not be empty or '.'" ;;
 esac
 
+# Git selectors override even git -C. Refuse a different caller checkout
+# before taking locks or publishing refs, then let each directory select
+# its own Git state throughout setup and rollback.
+checkout_identity() {
+    git rev-parse --show-toplevel --absolute-git-dir --path-format=absolute --git-common-dir
+}
+inherited_checkout=""
+if [ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_COMMON_DIR:-}" ]; then
+    inherited_checkout="$(checkout_identity)" || die "cannot resolve inherited Git selectors"
+fi
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
+if [ -n "$inherited_checkout" ]; then
+    actual_checkout="$(checkout_identity)" || die "cannot resolve the caller's checkout"
+    [ "$inherited_checkout" = "$actual_checkout" ] || die "inherited Git selectors conflict with the caller's checkout"
+fi
 
 [ -n "$branch" ] || branch="$name"
 
@@ -513,13 +528,13 @@ probe_dir=""
 rollback_lane_checkout() {
     local admin="$lane_admin" selected backlink checkout changes flagged ignored records common
     [ "$tree" -ef /dev/fd/7 ] || return 1
-    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
     if [ -z "$admin" ]; then
         # A handwritten hook can fail after Git registered the tree but
         # before we acquired a grant. Keep lane_admin empty for release.
         if [ ! -e "$tree/.git" ]; then
-            rmdir "$tree"
-            return
+            # A bare return in the EXIT trap can repeat the attach failure.
+            rmdir "$tree" || return 1
+            return 0
         fi
         [ -f "$tree/.git" ] && [ ! -L "$tree/.git" ] || return 1
         admin="$(git -C "$tree" rev-parse --absolute-git-dir)" || return 1
@@ -557,6 +572,8 @@ rollback_lane_checkout() {
     [ -z "$flagged" ] || return 1
     changes="$(git -C "$tree" status --porcelain --untracked-files=normal --ignore-submodules=none)" || return 1
     [ -z "$changes" ] || return 1
+    # Literal mode would turn both exclusions into positive path filters.
+    unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
     ignored="$(git -C "$tree" ls-files --others --ignored --exclude-standard -- \
         ':(exclude,glob)**/node_modules/**' ':(exclude,glob)**/.venv/**')" || return 1
     [ -z "$ignored" ] || return 1
@@ -1188,6 +1205,11 @@ echo
 echo "Worktree ready: $tree"
 echo "Branch:         $branch"
 if [ "$lane" -eq 1 ]; then
+    printf 'In every shell, enter this worktree with the same DEVFLOW_GATE_DIR setting.\n'
+    printf 'Prefix each top-level gate command with %s\n' "$launcher"
+    printf 'When a heavy gate is due, set runner to the absolute path of the trusted gate-runner.mjs and gate to the resolved target. For a counted full gate also set record_dir.\n'
+    printf 'Heavy gate outside a run: %s node "${runner:?}" run "${gate:?}"\n' "$launcher"
+    printf 'Full gate inside a run: %s node "${runner:?}" run "${gate:?}" --record "${record_dir:?}"\n' "$launcher"
     printf 'Next:           cd %q && %s task check\n' "$tree" "$launcher"
 else
     echo "Next:           cd $tree && task check"
