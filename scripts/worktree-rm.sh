@@ -64,8 +64,9 @@ git_supports_check_rules() {
 # Locate the administrative directory backing the registry record for a
 # worktree path. git exposes no porcelain for this mapping; each record's
 # `gitdir` file holds the path of that worktree's `.git` file, which is the
-# link back. Prints nothing and returns 1 when no record matches.
+# link back. Require a single matching record before choosing a lock.
 record_admin_dir() {
+    local match=""
     admin_common="$(git rev-parse --path-format=absolute --git-common-dir)"
     [ -d "$admin_common/worktrees" ] || return 1
     for admin_candidate in "$admin_common"/worktrees/*; do
@@ -84,11 +85,12 @@ record_admin_dir() {
             ;;
         esac
         if [ "$backlink" = "$1/.git" ]; then
-            printf '%s\n' "$admin_candidate"
-            return 0
+            [ -z "$match" ] && [ ! -L "$admin_candidate" ] && [ ! -L "$admin_candidate/gitdir" ] || return 1
+            match="$admin_candidate"
         fi
     done
-    return 1
+    [ -n "$match" ] || return 1
+    printf '%s\n' "$match"
 }
 
 # The SINGLE definition of "a name this command accepts". Two places need that
@@ -157,6 +159,9 @@ fi
 # a checked-out tree as debris and delete its gitlink. Equivalent spellings must
 # not reach the comparisons at all.
 
+# A hook's repository selectors override even git -C. Discovery, guards,
+# locking and removal must all operate on the same physical checkout.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
 
 main_root="$(awk '/^worktree /{print substr($0, 10); exit}' < <(git worktree list --porcelain))"
@@ -442,10 +447,13 @@ fi
 # Keep the descriptor open through Git removal and scoped lease cleanup.
 lease_admin=""
 if [ "$tree_is_registered" -eq 1 ]; then
-    if [ -f "$tree/.git" ]; then
-        lease_admin="$(git -C "$tree" rev-parse --absolute-git-dir)" || die "cannot locate worktree record"
-    else
-        lease_admin="$(record_admin_dir "$tree")" || die "cannot locate worktree record"
+    # The registry's backlink determines the lock even if a gitfile has
+    # been damaged. A readable forward link must agree in either mode.
+    lease_admin="$(record_admin_dir "$tree")" || die "cannot locate a unique registered worktree record"
+    selected_admin=""
+    if [ -f "$tree/.git" ] && [ ! -L "$tree/.git" ]; then
+        selected_admin="$(git rev-parse --resolve-git-dir "$tree/.git" 2>/dev/null)" || selected_admin=""
+        [ -z "$selected_admin" ] || [ "$selected_admin" -ef "$lease_admin" ] || die "worktree gitfile disagrees with its registered record"
     fi
     exec 8<"$lease_admin" || die "cannot open worktree record for locking"
     if command -v flock >/dev/null; then
@@ -453,6 +461,9 @@ if [ "$tree_is_registered" -eq 1 ]; then
     else
         perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or exit 1' <&8
     fi || die "lane is provisioning or running a command, or locking unavailable — retry removal later"
+    if [ "$tree_exists" -eq 1 ] && [ -z "$selected_admin" ]; then
+        die "cannot verify registered worktree gitfile — repair it before removal"
+    fi
 fi
 
 if [ "$tree_exists" -eq 0 ]; then

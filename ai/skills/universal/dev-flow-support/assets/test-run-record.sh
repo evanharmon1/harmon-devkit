@@ -4979,6 +4979,10 @@ retained_rr() {
     (cd "$repo" && node "$writer" "$@" --slate retained-lane --session alice --owner-token "$(token_for retained-lane)")
 }
 retained_rr lane-init --lane l334 --policy "$tmp/lane-policy.json" >/dev/null
+retained_id=41b91b66-bfb9-4923-8e8b-21b258aa7a8b
+retained_lease="$state/runs/run-retained-old/lane-lease.json"
+jq -nc --arg id "$retained_id" '{run_id:"run-retained-old",generation:1,id:$id}' >"$retained_lease"
+cp "$retained_lease" "$tmp/retained-original-lease.json"
 retained_pointer="$("$monitor" active-path --branch 334-l --repo-root "$repo")"
 "$monitor" activate --active-state "$retained_pointer" --run-id run-retained-old --branch 334-l \
     --expected-predecessor absent --expected-generation 0 --registry-revision "$retained_base" \
@@ -5033,6 +5037,14 @@ grep -q 'stale asset checkout' "$tmp/retained-stale.log" || fail "wrong stale pr
 git -C "$tool_root" update-ref refs/remotes/origin/main "$tools_current"
 pass "retained asset freshness preflight leaves no run record"
 
+# The lease follows the planned delivery even if its terminal pointer was
+# retired. When a pointer survives, its generation must agree with the file.
+jq '.generation = 2' "$tmp/retained-original-lease.json" >"$retained_lease"
+expect_refused "wrong retained generation" "predecessor lane lease" \
+    retained_rr lane-init --lane l334 --policy "$tmp/lane-policy.json"
+cmp -s "$tmp/retained-predecessor.json" "$retained_pointer" || fail "invalid lease changed predecessor"
+cp "$tmp/retained-original-lease.json" "$retained_lease"
+
 # A later activation failure rolls back files and allows an ordinary retry.
 real_bash="$(command -v bash)"
 mkdir -p "$tmp/activation-failure-bin"
@@ -5049,7 +5061,7 @@ retained_rc=0
 PATH="$tmp/activation-failure-bin:$PATH" retained_rr lane-init --lane l334 --policy "$tmp/lane-policy.json" >"$tmp/retained-activate.log" 2>&1 || retained_rc=$?
 [ "$retained_rc" -ne 0 ] || fail "injected activation failure accepted"
 grep -q 'injected activation failure' "$tmp/retained-activate.log" || fail "wrong activation refusal"
-for name in run.json policy.json owner-slate branch.json; do
+for name in run.json policy.json owner-slate branch.json lane-lease.json; do
     [ ! -e "$state/runs/run-retained-fix/$name" ] || fail "activation failure left $name"
 done
 cmp -s "$tmp/retained-predecessor.json" "$retained_pointer" || fail "failed activation changed predecessor"
@@ -5074,14 +5086,14 @@ BASH
     PATH="$tmp/activation-failure-bin:$PATH" retained_rr lane-init --lane l334 --policy "$tmp/lane-policy.json" >"$tmp/retained-post-publication.log" 2>&1 || retained_rc=$?
     [ "$retained_rc" -ne 0 ] || fail "post-publication failure accepted: $pointer_mode"
     grep -q 'injected post-publication failure' "$tmp/retained-post-publication.log" || fail "wrong post-publication refusal"
-    for name in run.json policy.json owner-slate branch.json; do
+    for name in run.json policy.json owner-slate branch.json lane-lease.json; do
         [ -f "$state/runs/run-retained-fix/$name" ] || fail "post-publication failure deleted $name: $pointer_mode"
     done
     if [ "$pointer_mode" = committed ]; then
         jq -e '.run_id == "run-retained-fix"' "$retained_pointer" >/dev/null || fail "activation did not publish its pointer"
     fi
     cp "$tmp/retained-predecessor.json" "$retained_pointer"
-    for name in run.json policy.json owner-slate branch.json; do
+    for name in run.json policy.json owner-slate branch.json lane-lease.json; do
         rm "$state/runs/run-retained-fix/$name"
     done
     pass "retained activation preserves run files after $pointer_mode publication failure"
@@ -5095,6 +5107,26 @@ jq -e '.branch == "334-l" and .run_id == "run-retained-fix"' \
     "$state/runs/run-retained-fix/branch.json" >/dev/null || fail "retained run has no generation-2 branch binding"
 jq -e '.run_id == "run-retained-fix" and .generation == 2' "$retained_pointer" >/dev/null || fail "retained active pointer did not advance"
 cmp -s "$tmp/retained-terminal.json" "$state/runs/run-retained-old/run.json" || fail "retained activation changed its terminal predecessor"
+cmp -s "$tmp/retained-original-lease.json" "$retained_lease" || fail "retained activation changed predecessor lease"
+jq -e --arg id "$retained_id" '.run_id == "run-retained-fix" and .generation == 2 and .id == $id' \
+    "$state/runs/run-retained-fix/lane-lease.json" >/dev/null || fail "retained activation lost the required checkout"
+(
+    git -C "$repo" worktree add -q --detach "$tmp/retained-other" "$retained_base"
+    cd "$tmp/retained-other"
+    export DEVFLOW_GATE_DIR="$tmp/retained-pool"
+    mkdir "$DEVFLOW_GATE_DIR"
+    # The owner must stop before the branch check or a push reservation,
+    # both with no local grant and with a different checkout's grant.
+    for grant in absent unrelated; do
+        if [ "$grant" = unrelated ]; then node "$asset_dir/../../orchestrate/assets/provision-lane.mjs" lease . >/dev/null; fi
+        expect_refused "retained owner with $grant grant" "lane lease" \
+            bash "$asset_dir/../../review/assets/push-fix-round.sh" --run-id run-retained-fix \
+            --active-state "$retained_pointer" --generation 2 --event retained-owner --remote origin \
+            --branch 334-l --host github.com --repo example/repo --against refs/remotes/origin/main \
+            --scratch-dir "$tmp/retained-push"
+    done
+)
+pass "retained generation requires its predecessor checkout before broker reservation"
 retained_rr transition --run-id run-retained-fix --stage claim >/dev/null
 for stage in implement verify challenge; do
     retained_rr transition --run-id run-retained-fix --stage "$stage" --exit 'regression fixture' >/dev/null
@@ -5121,6 +5153,9 @@ claim_restore_calls_twice="$(printf '%s\n%s' "$claim_restore_call" "$claim_resto
 [ "$(cat "$claim_transaction_log")" = "$claim_restore_calls_twice" ] || fail "foreign-branch reactivation did not pass the exact resolved claim inputs twice: $(cat "$claim_transaction_log")"
 git -C "$repo" update-ref -d refs/heads/334-l
 retained_rr lane-init --lane l334 --policy "$tmp/lane-policy.json" >"$tmp/retained-no-local-ref.json"
+jq -e --arg id "$retained_id" --slurpfile active "$retained_pointer" \
+    '.run_id == "run-retained-no-local-ref" and .id == $id and .generation == $active[0].generation' \
+    "$state/runs/run-retained-no-local-ref/lane-lease.json" >/dev/null || fail "retired pointer lost retained binding"
 jq -e '.run_id == "run-retained-no-local-ref" and .branch == "334-l"' \
     "$state/runs/run-retained-no-local-ref/branch.json" >/dev/null || fail "retained activation required a conductor-local lane branch"
 retained_registry="$(git -C "$repo" log -1 --format=%H "$retained_moved" -- agent-registry.json)"
@@ -5133,7 +5168,7 @@ pass "retained lane-init activates without a local lane branch using the slate r
 node --input-type=module - "$writer" "$repo" "$tmp" "$retained_moved" "$tmp/lane-policy.json" <<'IDENTITY'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const [writer, repo, tmp, base, policyFile] = process.argv.slice(2)
 process.argv[1] = tmp
@@ -5193,6 +5228,7 @@ fresh.merge_queue = [{ repo: 'owner/b', issue: 335, pr: 335 }]
 append(fresh)
 laneInit(args)
 const freshDir = join(root, 'runs/run-identity-fresh')
+assert.equal(existsSync(join(freshDir, 'lane-lease.json')), false, 'legacy retained run acquired a lease')
 const binding = JSON.parse(readFileSync(join(freshDir, 'branch.json')))
 assert.equal(binding.repo, 'owner/b')
 assert.equal(binding.repo_root, foreign)
