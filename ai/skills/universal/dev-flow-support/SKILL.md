@@ -102,8 +102,9 @@ skills, the briefs and the agent files point here.
 **A heavy gate starts through the gate runner, never with `task` directly.**
 A repository's heavy gate is its full gate: the definition-of-done gate that
 `.devflow.toml` names as `[gates].round_code` (`verify` in a repository built
-from harmon-init), and any other gate its cost table calls heavy. Whoever is
-about to start one runs this, from the worktree whose change the gate checks:
+from harmon-init), and any other gate its cost table calls heavy. Start the gate
+from the worktree whose change it checks. The commands below show the runner
+invocation. A standalone `--lane` checkout also needs the prefix described below.
 
 ```sh
 node <support-dir>/gate-runner.mjs run <gate>
@@ -137,8 +138,31 @@ the skills that the session runs from. It refuses another gate than
 the record's full gate, a checkout that is not on the run's branch, and a
 record or a plan whose shape it does not know. The command is the same
 whichever of the two values is set, the budget or the ceiling: a value that is
-not set bounds nothing. Outside a run nothing is counted: the first command is
-the whole of it.
+not set bounds nothing. Outside a run omit `--record`.
+
+**Standalone worktrees created with `task worktree:new -- <name> --lane`.**
+Save the printed gate prefix, including the absolute launcher path, lease ID
+and trailing `--`. In every shell, enter the new worktree and use the same
+`DEVFLOW_GATE_DIR` setting as at creation. Prefix each top-level gate command,
+including light gates, with that exact text. The launcher verifies the lease
+and holds it for that command only. Running the printed `task check` leaves
+later commands in the shell unleased. Nested gates inherit the environment.
+
+When a heavy gate is due, set `runner` to the absolute path of the trusted
+session's `gate-runner.mjs` and `gate` to the resolved target. For a counted
+full gate also set `record_dir` to the run's record directory. Use the matching
+printed command. In these examples, replace `<gate prefix>` with the saved text.
+
+```sh
+# Outside a run
+<gate prefix> node "${runner:?}" run "${gate:?}"
+# Full gate inside a run
+<gate prefix> node "${runner:?}" run "${gate:?}" --record "${record_dir:?}"
+```
+
+Keep any required runner flags. If the prefix or trusted runner is unavailable,
+or lease verification fails, stop. Never substitute a helper from the feature
+worktree or retry the gate without its prefix.
 
 **In an orchestrated slate the lane starts its own full gate, with the command
 in its brief.** `lane-brief-values.mjs` writes the finished command into the

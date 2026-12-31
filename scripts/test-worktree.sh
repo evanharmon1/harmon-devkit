@@ -366,6 +366,28 @@ echo "==> only lane worktrees take leases and only completed removal returns the
     admin="$(record_admin_dir_probe "$fixture" "$tree")"
     launcher="$(node "$helper" lease "$tree")"
     case "$output" in *"&& $launcher task check") : ;; *) fail "next command lacks the lease launcher" ;; esac
+    # Copy each printed command into a fresh shell. The offline runner
+    # checks both the granted environment and the arguments it received.
+    runner="$test_tmp/fixture runner.mjs"
+    cat >"$runner" <<'EOF'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+const { environment } = JSON.parse(readFileSync(process.env.marker))
+for (const [key, value] of Object.entries(environment)) assert.equal(process.env[key], value)
+assert.deepEqual(process.argv.slice(2), ['run', 'fixture:heavy',
+  ...(process.env.record_dir ? ['--record', process.env.record_dir] : [])])
+console.log('gate verified')
+EOF
+    marker="$fixture/.git/dev-flow-lease-linked-${admin##*/}.json"
+    for label in 'Heavy gate outside a run' 'Full gate inside a run'; do
+        command_line="$(sed -n "s/^$label: //p" <<<"$output")"
+        case "$command_line" in "$launcher node "*) : ;; *) fail "$label lacks the printed launcher" ;; esac
+        record_dir=""
+        [ "$label" != 'Full gate inside a run' ] || record_dir="$test_tmp/run record"
+        gate_result="$(cd "$tree" && runner="$runner" gate=fixture:heavy record_dir="$record_dir" marker="$marker" bash -c "$command_line")" ||
+            fail "$label lost its lease or gate arguments"
+        [ "$gate_result" = 'gate verified' ] || fail "$label did not run the fixture gate"
+    done
     [ -z "$(git -C "$tree" status --porcelain)" ] || fail "lease dirtied checkout"
     [ "$(lease_count)" -eq 1 ] || fail "reprovisioning took a second lease"
     rm_wt ordinary >/dev/null
@@ -1234,6 +1256,44 @@ new remote-only >/dev/null || fail "worktree-new.sh failed for a remote-only bra
     fail "worktree-new.sh did not set up tracking for the remote-only branch"
 rm_wt remote-only >/dev/null || fail "cleanup of the remote-only tree failed"
 git -C "$fixture" branch -D remote-only >/dev/null 2>&1 || true
+
+echo "==> inherited selectors cannot redirect creation or rollback into another clone"
+(
+    other="$test_tmp/other-clone"
+    git clone -q -b remote-only "$upstream" "$other"
+    git -C "$other" switch -q --detach
+    cp "$other/.git/config" "$test_tmp/other-config"
+    ln -s "$repo/ai/skills/universal/orchestrate" "$fixture/.agents/skills/orchestrate"
+    # Fail between publication of the remote tip and attachment. Both
+    # repositories have that tip, so a compare-and-delete alone cannot help.
+    mkdir "$test_tmp/no-attach"
+    cat >"$test_tmp/no-attach/git" <<SHIM
+#!/bin/sh
+if [ "\$1" = worktree ] && [ "\$2" = add ]; then
+    "$(command -v git)" rev-parse --verify refs/heads/remote-only >"$test_tmp/attach-attempt"
+    exit 1
+fi
+exec "$(command -v git)" "\$@"
+SHIM
+    chmod +x "$test_tmp/no-attach/git"
+    redirected_add() {
+        PATH="$test_tmp/no-attach:$PATH" GIT_DIR="$fixture/.git" GIT_WORK_TREE="$fixture" \
+            run_worktree_op worktree:new "$1" "$fixture/scripts/worktree-new.sh" remote-only --lane
+    }
+    if redirected_add "$other" >"$test_tmp/conflict.log" 2>&1; then fail "accepted conflicting selectors"; fi
+    [ "$(git -C "$other" rev-parse --verify refs/heads/remote-only)" = "$remote_tip" ] || fail "rollback deleted another clone's branch"
+    cmp "$test_tmp/other-config" "$other/.git/config" || fail "rollback changed another clone's tracking config"
+    refute_exists "$test_tmp/attach-attempt" "conflicting selectors reached attachment"
+    grep -q 'inherited Git selectors conflict' "$test_tmp/conflict.log" || fail "wrong selector refusal"
+    if redirected_add "$fixture/scripts" >"$test_tmp/matching.log" 2>&1; then fail "accepted failed attach"; fi
+    grep -Fxq "$remote_tip" "$test_tmp/attach-attempt" || fail "matching selectors blocked subdirectory invocation"
+    refute_exists "$fixture/.worktrees/remote-only" "failed attach left a reservation"
+    if git -C "$fixture" show-ref --verify --quiet refs/heads/remote-only ||
+        git -C "$fixture" config --local --get-regexp '^branch\.remote-only\.'; then
+        fail "failed attach left a branch or tracking config: $(cat "$test_tmp/matching.log")"
+    fi
+    unlink "$fixture/.agents/skills/orchestrate"
+)
 
 # ── a NEW lane branch never inherits an upstream (harmon-init#2032) ───
 # git's branch.autoSetupMerge makes `worktree add -b <b> <remote-tracking-ref>`
@@ -3224,14 +3284,18 @@ echo "==> lane setup reserves before installation and preserves hook work on rol
     : >"$pnpm_marker"
     : >"$test_tmp/post-checkout.log"
     mkdir "$DEVFLOW_GATE_DIR"/lane-{0..119}.json
-    if new lease-full --lane >"$test_tmp/lease-full.log" 2>&1; then fail "accepted a full pool"; fi
+    if GIT_DIR="$fixture/.git" GIT_WORK_TREE="$fixture" new lease-full --lane >"$test_tmp/lease-full.log" 2>&1; then
+        fail "accepted a full pool"
+    fi
     grep -q 'no free lane port ranges' "$test_tmp/lease-full.log" || fail "wrong lease failure"
     [ ! -s "$pnpm_marker" ] && [ ! -s "$test_tmp/post-checkout.log" ] || fail "lease refusal ran setup or post-checkout"
     refute_exists "$fixture/.worktrees/lease-full" "empty refused tree survived"
     rmdir "$DEVFLOW_GATE_DIR"/lane-{0..119}.json
     printf 'node_modules/\n.venv/\n.env\n' >>"$fixture/.git/info/exclude"
     for failed in lease-empty lease-deps lease-notes lease-tip lease-skip lease-assume lease-env; do
-        if new "$failed" --lane >"$test_tmp/$failed.log" 2>&1; then fail "accepted failing hook for $failed"; fi
+        literal=0
+        [ "$failed" != lease-env ] || literal=1
+        if GIT_LITERAL_PATHSPECS="$literal" new "$failed" --lane >"$test_tmp/$failed.log" 2>&1; then fail "accepted failing hook for $failed"; fi
         grep -q 'post-checkout hook failed' "$test_tmp/$failed.log" || fail "did not reach hook for $failed"
         case "$failed" in
         lease-empty | lease-deps)
