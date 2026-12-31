@@ -2013,9 +2013,18 @@ for problem in old-exports transitive-import; do
             ! grep -Eq 'STUB-ARGV:|ERR_MODULE_NOT_FOUND' "$tmp/eerr" || fail "$problem was not diagnosed before dispatch (rc $rc)"
     )
 done
-out="$(envelope_finder env 2>"$tmp/eerr")" || fail "valid finder envelope failed: $(cat "$tmp/eerr")"
+echo "==> envelope: the finder prompt and normalization use the captured payload schema"
+payload_schema="$ework/$finder_assets/schemas/result.challenger.schema.json"
+cp "$payload_schema" "$tmp/base-schema.json"
+jq '.title = "DIRTY FINDER SCHEMA" | .required += ["substitutes_for"]' "$tmp/base-schema.json" >"$payload_schema"
+envelope_stub '.substitutes_for = null'
+out="$(envelope_finder env 2>"$tmp/eerr")" || fail "dirty schema changed finder normalization: $(tail -1 "$tmp/eerr")"
+cp "$tmp/base-schema.json" "$payload_schema"
+envelope_stub
+grep -Fq "$(jq -r .title "$tmp/base-schema.json")" "$tmp/eerr" && ! grep -Fq 'DIRTY FINDER SCHEMA' "$tmp/eerr" ||
+    fail "the finder prompt did not use the captured schema"
 [ "$out" = "$epass" ] || fail "stdout is not exactly the published path: $out"
-jq -e '.role == "challenger" and
+jq -e '.role == "challenger" and (.payload | has("substitutes_for") | not) and
     .producer == {harness: "copilot-cli", model: "claude-sonnet-5-5", tier: "frontier"}' "$epass" >/dev/null ||
     fail "the finder envelope is not bound as captured: $(cat "$epass")"
 # --silent too (challenge-r3-codex-adversarial-2): stdout is the payload.
@@ -2109,7 +2118,10 @@ echo "==> envelope: an explicit policy identity must name the run"
 jq '.run_id = "run-other"' "$tmp/prior-policy.json" >"$erecord/policy.json"
 refuse_prior "foreign policy" 2 'policy'
 jq '.run_id = "run-941"' "$tmp/prior-policy.json" >"$erecord/policy.json"
-prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" || fail "matching run policy refused: $(cat "$tmp/eerr")"
+echo "==> envelope: inherited schema overrides cannot redirect receipt or adjudication validation"
+RESULT_SCHEMAS_DIR="$tmp/missing-schemas" prior_prompt >"$tmp/prior-prompt" 2>"$tmp/eerr" ||
+    fail "inherited schema override blocked valid finder history: $(cat "$tmp/eerr")"
+prior_block | jq -e 'length == 1' >/dev/null || fail "missing history with an inherited schema override"
 echo "==> envelope: dirty validation modules never run, even in a CLI checkout with uncommitted edits"
 exit_module="$ework/$finder_assets/dev-flow-exit.mjs"
 cp "$exit_module" "$tmp/clean-exit.mjs"
