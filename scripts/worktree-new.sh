@@ -526,7 +526,7 @@ probe_dir=""
 # The path and branch locks are already held, so worktree:rm cannot
 # reacquire them here. Allow only a narrower, provably clean rollback.
 rollback_lane_checkout() {
-    local admin="$lane_admin" selected backlink checkout changes flagged ignored records common
+    local admin="$lane_admin" selected backlink checkout changes flagged ignored records common op_state
     [ "$tree" -ef /dev/fd/7 ] || return 1
     if [ -z "$admin" ]; then
         # A handwritten hook can fail after Git registered the tree but
@@ -565,6 +565,12 @@ rollback_lane_checkout() {
     case "$records" in *"worktree $tree/"*) return 1 ;; esac
     checkout="$(git -C "$tree" symbolic-ref -q HEAD)" || return 1
     [ "$checkout" = "refs/heads/$branch" ] || return 1
+
+    # Match worktree-rm.sh. Even a clean checkout can hold the only
+    # reference to saved edits in its per-worktree Git directory.
+    for op_state in rebase-merge rebase-apply MERGE_HEAD MERGE_AUTOSTASH CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do
+        [ ! -e "$admin/$op_state" ] || return 1
+    done
 
     # Refuse even clean skip-worktree or assume-unchanged entries. Only
     # ignored output of the two dependency installers here is disposable.

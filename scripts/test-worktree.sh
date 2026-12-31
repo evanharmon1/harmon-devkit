@@ -1292,6 +1292,27 @@ SHIM
         git -C "$fixture" config --local --get-regexp '^branch\.remote-only\.'; then
         fail "failed attach left a branch or tracking config: $(cat "$test_tmp/matching.log")"
     fi
+
+    echo "==> conflicting selectors cannot force removal of either same-named worktree"
+    for clone in "$fixture" "$other"; do
+        git -C "$clone" worktree add -q -b same-name "$clone/.worktrees/same-name"
+        printf '%s\n' "$clone" >"$clone/.worktrees/same-name/notes"
+    done
+    if GIT_DIR="$fixture/.git" GIT_WORK_TREE="$fixture" \
+        rm_in "$other/scripts" "$fixture/scripts/worktree-rm.sh" same-name --force >"$test_tmp/conflict-rm.log" 2>&1; then
+        fail "forced removal accepted conflicting selectors"
+    fi
+    grep -q 'inherited Git selectors conflict' "$test_tmp/conflict-rm.log" || fail "wrong teardown refusal"
+    for clone in "$fixture" "$other"; do
+        grep -Fxq "$clone" "$clone/.worktrees/same-name/notes" || fail "teardown discarded work in $clone"
+        grep -Fxq "worktree $clone/.worktrees/same-name" < <(git -C "$clone" worktree list --porcelain) ||
+            fail "teardown unregistered a tree in $clone"
+    done
+    GIT_DIR="$fixture/.git" GIT_WORK_TREE="$fixture" rm_in "$fixture/scripts" worktree-rm.sh same-name --force >/dev/null
+    rm_in "$other/scripts" worktree-rm.sh same-name --force >/dev/null
+    for clone in "$fixture" "$other"; do
+        refute_exists "$clone/.worktrees/same-name" "subdirectory teardown left a tree in $clone"
+    done
     unlink "$fixture/.agents/skills/orchestrate"
 )
 
@@ -3244,6 +3265,15 @@ fi
 printf 'post-checkout %s\n' "\$PWD" >>"$test_tmp/post-checkout.log"
 case "\$PWD" in
 */lease-empty) exit 1 ;;
+*/lease-autostash)
+    # Model an interrupted merge whose only remaining state is the stash.
+    echo recoverable >README.md
+    saved="\$(git stash create)" || exit 1
+    git show HEAD:README.md >README.md || exit 1
+    echo "\$saved" >"\$(git rev-parse --git-path MERGE_AUTOSTASH)" || exit 1
+    changes="\$(git status --porcelain)" || exit 1
+    [ -n "\$saved" ] && [ -z "\$changes" ] && touch "$test_tmp/clean-autostash"
+    exit 1 ;;
 */lease-notes)
     echo keep >notes
     # A setup descendant still holding inherited descriptors at rollback.
@@ -3292,7 +3322,7 @@ echo "==> lane setup reserves before installation and preserves hook work on rol
     refute_exists "$fixture/.worktrees/lease-full" "empty refused tree survived"
     rmdir "$DEVFLOW_GATE_DIR"/lane-{0..119}.json
     printf 'node_modules/\n.venv/\n.env\n' >>"$fixture/.git/info/exclude"
-    for failed in lease-empty lease-deps lease-notes lease-tip lease-skip lease-assume lease-env; do
+    for failed in lease-empty lease-deps lease-notes lease-tip lease-skip lease-assume lease-env lease-autostash; do
         literal=0
         [ "$failed" != lease-env ] || literal=1
         if GIT_LITERAL_PATHSPECS="$literal" new "$failed" --lane >"$test_tmp/$failed.log" 2>&1; then fail "accepted failing hook for $failed"; fi
@@ -3302,8 +3332,17 @@ echo "==> lane setup reserves before installation and preserves hook work on rol
             refute_exists "$fixture/.worktrees/$failed" "empty failed tree survived"
             if git -C "$fixture" show-ref --verify --quiet "refs/heads/$failed"; then fail "empty failed branch survived"; fi
             ;;
-        lease-notes | lease-skip | lease-assume | lease-env)
+        lease-notes | lease-skip | lease-assume | lease-env | lease-autostash)
             case "$failed" in
+            lease-autostash)
+                [ -f "$test_tmp/clean-autostash" ] || fail "hook did not leave a clean checkout with an autostash"
+                tree="$fixture/.worktrees/$failed"
+                [ -f "$tree/.git" ] || fail "rollback discarded the autostash checkout"
+                git -C "$tree" show-ref --verify --quiet "refs/heads/$failed" || fail "rollback deleted the autostash branch"
+                admin="$(git -C "$tree" rev-parse --absolute-git-dir)"
+                saved="$(cat "$admin/MERGE_AUTOSTASH")"
+                [ "$(git -C "$tree" show "$saved:README.md")" = recoverable ] || fail "rollback lost the saved edits"
+                ;;
             lease-notes)
                 grep -qx keep "$fixture/.worktrees/$failed/notes" || fail "rollback discarded hook work"
                 kill -0 "$(cat "$test_tmp/notes-child")" || fail "setup descendant already exited"
