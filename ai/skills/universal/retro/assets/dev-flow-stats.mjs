@@ -23,7 +23,7 @@ import { spawnSync } from "node:child_process";
 import { authorizedCeiling } from "../../dev-flow-support/assets/lib/cap-authorizations.mjs";
 import { isAutomaticCapture } from "../../dev-flow-support/assets/lib/integrator-review-authority.mjs";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, opendirSync, readdirSync, rmSync, writeFileSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1372,6 +1372,9 @@ function normalizeExactDuplicates(rawEntries, contentKeys) {
 // or { ok: false, reason, brokenAtSeq }.
 function verifyChain(rawEntries, contentKeys) {
   if (!Array.isArray(rawEntries)) return { ok: false, reason: "not an array", brokenAtSeq: null };
+  if (rawEntries.some((entry) => !Number.isSafeInteger(entry?.seq))) {
+    return { ok: false, reason: "expected integer seq", brokenAtSeq: null };
+  }
   const deduped = normalizeExactDuplicates(rawEntries, contentKeys);
   if (!deduped.ok) return deduped;
   const entries = deduped.entries.sort((a, b) => (a.seq ?? -1) - (b.seq ?? -1));
@@ -3071,11 +3074,14 @@ function commentReader(repo) {
 
 function discoverAllRuns(repo, options, coverage = null, summarize = (runs) => runs) {
   const issues = fetchIssueList(repo, Boolean(coverage));
-  const commentsFor = commentReader(repo);
+  // Only coverage revisits issue threads. A targeted lookup can reuse
+  // its PR probe across issues, while ordinary scans cache per issue.
+  const commentsFor = coverage || options.requestedRunId ? commentReader(repo) : undefined;
   const runs = [];
   for (const issue of issues) {
     if (issue.pull_request) continue;
-    runs.push(...harvestRunsForIssue(repo, issue.number, { ...options, commentsFor }, commentsFor(issue.number)));
+    const comments = coverage ? commentsFor(issue.number) : fetchIssueComments(repo, issue.number);
+    runs.push(...harvestRunsForIssue(repo, issue.number, { ...options, commentsFor }, comments));
   }
   // Post-ready checks can also require API calls. Finish those before
   // spending any of the remaining quota on optional PR-only discovery.
@@ -3084,9 +3090,55 @@ function discoverAllRuns(repo, options, coverage = null, summarize = (runs) => r
   return result;
 }
 
+// Local bindings can exclude a stale result, never authenticate one. On
+// gaps only, inspect direct children once. Bound both directory work and
+// total JSON input. A partial scan cannot establish complete coverage.
+function scopeUnavailablePrs(recordDir, unavailable, candidates, coverage) {
+  if (!unavailable.size) return unavailable;
+  const unresolved = new Set(unavailable);
+  let bytes = MAX_SYNC_BUFFER_BYTES;
+  let remaining = 1024;
+  let dir;
+  try {
+    const root = realpathSync(recordDir);
+    dir = opendirSync(root);
+    for (let entry; (entry = dir.readSync());) {
+      if (--remaining < 0) return unavailable;
+      if (!entry.isDirectory()) continue;
+      const id = entry.name;
+      const issue = issueNumberFromRunId(id);
+      const observed = candidates.get(id)?.issues;
+      if (issue === null && !observed?.size) continue;
+      const file = path.join(root, id, "run.json");
+      if (!existsSync(file)) continue;
+      try {
+        const source = resolveContainedPath(root, file, id);
+        const info = statSync(source);
+        if (!info.isFile()) continue;
+        bytes -= info.size;
+        if (bytes < 0) return unavailable;
+        const body = readJsonFile(source);
+        if (body?.run_id !== id || !unavailable.has(body.pr?.number)) continue;
+        if (issue !== null) coverage.issues.add(issue);
+        for (const number of observed ?? []) coverage.issues.add(number);
+        unresolved.delete(body.pr.number);
+      } catch (error) {
+        if (!(error instanceof EvidenceError || error.syscall)) throw error;
+      }
+    }
+    return unresolved;
+  } catch (error) {
+    if (!error.syscall) throw error;
+    return unavailable;
+  } finally {
+    dir?.closeSync();
+  }
+}
+
 function discoverEscapes(repo, issues, options, coverage) {
   const candidates = new Map();
   const issueNumbers = new Set();
+  const unavailable = new Set();
   const cutoff = options.asOf ? Date.parse(options.asOf) : Infinity;
   for (const { number, pull_request } of issues) {
     const dest = pull_request ? "pr" : "issue";
@@ -3096,11 +3148,17 @@ function discoverEscapes(repo, issues, options, coverage) {
       comments = options.commentsFor(number);
     } catch (error) {
       if (!(error instanceof GhError)) throw error;
-      coverage.prs.add(number);
+      unavailable.add(number);
       continue;
     }
     for (const comment of comments) {
-      if (!options.trustedActorIds.has(commentActorId(comment)) || !isCommentVisibleAsOf(comment, cutoff)) continue;
+      if (!options.trustedActorIds.has(commentActorId(comment)) || Date.parse(comment.created_at) > cutoff) continue;
+      // The comment existed then, but its current text cannot identify its
+      // historical run. Scope uncertainty by the actual destination only.
+      if (!isCommentVisibleAsOf(comment, cutoff)) {
+        (pull_request ? unavailable : coverage.issues).add(number);
+        continue;
+      }
       const marker = parseEvidenceSummaryMarker(comment.body);
       if (!marker && !EVIDENCE_SUMMARY_PREFIX_RE.test(comment.body)) continue;
       const id = marker?.runId ?? malformedEvidenceSummaryRunId(comment.body);
@@ -3116,6 +3174,8 @@ function discoverEscapes(repo, issues, options, coverage) {
     }
   }
 
+  for (const pr of unavailable) coverage.prs.add(pr);
+  coverage.unscoped = scopeUnavailablePrs(options.recordDir, unavailable, candidates, coverage);
   for (const [requestedRunId, candidate] of candidates) {
     const [number] = candidate.issues;
     if (candidate.invalid || candidate.issues.size !== 1 || !issueNumbers.has(number)) {
@@ -3387,7 +3447,9 @@ function summarizeEscapes(coverage, since) {
     return Object.fromEntries([...totals].filter(([, n]) => n >= minimum).sort(([a], [b]) => a.localeCompare(b)));
   }
   return {
-    total: escapes.length, by_stage: counts("missed_stage"), by_finder: counts("finder"), recurring_classes: counts("class", 2),
+    total: escapes.length, by_stage: counts("missed_stage"), by_finder: counts("finder"),
+    recurring_classes: coverage?.unscoped.size ? null : counts("class", 2),
+    ...(coverage?.unscoped.size ? { unscoped_prs: [...coverage.unscoped].sort((a, b) => a - b) } : {}),
     incomplete_issues: [...(coverage?.issues ?? [])].sort((a, b) => a - b),
     ...(coverage?.prs.size ? { incomplete_prs: [...coverage.prs].sort((a, b) => a - b) } : {}),
     ...(!coverage ? { unavailable: "no-record-dir" } : {}),
@@ -3682,7 +3744,7 @@ function renderTrajectory(run) {
   };
 }
 
-function renderTrajectoryTable(trajectory) {
+function renderTrajectoryTable(trajectory, asOf = null) {
   const lines = [];
   lines.push(`run ${trajectory.run_id} (issue #${trajectory.issue}) — outcome: ${trajectory.outcome ?? "in-flight"}`);
   if (trajectory.recovered_promotion) {
@@ -3692,7 +3754,7 @@ function renderTrajectoryTable(trajectory) {
   lines.push(`initiated_by=${trajectory.initiated_by} started_at=${trajectory.started_at}`);
   if (trajectory.escape) {
     const e = trajectory.escape;
-    lines.push(`escaped defect from PR #${e.introducing_pr} · missed stage: ${e.missed_stage} · finder: ${e.finder} · class: ${e.class}`);
+    lines.push(`escaped defect from PR #${e.introducing_pr} · missed stage: ${e.missed_stage} · finder: ${e.finder} · class: ${e.class} · recorded at ${e.at}${asOf ? ` · selected through ${asOf}` : ""}`);
   }
   if (trajectory.pr) lines.push(`pr: #${trajectory.pr.number}`);
   lines.push("");
@@ -4313,7 +4375,9 @@ function cliMetrics(args) {
     console.log(`recorded escapes: ${metric.escapes.total}`);
     console.log(`escapes by missed stage: ${formatCounts(metric.escapes.by_stage)}`);
     console.log(`escapes by finder: ${formatCounts(metric.escapes.by_finder)}`);
-    console.log(`recurring escape classes: ${formatCounts(metric.escapes.recurring_classes)}`);
+    if (metric.escapes.unscoped_prs) {
+      console.log(`escape counts provisional, recurrence unavailable for unscoped PRs [${metric.escapes.unscoped_prs}]`);
+    } else console.log(`recurring escape classes: ${formatCounts(metric.escapes.recurring_classes)}`);
     console.log(`post-ready human fixes: ${metric.post_ready_fix_count}`);
     // shepherd round 3, Codex-confirmed (P2): computeClosedCohortMetric
     // explicitly preserves post-ready-fix uncertainty as its own count
@@ -4436,7 +4500,7 @@ function cliRun(args) {
     console.error(`dev-flow-stats: indeterminate: run "${args.run}" — ${err.message}`);
     return 3;
   }
-  console.log(args.json ? JSON.stringify(trajectory, null, 2) : renderTrajectoryTable(trajectory));
+  console.log(args.json ? JSON.stringify(trajectory, null, 2) : renderTrajectoryTable(trajectory, asOf));
   return 0;
 }
 

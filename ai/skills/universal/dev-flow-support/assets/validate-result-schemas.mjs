@@ -2435,11 +2435,13 @@ function checkRunChronology(document, errors) {
       : null
   // The writer compares the last stored attribution on retry. Its physical
   // order must agree with the chain, even if a sorted copy would verify.
+  const escapeEnd = document.outcome_transitions.reduce(
+    (end, entry) => Math.min(end, Date.parse(entry.at)), terminalTime ?? Infinity,
+  )
   let previousEscape = -Infinity
   for (const [index, entry] of (document.escaped_defects ?? []).entries()) {
     const at = Date.parse(entry.at)
-    if (entry.seq !== index || at <= previousEscape || at < Date.parse(startedAt) ||
-        (terminalTime !== null && at > terminalTime)) {
+    if (entry.seq !== index || at <= previousEscape || at < Date.parse(startedAt) || at > escapeEnd) {
       errors.push(`$run.escaped_defects[${index}]: attribution must follow chain order and increase strictly within the run lifetime`)
     }
     previousEscape = at
