@@ -23,7 +23,10 @@
       "missed_stage": "challenge",
       "finder": "bot",
       "at": "2026-08-29T09:00:00Z",
-      "class": "stale-cache"
+      "class": "stale-cache",
+      "prev_digest": "genesis",
+      "digest": "a84e172c8e7cd8cda19a59145827e4bfa411d2c745b34412354316311afc5947",
+      "seq": 0
     }
   ]
 }

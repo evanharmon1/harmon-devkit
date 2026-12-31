@@ -4391,7 +4391,7 @@ escape_dir="$slate_repo/.git/dev-flow-v2/runs/run-1"
 mkdir -p "$escape_dir"
 jq '.run_id = "run-1" | .receipts = []' ai/schemas/fixtures/run.schema/valid/fresh-kickoff.json >"$escape_dir/run.json"
 # Compare the literal example to the invocation below. Never execute Markdown.
-example="$(sed -n '/^node "\$support\/run-record.mjs" escaped-defect /,+2p' ai/skills/universal/track-work/SKILL.md)"
+example="$(sed -n '/^node "\$support\/run-record.mjs" escaped-defect /{p;n;p;n;p;}' ai/skills/universal/track-work/SKILL.md)"
 [ "$example" = 'node "$support/run-record.mjs" escaped-defect --slate "$slate" --session "$session" \
   --owner-token "$owner_token" --run-id "$run_id" --introducing-pr 123 \
   --missed-stage challenge --finder bot --class stale-cache' ] || fail "escape recording example drifted"
@@ -4402,7 +4402,8 @@ example="$(sed -n '/^node "\$support\/run-record.mjs" escaped-defect /,+2p' ai/s
         --owner-token "$slate_token" --run-id run-1 --introducing-pr 123 \
         --missed-stage challenge --finder bot --class stale-cache
 ) || fail "escape recording failed"
-jq -e '.interventions == [] and (.escaped_defects[0] | del(.at)) ==
+jq -e '.interventions == [] and (.escaped_defects[0].at | test("[.][0-9]{3}Z$")) and
+    (.escaped_defects[0] | del(.at,.seq,.prev_digest,.digest)) ==
     {introducing_pr:123,missed_stage:"challenge",finder:"bot",class:"stale-cache"}' \
     "$escape_dir/run.json" >/dev/null || fail "escape recording changed the documented evidence"
 

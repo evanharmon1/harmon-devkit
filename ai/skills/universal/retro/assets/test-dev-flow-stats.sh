@@ -2886,7 +2886,7 @@ function writeScenario(name, db) {
   mkdirSync(path.join(localRunDir, "passes"), { recursive: true });
   mkdirSync(path.join(localRunDir, "adjudications"), { recursive: true });
   writeFileSync(path.join(localRunDir, "run.json"), JSON.stringify({ ...runBody,
-    escaped_defects: [{ at, introducing_pr: 123, missed_stage: "challenge", finder: "bot", class: "stale-cache" }], ...deriveDefaultChains(runBody) }, null, 2));
+    escaped_defects: chain([{ at, introducing_pr: 123, missed_stage: "challenge", finder: "bot", class: "stale-cache" }]), ...deriveDefaultChains(runBody) }, null, 2));
   const localPass = pass("codex-verification", []);
   localPass.run.run_id = runId;
   localPass.payload.stage = "review";
@@ -2932,6 +2932,7 @@ function writeScenario(name, db) {
   const ev = evidenceSummaryComment(TRUSTED_ORCHESTRATOR, "orchestrator", runId, "review", "issue", 1, 1, at);
   const markerShape = { run_id: runId, stage: "review", destination: "issue", round: 1, sequence: 1 };
   const runBody = {
+    escaped_defects: chain([{ at, introducing_pr: 123, missed_stage: "challenge", finder: "bot", class: "stale-cache" }]),
     schema: 2, run_id: runId, initiated_by: "human", started_at: at,
     stage_transitions: lifecycleTo("review", at),
     interventions: chain([]), settlements: chain([]), outcome: null, pr: null,
@@ -2958,7 +2959,7 @@ function writeScenario(name, db) {
   const prOnly = evidenceSummaryComment(TRUSTED_ORCHESTRATOR, "orchestrator", prOnlyRunId, "integration", "pr", null, 1, at);
   const defect = { introducing_pr: 123, missed_stage: "challenge", finder: "bot", class: "stale-cache", at };
   const prOnlyBody = {
-    escaped_defects: [defect, { ...defect, at: "2026-09-01T01:00:00Z", missed_stage: "review" }],
+    escaped_defects: chain([defect, { ...defect, at: "2026-09-01T01:00:00Z", missed_stage: "review" }]),
     schema: 2, run_id: prOnlyRunId, initiated_by: "human", started_at: at,
     stage_transitions: lifecycleTo("integration", at),
     interventions: chain([]), settlements: chain([]), outcome: null,
@@ -2983,7 +2984,7 @@ function writeScenario(name, db) {
     const pr = 9000 + issue + (attempt - 1) * 100;
     const ev = evidenceSummaryComment(TRUSTED_ORCHESTRATOR, "orchestrator", id, "integration", "pr", null, 1, at);
     const body = { ...prOnlyBody, run_id: id, pr: { number: pr, url: "https://github.com/o/r/pull/" + pr },
-      escaped_defects: [{ ...defect, at: "2026-09-01T00:0" + attempt + ":00Z", missed_stage: stage, finder, class: cls }],
+      escaped_defects: chain([{ ...defect, at: "2026-09-01T00:0" + attempt + ":00Z", missed_stage: stage, finder, class: cls }]),
       evidence_comments: [{ ...prOnlyBody.evidence_comments[0], id: String(ev.id), digest: payloadDigest(ev.body),
         marker: { ...prOnlyBody.evidence_comments[0].marker, run_id: id } }] };
     const dir = path.join("${tmp}", "local-records", id);
@@ -2993,6 +2994,22 @@ function writeScenario(name, db) {
     aggregate.issues.push({ number: pr, pull_request: {} });
     aggregate.comments[pr] = [ev];
   }
+  // Valid digests isolate time, schema and tie failures from chain corruption.
+  const versions = {
+    unsafe: [{ ...defect, introducing_pr: 9007199254740992 }],
+    invalid: [{ ...defect, at: "2026-09-31T00:00:00Z" }],
+    backwards: [{ ...defect, at: "2026-09-01T00:00:01Z" }, defect],
+  };
+  const first = { ...defect, missed_stage: "verify", finder: "old", class: "old-class", at: "2026-09-01T00:01:00Z" };
+  versions.tie = [first];
+  versions.conflict = [{ ...first, class: "different" }];
+  const retry = JSON.parse(readFileSync(path.join("${tmp}", "local-records/run-801-2/run.json")));
+  for (const [name, entries] of Object.entries(versions)) {
+    writeFileSync(path.join("${tmp}", name + "-retry.json"), JSON.stringify({ ...retry, escaped_defects: chain(entries) }));
+  }
+  writeFileSync(path.join("${tmp}", "ended-retry.json"), JSON.stringify({
+    ...retry, outcome: "abandoned", outcome_transitions: chain([{ at, outcome: "abandoned" }]),
+  }));
   writeScenario("escapes", aggregate);
 
   const unverifiedRunId = "run-189-unverified-pr";
@@ -4465,6 +4482,33 @@ out="$("${escape_stats[@]}" --json)"
 jq -e '.escapes.incomplete_issues == [801] and .escapes.total == 2 and .escapes.recurring_classes == {}' <<<"$out" >/dev/null ||
     fail "a missing retry must not leave an older attribution final: $out"
 mv "$tmp/hidden-801" "$tmp/local-records/run-801-2"
+echo "== a recognizable malformed PR retry excludes the earlier attribution =="
+jq '.comments["9901"][0].body = "<!-- dev-flow-v2-evidence: {\"run_id\":\"run-801-2\"} -->"' "$DFSTATS_DB" >"$tmp/broken-retry.json"
+out="$(DFSTATS_DB="$tmp/broken-retry.json" "${escape_stats[@]}" --json)"
+jq -e '.escapes.incomplete_issues == [801] and .escapes.incomplete_prs == [9901] and .escapes.total == 2' <<<"$out" >/dev/null ||
+    fail "malformed PR retry left a stale issue attribution: $out"
+jq '(.comments["9901"][0].body, .comments["9801"][0].body) |= sub("run-801-[12]"; "unbound")' "$DFSTATS_DB" >"$tmp/two-unbound.json"
+out="$(DFSTATS_DB="$tmp/two-unbound.json" "${escape_stats[@]}" --json)"
+jq -e '.escapes.incomplete_prs == [9801,9901]' <<<"$out" >/dev/null || fail "lost unbound PR: $out"
+
+retry="$tmp/local-records/run-801-2/run.json"
+cp "$retry" "$tmp/original-retry.json"
+for version in tie conflict unsafe invalid backwards ended; do
+    cp "$tmp/$version-retry.json" "$retry"
+    out="$("${escape_stats[@]}" --json)"
+    if [ "$version" = tie ]; then
+        jq -e '.escapes.incomplete_issues == [] and .escapes.total == 3 and .escapes.by_finder.old == 1' <<<"$out" >/dev/null ||
+            fail "identical tie must count once: $out"
+    else
+        jq -e '.escapes.incomplete_issues == [801] and .escapes.total == 2' <<<"$out" >/dev/null ||
+            fail "invalid retry ($version) left a stale issue attribution: $out"
+    fi
+done
+rc=0
+cp "$tmp/unsafe-retry.json" "$retry"
+"${escape_stats[@]}" --run run-801-2 --json >"$tmp/unsafe-result" 2>&1 || rc=$?
+[ "$rc" = 3 ] && grep -Fq '9007199254740991' "$tmp/unsafe-result" || fail "unsafe PR was not rejected by schema: $(cat "$tmp/unsafe-result")"
+cp "$tmp/original-retry.json" "$retry"
 for flag in record-dir repo-root exit-script; do
     rc=0
     "${escape_stats[@]}" "--$flag" "$tmp/no-such-path" >"$tmp/invalid-path" 2>&1 || rc=$?
@@ -4626,6 +4670,8 @@ echo "$out" | jq -e '.status == "evidence-only" and (.marker_facts | length) == 
     fail "current configured-set trust: expected evidence without registry history, got: $out"
 
 echo "== duplicate issue bindings make attribution incomplete =="
+out="$("${escape_stats[@]}" --json)"
+jq -e '.escapes.total == 1' <<<"$out" >/dev/null || fail "single binding must contribute before duplication: $out"
 jq '.issues += [{number:188,pull_request:null}] | .comments["188"] = .comments["187"]' "$DFSTATS_DB" >"$tmp/ambiguous.json"
 out="$(DFSTATS_DB="$tmp/ambiguous.json" "${escape_stats[@]}" --json)"
 jq -e '.escapes.incomplete_issues == [187,188] and .escapes.total == 0' <<<"$out" >/dev/null ||
@@ -4661,16 +4707,39 @@ out="$(DFSTATS_DB="$tmp/combined.json" "${escape_stats[@]}" --json)"
 jq -e --argjson baseline "$baseline" '.escapes.total == 1 and .unattended_success_count == 1 and
     del(.escapes) == ($baseline | del(.escapes))' <<<"$out" >/dev/null || fail "escape changed cohort: $out"
 
-echo "== invalid calendar dates and backdated corrections cannot become a partial history =="
+echo "== every correction must authenticate before applying a cutoff =="
 run_file="$tmp/local-records/$run_id/run.json"
 cp "$run_file" "$tmp/escape-original"
-for invalid in 2026-02-30T00:00:00Z 2026-09-01T00:00:00Z 2026-09-31T00:00:00Z; do
-    jq --arg at "$invalid" '.escaped_defects[1].at = $at' "$tmp/escape-original" >"$run_file"
+for index in 0 1; do
+    jq --argjson index "$index" '.escaped_defects[$index].class = "changed"' "$tmp/escape-original" >"$run_file"
     out="$("${escape_stats[@]}" --as-of 2026-09-01T00:30:00Z --json)"
     jq -e '.escapes.incomplete_issues == [188] and .escapes.total == 0' <<<"$out" >/dev/null ||
-        fail "broken correction chronology was trusted: $out"
+        fail "tampered entry $index trusted: $out"
 done
+echo "== corrupt retained input cannot suppress the unaffected success cohort =="
 cp "$tmp/escape-original" "$run_file"
+# Select by issue marker so malformed run.json reaches the retained loader
+# without first being discarded by the optional PR binding probe.
+jq -s '.[0] as $legacy | .[1] as $current | $legacy | .issues += $current.issues |
+    .comments += $current.comments' "$tmp/scenarios/happy.json" "$tmp/scenarios/arbitrary-evidence-run.json" >"$tmp/combined-issue.json"
+baseline="$(DFSTATS_DB="$tmp/combined-issue.json" node "$stats" --repo o/r --trusted-actor-id 9001 --json)"
+run_file="$tmp/local-records/$(meta arbitrary-evidence-run .meta.runId)/run.json"
+cp "$run_file" "$tmp/issue-original"
+for damage in null nested directory; do
+    case "$damage" in
+    null) echo null >"$run_file" ;;
+    nested) jq '.stage_transitions = [null]' "$tmp/issue-original" >"$run_file" ;;
+    directory)
+        mv "$run_file" "$tmp/bad-input"
+        mkdir "$run_file"
+        ;;
+    esac
+    out="$(DFSTATS_DB="$tmp/combined-issue.json" "${escape_stats[@]}" --json)"
+    jq -e --argjson baseline "$baseline" '.escapes.incomplete_issues == [187] and .escapes.total == 0 and
+        del(.escapes) == ($baseline | del(.escapes))' <<<"$out" >/dev/null || fail "bad local input ($damage): $out"
+done
+rmdir "$run_file"
+cp "$tmp/issue-original" "$run_file"
 
 echo "== malformed trusted PR evidence propagates beyond the local binding probe =="
 cp "$tmp/scenarios/evidence-pr-only.json" "$tmp/scenarios/evidence-pr-only.json.saved"

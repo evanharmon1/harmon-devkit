@@ -1030,6 +1030,7 @@ export function releaseSlateLock({ root, slate, session, ownerToken = process.en
 
 const OUTCOME_FIELDS = ['outcome', 'at']
 const TAKEOVER_FIELDS = ['kind', 'slate', 'session', 'actor', 'reason', 'pr', 'terminal_digest', 'at', 'head', 'gate_fingerprint']
+const ESCAPE_FIELDS = ['introducing_pr', 'missed_stage', 'finder', 'class', 'at']
 const PR_FIELDS = ['number', 'url', 'bound_at']
 
 function appendChain(entries, fields, content) {
@@ -1917,7 +1918,8 @@ const MUTATORS = {
     }
     return `remediation recovery for stage_transitions[${index}]`
   },
-  'escaped-defect'(record, args) {
+  'escaped-defect'(record, args, { atExplicit }) {
+    if (!atExplicit) args.at = new Date().toISOString()
     guardTimestamp(record, args.at)
     const pr = Number(args['introducing-pr'])
     if (!/^[1-9][0-9]*$/.test(args['introducing-pr']) || !Number.isSafeInteger(pr)) {
@@ -1931,7 +1933,7 @@ const MUTATORS = {
     const previous = history.at(-1)
     if (previous && Object.keys(entry).every((key) => entry[key] === previous[key])) return null
     if (previous && !isBefore(previous.at, args.at)) throw new Refusal('a correction requires a later timestamp')
-    history.push({ ...entry, at: args.at })
+    record.escaped_defects = appendChain(history, ESCAPE_FIELDS, { ...entry, at: args.at })
     return 'escaped defect attribution'
   },
   intervention(record, args, context) {
@@ -2175,6 +2177,11 @@ function recordMutation(command, args, { check = false } = {}) {
     if (command === 'transition' && args.stage === 'implement') {
       const retained = currentPlan(root, slate)?.retained_lanes?.find((entry) => entry.lane.run_id === runId)
       if (retained && retained.state !== 'working') throw new Refusal('retained lane must pass reactivation admission before a fix round')
+    }
+    const lastEscape = record.escaped_defects?.at(-1)
+    if (lastEscape && record.outcome === null && (command === 'close' || command === 'promote')) {
+      if (!atExplicit) args.at = new Date().toISOString()
+      if (isBefore(args.at, lastEscape.at)) throw new Refusal('a run cannot end before its last escape attribution')
     }
     const candidate = check ? structuredClone(record) : record
     const mutation = MUTATORS[command](candidate, args, { common, root, slate, recordDigest, atExplicit, holdPointerLock })
@@ -4871,7 +4878,11 @@ function main(argv) {
   }
   if (command === 'escaped-defect') {
     const flags = new Set(['slate', 'session', 'owner-token', 'run-id', 'introducing-pr', 'missed-stage', 'finder', 'class', 'at'])
-    return recordMutation(command, parseFlags(rest, flags, new Set()))
+    const args = parseFlags(rest, flags, new Set())
+    for (const flag of ['missed-stage', 'finder', 'class']) {
+      if (!/^[a-z0-9][a-z0-9-]*$/.test(args[flag] ?? '')) throw new UsageError(`--${flag} requires a slug`)
+    }
+    return recordMutation(command, args)
   }
   if (command === 'solo-init') return soloInit(parseFlags(rest, VALUE_FLAGS, BOOLEAN_FLAGS, new Set(['operator-pin'])))
   if (command === 'lane-init') {
@@ -4911,7 +4922,7 @@ function main(argv) {
   }
   if (Object.hasOwn(SIDE_EFFECTS, command ?? '')) return sideEffectWrite(command, parseFlags(rest))
   if (!Object.hasOwn(MUTATORS, command ?? '')) {
-    throw new UsageError('run-record.mjs transition|directive|directive-state|recover-remediation|authorize-cap|upward-override|revoke-upward-override|intervention|integration-review-capture|settle-retained-review|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|slot-failure|adjudicate|ledger|lock … (see the header)')
+    throw new UsageError('run-record.mjs escaped-defect|transition|directive|directive-state|recover-remediation|authorize-cap|upward-override|revoke-upward-override|intervention|integration-review-capture|settle-retained-review|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|slot-failure|adjudicate|ledger|lock … (see the header)')
   }
   return recordMutation(command, parseScopeFlags(parseFlags(rest, VALUE_FLAGS, BOOLEAN_FLAGS, new Set(['finder-state']))))
 }

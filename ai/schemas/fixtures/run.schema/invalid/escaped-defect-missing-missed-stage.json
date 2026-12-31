@@ -23,7 +23,10 @@
       "introducing_pr": 123,
       "finder": "bot",
       "at": "2026-08-29T09:00:00Z",
-      "class": "stale-cache"
+      "class": "stale-cache",
+      "prev_digest": "genesis",
+      "digest": "19c16521a6e8f51ccf0afe46db6e252db655b168a97e1d1fcab577268957ae78",
+      "seq": 0
     }
   ]
 }

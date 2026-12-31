@@ -23,7 +23,10 @@
       "introducing_pr": 123,
       "missed_stage": "challenge",
       "finder": "bot",
-      "at": "2026-08-29T09:00:00Z"
+      "at": "2026-08-29T09:00:00Z",
+      "prev_digest": "genesis",
+      "digest": "3e3ccb7a6c2666f4f3ad52187abb7b66ca0af682750d821cbe1facdc1e23b2bf",
+      "seq": 0
     }
   ]
 }
