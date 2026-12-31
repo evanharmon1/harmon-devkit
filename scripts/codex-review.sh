@@ -603,7 +603,7 @@ fi
 # scope — untracked files included — can be silently skipped. Unconditional:
 # the backstop above guarantees a non-empty manifest, so a "if we have one"
 # test here would be dead code implying an empty-manifest run is reachable.
-[ "$envelope_mode" = false ] || review_envelope_context codex codex
+[ "$envelope_mode" = false ] || review_envelope_context codex codex "$review_model"
 instructions="${instructions}
 
 Authoritative changed-file manifest from git for this scope (status + path;

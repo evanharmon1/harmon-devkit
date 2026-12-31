@@ -1709,7 +1709,13 @@ const MUTATORS = {
     record.stage_transitions.push({ stage, entered_at: args.at, ...(epoch ? { epoch } : {}), ...(remediation ? { remediation } : {}) })
     // dev-flow-exit reads the active stage from the receipts sequence, so the
     // transition and its receipt land in the same candidate.
-    record.receipts = [...(record.receipts ?? []), { kind: 'transition', stage, entered_at: args.at }]
+    const receipt = { kind: 'transition', stage, entered_at: args.at }
+    // Passes are already ordered here. Only a round with no pass needs
+    // the prefix of the append-only failure list visible at this entry.
+    if (epoch && epoch.invocations > stageInvocations({ receipts: record.receipts }, stage)) {
+      receipt.slot_failure_count = record.slot_failures.length
+    }
+    record.receipts = [...(record.receipts ?? []), receipt]
     return afterValidate ? { summary: `transition → ${stage}`, afterValidate } : `transition → ${stage}`
   },
   'authorize-cap'(record, args) {
@@ -3577,6 +3583,32 @@ function resolvedSlots(record, runDir, stage, policy = readJson(join(runDir, 'po
   return new Set([...(policy?.stages?.[stage]?.finders ?? []), ...selected])
 }
 
+// Check the same producer before disclosing history and before recording a
+// pass. Only the writer reports the detailed reason, which can quote input.
+export function producerRefusal(resolution, slots, { stage, slot, finder, producer }) {
+  const role = stage === 'challenge' ? 'challenger' : 'reviewer'
+  // A producer may report the bottom rung in either spelling (`micro`, or its
+  // deprecated alias `local`); rank it in the spelling the run's ladder declares.
+  const order = Array.isArray(resolution?.tier_order) ? resolution.tier_order : null
+  const resolvedTier = resolution?.roles?.[role]?.tier
+  // An agent finder (harmon-devkit#2298) is admitted, at every tier, only as the
+  // producer this run's own policy resolved for it: harness, model and tier, in
+  // its own slot as a primary or in a primary's as a fallback.
+  const own = [resolution?.finder_models?.[stage]].flat().find((entry) => entry?.kind === 'agent' && entry.finder === finder)
+  if (own !== undefined) {
+    const { harness, model, tier } = producer ?? {}
+    const primaries = resolution.policy_schema_version === 3 ? [...slots] : resolution.stages?.[stage]?.finders
+    const ownSlot = own.slot === 'primary' ? slot === own.finder : own.slot === 'fallback' && primaries?.includes(slot)
+    if (!ownSlot || order === null || own.model === null || harness !== own.harness || model !== own.cli_model || canonicalTier(tier, order) !== canonicalTier(own.tier, order)) {
+      return `${harness}, ${model} at tier ${tier} in slot ${slot} is not the producer this run's policy resolved for agent finder ${own.finder}`
+    }
+  } else if (order !== null && typeof resolvedTier === 'string' && order.includes(resolvedTier) &&
+      !(order.indexOf(canonicalTier(producer?.tier, order)) >= order.indexOf(resolvedTier))) {
+    return `its producer tier ${JSON.stringify(producer?.tier)} is below the run's resolved ${role} tier ${resolvedTier}`
+  }
+  return null
+}
+
 // admitPass — the receipt invariant: a pass is evidence only when it is a
 // completed pass for a configured slot of the active stage, for that stage's
 // next unadjudicated round, of the branch head under review — the same head
@@ -3597,26 +3629,9 @@ function admitPass(record, envelope, runDir) {
   const role = stage === 'challenge' ? 'challenger' : 'reviewer'
   if (envelope.role !== role) refuse(`stage ${stage} is filled only by a ${role} envelope, not ${envelope.role}`)
   const resolution = readJson(join(runDir, 'policy.json'), 'run policy projection')
-  // A producer may report the bottom rung in either spelling (`micro`, or its
-  // deprecated alias `local`); rank it in the spelling the run's ladder declares.
-  const order = Array.isArray(resolution?.tier_order) ? resolution.tier_order : null
-  const resolvedTier = resolution?.roles?.[role]?.tier
-  // An agent finder (harmon-devkit#2298) is admitted, at every tier, only as the
-  // producer this run's own policy resolved for it: harness, model and tier, in
-  // its own slot as a primary or in a primary's as a fallback.
   const slots = resolvedSlots(record, runDir, stage, resolution)
-  const own = [resolution?.finder_models?.[stage]].flat().find((entry) => entry?.kind === 'agent' && entry.finder === envelope.payload.finder)
-  if (own !== undefined) {
-    const { harness, model, tier } = envelope.producer ?? {}
-    const primaries = resolution.policy_schema_version === 3 ? [...slots] : resolution.stages?.[stage]?.finders
-    const ownSlot = own.slot === 'primary' ? slot === own.finder : own.slot === 'fallback' && primaries?.includes(slot)
-    if (!ownSlot || order === null || own.model === null || harness !== own.harness || model !== own.cli_model || canonicalTier(tier, order) !== canonicalTier(own.tier, order)) {
-      refuse(`${harness}, ${model} at tier ${tier} in slot ${slot} is not the producer this run's policy resolved for agent finder ${own.finder}`)
-    }
-  } else if (order !== null && typeof resolvedTier === 'string' && order.includes(resolvedTier) &&
-      !(order.indexOf(canonicalTier(envelope.producer?.tier, order)) >= order.indexOf(resolvedTier))) {
-    refuse(`its producer tier ${JSON.stringify(envelope.producer?.tier)} is below the run's resolved ${role} tier ${resolvedTier}`)
-  }
+  const reason = producerRefusal(resolution, slots, { stage, slot, finder: envelope.payload.finder, producer: envelope.producer })
+  if (reason) refuse(reason)
   const active = record.stage_transitions.at(-1)
   if (active.stage !== stage) refuse(`the run's active stage is ${active.stage}`)
   if (!slots.has(slot)) refuse(`slot ${slot} is not a configured ${stage} finder (${[...slots].join(', ') || 'none'})`)

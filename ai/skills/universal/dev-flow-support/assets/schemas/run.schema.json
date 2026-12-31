@@ -154,6 +154,11 @@
             "required": ["kind", "stage"],
             "properties": {
               "kind": { "const": "transition" },
+              "slot_failure_count": {
+                "description": "Length of the slot_failures prefix at confidence stage entry when the last invocation had no pass receipt.",
+                "type": "integer",
+                "minimum": 1
+              },
               "stage": {
                 "enum": [
                   "kickoff", "claim", "explore", "plan", "implement", "verify",
