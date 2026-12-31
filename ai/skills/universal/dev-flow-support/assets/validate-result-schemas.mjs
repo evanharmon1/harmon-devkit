@@ -2433,6 +2433,17 @@ function checkRunChronology(document, errors) {
     : document.outcome !== null && document.outcome_transitions.length > 0
       ? document.outcome_transitions.reduce((latest, entry) => Math.max(latest, Date.parse(entry.at)), -Infinity)
       : null
+  // The writer compares the last stored attribution on retry. Its physical
+  // order must agree with the chain, even if a sorted copy would verify.
+  let previousEscape = -Infinity
+  for (const [index, entry] of (document.escaped_defects ?? []).entries()) {
+    const at = Date.parse(entry.at)
+    if (entry.seq !== index || at <= previousEscape || at < Date.parse(startedAt) ||
+        (terminalTime !== null && at > terminalTime)) {
+      errors.push(`$run.escaped_defects[${index}]: attribution must follow chain order and increase strictly within the run lifetime`)
+    }
+    previousEscape = at
+  }
   for (const [index, split] of (document.splits ?? []).entries()) {
     const splitTime = Date.parse(split.split_at)
     const inStage = transitions.some((transition, transitionIndex) =>
@@ -2593,6 +2604,7 @@ function checkTakeoverHistory(document, errors) {
 // absent or present-but-undefined after a lookup); a small, purpose-built
 // duplicate of dev-flow-stats.mjs's own canonicalJson/entryDigest instead.
 const CHAIN_CONTENT_FIELDS = {
+  escaped_defects: ['introducing_pr', 'missed_stage', 'finder', 'class', 'at'],
   evidence_registrations: ['id', 'author_actor_id', 'login', 'payload_digest', 'marker', 'registered_at'],
   pr_bindings: ['number', 'url', 'bound_at'],
   outcome_transitions: ['outcome', 'at'],

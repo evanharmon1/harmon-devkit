@@ -1921,14 +1921,7 @@ const MUTATORS = {
   'escaped-defect'(record, args, { atExplicit }) {
     if (!atExplicit) args.at = new Date().toISOString()
     guardTimestamp(record, args.at)
-    const pr = Number(args['introducing-pr'])
-    if (!/^[1-9][0-9]*$/.test(args['introducing-pr']) || !Number.isSafeInteger(pr)) {
-      throw new UsageError('--introducing-pr must be a positive safe integer')
-    }
-    if (new Date(args.at).toISOString().slice(0, 19) !== args.at.slice(0, 19)) {
-      throw new UsageError('--at must be a valid calendar timestamp')
-    }
-    const entry = { introducing_pr: pr, missed_stage: args['missed-stage'], finder: args.finder, class: args.class }
+    const entry = { introducing_pr: Number(args['introducing-pr']), missed_stage: args['missed-stage'], finder: args.finder, class: args.class }
     const history = record.escaped_defects ??= []
     const previous = history.at(-1)
     if (previous && Object.keys(entry).every((key) => entry[key] === previous[key])) return null
@@ -4879,8 +4872,21 @@ function main(argv) {
   if (command === 'escaped-defect') {
     const flags = new Set(['slate', 'session', 'owner-token', 'run-id', 'introducing-pr', 'missed-stage', 'finder', 'class', 'at'])
     const args = parseFlags(rest, flags, new Set())
-    for (const flag of ['missed-stage', 'finder', 'class']) {
-      if (!/^[a-z0-9][a-z0-9-]*$/.test(args[flag] ?? '')) throw new UsageError(`--${flag} requires a slug`)
+    const pr = args['introducing-pr']
+    if (!/^[1-9][0-9]*$/.test(pr) || !Number.isSafeInteger(Number(pr))) {
+      throw new UsageError('--introducing-pr must be a positive safe integer')
+    }
+    const schema = readJson(join(ASSET_DIR, 'schemas', 'run.schema.json'), 'run schema')
+    const fields = schema.properties.escaped_defects.items.properties
+    if (!fields.missed_stage.enum.includes(args['missed-stage'])) throw new UsageError('--missed-stage requires a known stage')
+    for (const flag of ['finder', 'class']) {
+      if (!new RegExp(fields[flag].pattern).test(args[flag] ?? '')) throw new UsageError(`--${flag} requires a slug`)
+    }
+    if (args.at !== undefined) {
+      const at = resolveAt(args.at)
+      if (!new RegExp(fields.at.pattern).test(at)) throw new UsageError('--at supports at most millisecond precision')
+      if (new Date(at).toISOString().slice(0, 19) !== at.slice(0, 19)) throw new UsageError('--at must be a valid calendar timestamp')
+      if (Date.parse(at) > Date.now()) throw new UsageError('--at must not be in the future')
     }
     return recordMutation(command, args)
   }
