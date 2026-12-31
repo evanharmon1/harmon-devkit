@@ -164,6 +164,31 @@ Keep any required runner flags. If the prefix or trusted runner is unavailable,
 or lease verification fails, stop. Never substitute a helper from the feature
 worktree or retry the gate without its prefix.
 
+**Pre-PR gate for a leased lane.** The run owner uses the merge base's own
+`advance-to-integration.sh` for changes to policy, the registry or the support
+package. When the trusted command verifies the lease itself, invoke it once
+without a prefix. If the merge-base copy predates lease support and runs
+`pre_pr` directly, wrap the **entire older command** as follows.
+
+Enter the leased worktree root with the original `DEVFLOW_GATE_DIR` setting.
+Replace `<gate prefix>` with the exact `node …/provision-lane.mjs run ID --`
+prefix from the lane brief or standalone setup. Verify the launcher is the
+trusted external provisioning copy and the grant belongs to this checkout.
+For a bound run, match the ID against `lane-lease.json` for the active run
+and generation. Stop if any identity, launcher or pool is uncertain or the
+prefix refuses. Never guess an ID or use helpers from the feature worktree.
+
+Set `base_support` to the absolute path of the trusted merge base's
+`dev-flow-support/assets`. Keep the normal advance arguments, including the
+same merge-base policy inputs, in the Bash array `advance_args`. Omit
+`--repo-root` from the array and supply the owner token only through
+`RUN_RECORD_OWNER_TOKEN` in the command environment. Keep the merge base's
+engine by omitting `--exit-engine`. Run once, with no separate gate invocation.
+
+```bash
+<gate prefix> bash "${base_support:?}/advance-to-integration.sh" --repo-root "$PWD" "${advance_args[@]}"
+```
+
 **In an orchestrated slate the lane starts its own full gate, with the command
 in its brief.** `lane-brief-values.mjs` writes the finished command into the
 brief: the runner of the checkout that provisioned the lane, and the record
