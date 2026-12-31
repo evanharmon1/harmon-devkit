@@ -839,8 +839,12 @@ have caught it and the finder that missed it independently. Never infer the
 stage from a reviewer. Reuse a specific defect class such as `stale-cache`
 across issues. Leave ordinary runs unannotated.
 
-The slate owner copies verified attribution from the issue into the open
-fix run using the locked writer. Use the same-repository PR number, missed
+When a fix run opens, the lock owner checks the issue's **Provenance**.
+On startup or retry, skip capture if `escaped_defects` already has entries
+so human corrections stand. Otherwise record verified attribution before
+the run can end. Never create a run for attribution or infer missing details.
+
+Use the locked writer with the same-repository PR number, missed
 stage, finder slug (or `unknown`), and class slug. Supply the owner token
 from lock acquisition explicitly on each call. Here `$support` names the
 support assets directory and `$owner_token` stands for the session's token.
@@ -859,12 +863,17 @@ For a retry that may arrive after another correction, supply the original
 UTC timestamp with `--at` on both attempts. A stale correction is refused.
 Without that timestamp, replaying an older value records a new correction.
 
-Use `dev-flow-stats.mjs --repo "$repo" --trusted-actor-id "$actor" --record-dir "$runs"`
-with the parent of the retained run directories. Retro counts the latest
-attribution per fix issue within the reporting window. Conflicting values
-at the latest timestamp make that issue incomplete. For each recurring
-class, search for an existing deterministic check issue and follow §3 to
-file or update it with examples and a regression test proposal.
+Use `dev-flow-stats.mjs --repo "$repo" --trusted-actor-id "$actor" --record-dir "$runs" --repo-root "$policy_root"`
+with the parent of the retained run directories as `$runs`. For copied archives,
+point `$policy_root` at the checkout whose `.devflow.toml` governs the runs.
+Inside that checkout, including subdirectories, `--repo-root` defaults to its
+Git root. Evidence and confidence-stage exit checks still apply.
+
+Retro counts the latest attribution per fix issue within the reporting
+window. Conflicting values at the latest timestamp make that issue
+incomplete. For each recurring class, search for an existing deterministic
+check issue and follow §3 to file or update it with examples and a
+regression test proposal.
 
 ### Human tasks go to a collector, not a criterion
 
