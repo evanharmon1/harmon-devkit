@@ -607,7 +607,17 @@ pass "legacy and digested confidence receipts validate, malformed digests do not
         "$repo/ai/schemas/fixtures/result.challenger.schema/valid/empty-findings.json" >"$tmp/cut-pass.json"
     cut_write receipt --pass "$tmp/cut-pass.json"
     jq -n --arg head "$head" '{schema:2,run_id:"run-cut",stage:"challenge",round:1,reviewed_head:$head,adjudications:[]}' >"$tmp/cut-adj.json"
+    cut_pass="$dir/passes/challenge-r1-codex-adversarial.json"
+    cut_adj="$dir/adjudications/challenge-r1.json"
+    jq '.producer.model = "replacement"' "$tmp/cut-pass.json" >"$cut_pass"
+    expect_refused "replacement before adjudication" "pass digest mismatch" cut_write adjudicate --file "$tmp/cut-adj.json"
+    [ ! -e "$cut_adj" ] || fail "a replaced pass consumed the immutable adjudication slot"
+    jq -c . "$tmp/cut-pass.json" >"$cut_pass"
+    expect_refused "reformatted pass before adjudication" "pass digest mismatch" cut_write adjudicate --file "$tmp/cut-adj.json"
+    [ ! -e "$cut_adj" ] || fail "a reformatted pass consumed the immutable adjudication slot"
+    cp "$tmp/cut-pass.json" "$cut_pass"
     cut_write adjudicate --file "$tmp/cut-adj.json"
+    cmp -s "$tmp/cut-adj.json" "$cut_adj" || fail "restored pass did not allow the original adjudication"
     jq --arg head "$head" '.slot_failures = [{stage:"challenge",round:2,slot:"codex-adversarial",reason:"finder_unavailable",head:$head}]' \
         "$dir/run.json" >"$tmp/cut-run.json"
     cp "$tmp/cut-run.json" "$dir/run.json"
@@ -6514,7 +6524,7 @@ JS
     write_plan s-agent 902298:run-agent-finder
     acquire s-agent alice
     af_dir="$state/runs/$af"
-    printf '{"branch":"fixture-%s"}\n' "$af" >"$af_dir/branch.json"
+    printf '{"version":1,"run_id":"%s","branch":"fixture-%s"}\n' "$af" "$af" >"$af_dir/branch.json"
     node "$asset_dir/devflow-policy.mjs" resolve --policy "$repo/.devflow.toml" --registry "$repo/agent-registry.json" \
         --taskfile-dir "$source_root" --rigor deep --add-finder challenge:gemini-low --json >"$af_dir/policy.json"
     slate=s-agent
@@ -6637,7 +6647,7 @@ ROWS
     new_run "$af"
     write_plan "$slate" "902299:$af"
     acquire "$slate" alice
-    cp "$state/runs/run-agent-finder/branch.json" "$af_dir/branch.json"
+    jq --arg run "$af" '.run_id = $run' "$state/runs/run-agent-finder/branch.json" >"$af_dir/branch.json"
     node "$asset_dir/devflow-policy.mjs" resolve --policy "$repo/.devflow.toml" --registry "$repo/agent-registry.json" --taskfile-dir "$source_root" \
         --rigor deep --add-finder review:gemini-reviewer --add-finder review:claude-reviewer --json >"$af_dir/policy.json"
     for step in claim:1 implement:2 verify:3 review:4; do

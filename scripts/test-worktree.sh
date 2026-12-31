@@ -361,7 +361,18 @@ echo "==> only lane worktrees take leases and only completed removal returns the
     cp -R "$repo/ai/skills/universal/orchestrate" "$repo/ai/skills/universal/dev-flow-support" "$dest/"
     printf '%s\n' '// dev-flow lane lease protocol v3' 'import { writeFileSync } from "node:fs"; writeFileSync(process.env.OLD_HELPER_CALLED, "decoy"); process.exit(1)' >"$helper"
     printf 'dest: "./custom skills/"\nagents:\n  dest: .agents/skills\n' >"$manifest"
-    new custom-caller >/dev/null
+    bad_yq="$test_tmp/python-yq"
+    bad_jq="$test_tmp/unavailable-jq"
+    mkdir "$bad_yq" "$bad_jq"
+    printf '%s\n' '#!/bin/sh' 'echo "yq 3.4.3"' 'exit 2' >"$bad_yq/yq"
+    printf '%s\n' '#!/bin/sh' 'exit 127' >"$bad_jq/jq"
+    chmod +x "$bad_yq/yq" "$bad_jq/jq"
+    for tools in "$bad_yq" "$bad_jq"; do
+        if PATH="$tools:$PATH" new no-parser --lane >"$test_tmp/preflight" 2>&1; then fail "accepted incompatible parser"; fi
+        grep -q 'Mike Farah yq v4 and jq' "$test_tmp/preflight" || fail "missing parser remedy: $(cat "$test_tmp/preflight")"
+        refute_exists "$fixture/.worktrees/no-parser" "parser check came after checkout"
+    done
+    PATH="$bad_yq:$bad_jq:$PATH" new custom-caller >/dev/null
     caller="$fixture/.worktrees/custom-caller"
     printf 'dest: .agents/skills\n' >"$caller/.skills-sync.yaml"
     new_in "$caller" custom --lane >/dev/null || fail "configured installation with spaces was ignored"
@@ -370,6 +381,11 @@ echo "==> only lane worktrees take leases and only completed removal returns the
     refute_exists "$DEVFLOW_GATE_DIR/lane-0.json" "configured helper missed release"
     unlink "$caller/.skills-sync.yaml"
     rm_wt custom-caller >/dev/null
+    new deferred-parser --lane >/dev/null
+    PATH="$bad_jq:$PATH" rm_wt deferred-parser >"$test_tmp/deferred-parser.log" 2>&1
+    grep -q 'Mike Farah yq v4 and jq' "$test_tmp/deferred-parser.log" || fail "missing cleanup parser remedy"
+    grep -q 'lease cleanup deferred' "$test_tmp/deferred-parser.log" || fail "missing deferred cleanup notice"
+    (cd "$fixture" && node "$dest/orchestrate/assets/provision-lane.mjs" release "$fixture/.git/worktrees/deferred-parser")
     new missing-custom --lane >/dev/null
     mv "$dest" "$test_tmp/outside"
     rm_wt missing-custom >"$test_tmp/missing-custom.log" 2>&1
@@ -396,7 +412,7 @@ echo "==> only lane worktrees take leases and only completed removal returns the
     lease_count() { find "$DEVFLOW_GATE_DIR" -name 'lane-*.json' | wc -l; }
     new ordinary >/dev/null
     [ "$(lease_count)" -eq 0 ] || fail "an ordinary worktree claimed a lease"
-    output="$(new leased --lane)"
+    output="$(PATH="$bad_yq:$bad_jq:$PATH" new leased --lane)"
     tree="$fixture/.worktrees/leased"
     admin="$(record_admin_dir_probe "$fixture" "$tree")"
     launcher="$(node "$helper" lease "$tree")"
