@@ -164,10 +164,19 @@ Keep any required runner flags. If the prefix or trusted runner is unavailable,
 or lease verification fails, stop. Never substitute a helper from the feature
 worktree or retry the gate without its prefix.
 
-**Pre-PR gate for a leased lane.** The run owner uses the merge base's own
-`advance-to-integration.sh` for changes to policy, the registry or the support
-package. When the trusted command verifies the lease itself, invoke it once
-without a prefix. If the merge-base copy predates lease support and runs
+**Pre-PR gate for a leased lane.** Before creating a run or writing any new
+fields, verify that the governing recorder, advance command's run writer,
+validators and schema support every planned field, including a pass receipt's
+`digest` and `escaped_defects` when used. For changes to policy, the registry
+or the support package, use the merge base's recorder and
+`advance-to-integration.sh` together. Keep the same approved package
+throughout the run.
+
+The external prefix supplies only the lease grant. If compatibility is
+unknown or a field is unsupported, stop before the write and preserve all
+evidence. Never strip fields or substitute tools from the feature worktree.
+When the trusted command verifies the lease itself, invoke it once without a
+prefix. If a compatible merge-base copy predates lease support and runs
 `pre_pr` directly, wrap the **entire older command** as follows.
 
 Enter the leased worktree root with the original `DEVFLOW_GATE_DIR` setting.

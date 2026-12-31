@@ -523,7 +523,11 @@ not the repository the PR targets (the evidence helper binds its destination
 to `origin`), or `solo-init` refuses (below): say so in the PR body and carry
 on with the inline procedure.
 
-1. **Reserve.** Save step 3's `devflow-policy.mjs resolve --json` output to a
+1. **Reserve.** Before creating or updating a fix run, check compatibility
+   under `track-work` § Escaped defects. If recording is unavailable and no
+   run exists, follow the inline procedure with the PR body disclosure above.
+   Never discard an existing run to take that fallback.
+   Save step 3's `devflow-policy.mjs resolve --json` output to a
    scratch file, then:
 
    ```sh

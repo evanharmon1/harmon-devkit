@@ -32,6 +32,21 @@ from pathlib import Path
 
 skills = Path("ai/skills/universal")
 missing = []
+for skill, start, kickoff in [
+    ("orchestrate", "## Lane briefs", "node assets/provision-lane.mjs"),
+    ("orchestrate", "Where integrate §6 requires a fresh run", "--run-id <fresh-id>"),
+    ("implement", "1. **Reserve.**", 'node "$support_dir/run-record.mjs" lock acquire'),
+]:
+    text = (skills / skill / "SKILL.md").read_text()
+    begin = text.index(start)
+    before = " ".join(text[begin:text.index(kickoff, begin)].split())
+    if "`track-work` § Escaped defects" not in before or "compatibility" not in before:
+        missing.append(f"{skill} compatibility before {kickoff}")
+    if skill == "implement" and not all(term in before for term in (
+        "Before creating or updating a fix run", "recording is unavailable and no run exists",
+        "inline procedure with the PR body disclosure", "Never discard an existing run",
+    )):
+        missing.append("solo record compatibility and disclosed recordless fallback")
 for skill, start, end, owner in [
     ("orchestrate", "The command composes `run-record.mjs lane-init`", "`--policy` is the complete", "slate owner"),
     ("orchestrate", "Where integrate §6 requires a fresh run", "**Keep the session's live slate.", "slate owner"),
@@ -45,6 +60,10 @@ for skill, start, end, owner in [
     if skill == "orchestrate" and "only after successful activation" not in section:
         missing.append(f"activation before attribution after {start}")
 guide = (skills / "track-work/SKILL.md").read_text().split("### Escaped defects", 1)[1].split("\n### ", 1)[0]
+preflight = " ".join(guide.split("When a fix run opens", 1)[0].split())
+if not all(term in preflight for term in ("Before kickoff", "one governing", "read and write", "escaped_defects",
+                                          "merge base", "stop and escalate", "before changing", "candidate")):
+    missing.append("governing record package compatibility and refusal")
 if not all(term in " ".join(guide.split()) for term in ("only after successful activation", "including a successful retry",
                                                        "leave `run.json` unchanged")):
     missing.append("activation retry before attribution")

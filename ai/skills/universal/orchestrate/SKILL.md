@@ -718,11 +718,13 @@ or stale handoff cannot release a working retained lane. If the revision moved,
 repeat the live check before retrying. Initial handoff needs no revision flag.
 Handoff, re-handoff and terminal `done` bookkeeping never check either ceiling.
 
-Where integrate §6 requires a fresh run, pass `--run-id <fresh-id>` to
-`reactivate`, then initialize that retained lane with `run-record.mjs lane-init`
-and its immutable policy projection. The slate owner follows `track-work`
-§ Escaped defects only after successful activation, including a successful
-retry, and before handoff. For a retained lane, `lane-init` also
+Where integrate §6 requires a fresh run, the slate owner first checks
+compatibility for a fix as described in `track-work` § Escaped defects.
+Pass `--run-id <fresh-id>` to `reactivate`, then initialize that retained lane
+with `run-record.mjs lane-init` and its immutable policy projection. The slate
+owner records attribution under `track-work` § Escaped defects only after
+successful activation, including a successful retry, and before handoff.
+For a retained lane, `lane-init` also
 activates the monitor, creates `branch.json`, and advances the branch's active
 pointer to the next generation. Deliver its returned `branch`, `generation`,
 and `active_state_path` together with `run_id` and `record_directory` to the
@@ -1122,6 +1124,9 @@ Lane briefs consume the validated plan's last revision assignments, fences,
 overlap choices, and merge dependencies rather than reconstructing them from
 session prose.
 
+Before provisioning a fix, the slate owner checks record compatibility
+under `track-work` § Escaped defects.
+
 Use `assets/provision-lane.mjs` to render a PR-owning lane brief from the last validated plan revision.
 Run it from the conductor clone after preparing the lane facts and
 transactionally refreshing its claim:
@@ -1152,9 +1157,9 @@ the brief and report paths, and never mints, stores or prints an owner token.
 Inspect durable state after an operational failure; an existing run is never
 overwritten or silently resumed by provisioning.
 
-For a fix run, the slate owner follows `track-work` § Escaped defects only
-after successful activation by `provision-lane.mjs`, including a successful
-retry, and before dispatching the worker. If activation fails, leave
+For a fix run, the slate owner records attribution under `track-work`
+§ Escaped defects only after successful activation by `provision-lane.mjs`,
+including a successful retry, and before dispatching the worker. If activation fails, leave
 `run.json` unchanged until the retry succeeds.
 
 `--policy` is the complete trusted `devflow-policy.mjs resolve --json` output
