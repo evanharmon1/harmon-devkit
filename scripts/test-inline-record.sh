@@ -363,7 +363,7 @@ assert.match(write('receipt', '--pass', challengePass), /recorded pass receipt c
 assert.equal(readFileSync(join(record, 'passes', `challenge-r1-${challengeFinder}.json`), 'utf8'), returned)
 assert.match(write('receipt', '--pass', challengePass), /no change/)
 refused(slateArgs, ['receipt', '--pass', passFile('altered', envelope('challenger', 'challenge', 1, challengeFinder, [], { producer: { harness: 'codex-cli', model: 'other', tier: 'frontier' } }))], /immutable/)
-assert.deepEqual(read(runJson).receipts.filter((x) => x.kind === 'pass'), [{ kind: 'pass', file: `challenge-r1-${challengeFinder}` }])
+assert.deepEqual(read(runJson).receipts.filter((x) => x.kind === 'pass'), [{ kind: 'pass', file: `challenge-r1-${challengeFinder}`, digest: `sha256:${createHash('sha256').update(returned).digest('hex')}` }])
 pass('receipt accepts the plain text of a finder without a shell unchanged, publishes it no-clobber and appends exactly one receipt; a re-receipt is a no-op, a changed one refused')
 
 const adjudication = (stage, round, entries, { runId = RUN, reviewed = head } = {}) => ({ schema: 2, run_id: runId, stage, round, reviewed_head: reviewed, adjudications: entries })

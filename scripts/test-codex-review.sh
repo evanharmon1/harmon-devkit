@@ -2393,13 +2393,21 @@ reset_record() {
     printf '{"run_id":"run-941","initiated_by":"human","receipts":[{"kind":"transition","stage":"%s"}]}\n' "${1:-challenge}" >"${record}/run.json"
 }
 
+pass_digest() {
+    node -e 'console.log("sha256:" + require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"))' "$1"
+}
 receipt_pass() {
     local digest name
     name="$(basename "$1" .json)"
-    digest="$(node -e 'console.log("sha256:" + require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"))' "$1")"
+    digest="$(pass_digest "$1")"
     jq --arg digest "$digest" --arg file "$name" '.receipts += [{kind:"pass",file:$file,digest:$digest}]' \
         "$record/run.json" >"$record/run.new"
     mv "$record/run.new" "$record/run.json"
+}
+adjudicate_pass() {
+    jq '{schema:2, run_id:.run.run_id, stage:.payload.stage, round:.payload.round, reviewed_head:.head,
+        adjudications:[.payload.findings[] | {finding_id:.id, reviewer_priority:.priority,
+          adjudicated_priority:.priority, disposition:"fix", reason:"confirmed", evidence:"stub", override:null}]}' "$1" >"$2"
 }
 
 # payload FILE STAGE ROUND FINDER [JQ-FILTER] — a payload that binds the
@@ -2461,6 +2469,23 @@ STUB_REENTER="$record/run.json" STUB_PAYLOAD="$env_root/p.json" envelope_run cha
 [ "$rc" -eq 1 ] && [ ! -s "$env_root/out" ] && jq -e '.receipts | length == 4' "$record/run.json" >/dev/null ||
     fail "a stale first-round answer survived stage re-entry: $(cat "$env_root/err")"
 assert_nothing_published "stage re-entry"
+
+echo "==> envelope: a run that closes inside final answer validation cannot publish"
+reset_record
+cat >"$env_root/close-during-validation.mjs" <<'NODE'
+import {readFileSync, writeFileSync} from 'node:fs'
+if (process.argv[1]?.endsWith('/validate-result-schemas.mjs') && process.argv[2] === 'envelope' &&
+    process.argv[3]?.includes('/passes/.envelope.')) {
+  const file = process.env.STUB_CLOSE
+  writeFileSync(file, JSON.stringify({...JSON.parse(readFileSync(file)), outcome:'abandoned'}))
+}
+NODE
+rc=0
+NODE_OPTIONS="--import=$env_root/close-during-validation.mjs" STUB_CLOSE="$record/run.json" \
+    STUB_PAYLOAD="$env_root/p.json" envelope_run challenge >"$env_root/out" 2>"$env_root/err" || rc=$?
+jq -e '.outcome == "abandoned"' "$record/run.json" >/dev/null || fail "fixture did not close during validation"
+[ "$rc" -eq 1 ] && [ ! -s "$env_root/out" ] || fail "a run closed during validation still published"
+assert_nothing_published "closure during validation"
 
 echo "==> envelope: a valid challenge pass is bound, validated and published once"
 reset_record
@@ -2775,6 +2800,7 @@ payload "${env_root}/p.json" challenge 1 codex-adversarial
 STUB_PAYLOAD="${env_root}/p.json" envelope_run challenge >/dev/null 2>&1 || fail "own-slot publication failed"
 payload "${env_root}/sub.json" challenge 1 codex-adversarial '.slot = "copilot-adversarial" | .substitutes_for = "copilot-adversarial"'
 sub_pass="${record}/passes/challenge-r1-copilot-adversarial.json"
+echo '{"stages":{"challenge":{"finders":["copilot-adversarial"],"finder_fallbacks":["codex-adversarial"]}}}' >"$record/policy.json"
 ENV_SLOT=copilot-adversarial STUB_PAYLOAD="${env_root}/sub.json" envelope_run challenge >/dev/null 2>"${env_root}/err" ||
     fail "an orphan's ids were treated as reserved: $(cat "${env_root}/err")"
 jq -e '.payload.substitutes_for == "copilot-adversarial"' "$sub_pass" >/dev/null || fail "fallback pass lost substitutes_for"
@@ -2837,8 +2863,14 @@ jq '.receipts += [{kind:"transition",stage:"implement"}, {kind:"transition",stag
 cp "$env_root/run.json" "$record/run.json"
 payload "$env_root/r2.json" challenge 2 codex-adversarial \
     '.findings[0] |= (.fingerprint = "repeat-of:challenge-r1-codex-adversarial-1" | .provenance = "round:1")'
-ENV_ROUND=2 STUB_PROMPT="$env_root/prompt" STUB_PAYLOAD="$env_root/r2.json" envelope_run challenge >"$env_root/out" 2>"$env_root/err" ||
+echo '{"stages":{"challenge":{"finders":["codex-adversarial"]},"review":{"finders":["codex-verification"]}}}' >"$record/policy.json"
+mkdir -p "$ewd/tools"
+printf '#!/bin/sh\ntouch "%s"\ncat >/dev/null\necho "[]"\n' "$env_root/checkout-scanner" >"$ewd/tools/gitleaks"
+chmod +x "$ewd/tools/gitleaks"
+PATH="$ewd/tools:$PATH" ENV_ROUND=2 STUB_PROMPT="$env_root/prompt" STUB_PAYLOAD="$env_root/r2.json" envelope_run challenge >"$env_root/out" 2>"$env_root/err" ||
     fail "cross-head pass refused: $(cat "$env_root/err")"
+[ ! -e "$env_root/checkout-scanner" ] || fail "Codex exposed history to a scanner inside the checkout"
+rm "$ewd/tools/gitleaks"
 awk '/^----- BEGIN PRIOR FINDINGS / {getline; print}' "$env_root/prompt" |
     jq -se --slurpfile original "$pass_file" '. == [[{file:"challenge-r1-codex-adversarial",
         envelope:($original[0] | del(.payload.attack_scenarios,.payload.counts))}]]' >/dev/null ||
@@ -2848,12 +2880,13 @@ jq -e '.payload.findings[0] | .fingerprint == "repeat-of:challenge-r1-codex-adve
 cmp "$env_root/run.json" "$record/run.json" || fail "the runner took receipt authority"
 second_pass="$(cat "$env_root/out")"
 receipt_pass "$second_pass"
-echo '{}' >"$record/adjudications/challenge-r2.json"
+adjudicate_pass "$second_pass" "$record/adjudications/challenge-r2.json"
 
 echo "==> envelope: a stale answer cannot publish against changed earlier evidence"
 # A legitimate-looking replacement with the same ID still changes what the
 # finder saw. The gate holds the stub between prompt capture and publication.
 cp "$pass_file" "$env_root/first.json"
+cp "$record/run.json" "$env_root/after-second.json"
 payload "$env_root/r3.json" challenge 3 codex-adversarial
 gate="$env_root/history-gate"
 ENV_ROUND=3 STUB_GATE="$gate" STUB_PAYLOAD="$env_root/r3.json" envelope_run challenge >"$env_root/out" 2>"$env_root/err" &
@@ -2864,15 +2897,15 @@ for _ in $(seq 1 300); do
 done
 [ -e "$gate.waiting" ] || fail "the third round never reached the stub: $(cat "$env_root/err")"
 jq '.payload.findings[0].evidence = "changed during dispatch"' "$env_root/first.json" >"$pass_file"
+jq --arg digest "$(pass_digest "$pass_file")" '.receipts[1].digest = $digest' "$env_root/after-second.json" >"$record/run.json"
 : >"$gate"
 rc=0
 wait "$orig_pid" || rc=$?
-[ "$rc" -eq 1 ] && grep -Fq 'prior findings' "$env_root/err" &&
-    [ ! -e "$record/passes/challenge-r3-codex-adversarial.json" ] || fail "a stale answer was published"
+[ "$rc" -eq 1 ] && grep -Fxq 'prior findings changed during the review; no pass published' "$env_root/err" &&
+    [ ! -e "$record/passes/challenge-r3-codex-adversarial.json" ] || fail "digest-valid evidence change went undetected: $(cat "$env_root/err")"
 cp "$env_root/first.json" "$pass_file"
 
 echo "==> envelope: review receives only its own stage's findings, even on the same head"
-cp "$record/run.json" "$env_root/after-second.json"
 jq '.receipts += [{kind:"transition",stage:"review"}]
     | .stage_transitions += [{stage:"review"}]' "$env_root/after-second.json" >"$record/run.json"
 payload "$env_root/review.json" review 1 codex-verification
@@ -2882,7 +2915,7 @@ STUB_PROMPT="$env_root/prompt" STUB_PAYLOAD="$env_root/review.json" envelope_run
     fail "challenge evidence leaked into review"
 review_pass="$(cat "$env_root/out")"
 receipt_pass "$review_pass"
-echo '{}' >"$record/adjudications/review-r1.json"
+adjudicate_pass "$review_pass" "$record/adjudications/review-r1.json"
 payload "$env_root/review.json" review 2 codex-verification
 ENV_ROUND=2 STUB_PROMPT="$env_root/prompt" STUB_PAYLOAD="$env_root/review.json" envelope_run review >/dev/null 2>"$env_root/err" ||
     fail "review recurrence refused: $(cat "$env_root/err")"
