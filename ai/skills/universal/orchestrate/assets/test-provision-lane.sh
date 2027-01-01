@@ -307,6 +307,35 @@ function laneEnvironment(result, tree) {
     DEVFLOW_GATE_PROBE_ROOT: dir }
   for (const name of ['DEVFLOW_GATE_SLOT', 'DEVFLOW_LEASED_PRE_PR', 'DEVFLOW_LEASED_COMMAND']) delete env[name]
   const prefix = execFileSync(process.execPath, [command, 'lease', '.'], { cwd: dir, env, encoding: 'utf8' }).trim()
+  // A project tool can have a run subcommand without being a gate runner.
+  const tool = join(dir, 'tools.mjs')
+  writeFileSync(tool, 'console.log(process.env.DEVFLOW_LEASED_COMMAND, ...process.argv.slice(2))\n')
+  const runNode = (script, target) => spawnSync('bash', ['-c', prefix + ' node "$1" run "$2"', '_', script, target],
+    { cwd: dir, env, encoding: 'utf8' })
+  for (const script of ['tools.mjs', tool]) {
+    const result = runNode(script, 'tests')
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout, '1 run tests\n')
+  }
+  // Brief commands name the runner directly. A session alias to that
+  // file must get the same check even without the standalone gate flag.
+  const old = join(dir, 'gate-runner.mjs')
+  const alias = join(dir, 'session runner')
+  writeFileSync(old, 'import { writeFileSync } from "node:fs"; writeFileSync("old-started", "")\n')
+  symlinkSync('gate-runner.mjs', alias)
+  for (const script of [old, alias]) {
+    const result = runNode(script, 'verify')
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /leased command group protocol/)
+    assert.ok(!existsSync(join(dir, 'old-started')))
+  }
+  // Even matching hook selectors would silently redirect a gate's git -C.
+  const other = join(temporary, 'other checkout')
+  git(temporary, 'init', '-q', other)
+  const checkout = { GIT_DIR: join(dir, '.git'), GIT_WORK_TREE: dir }
+  const top = execFileSync('bash', ['-c', prefix + ' git -C "$1" rev-parse --show-toplevel', '_', other],
+    { cwd: dir, env: { ...env, ...checkout }, encoding: 'utf8' })
+  assert.equal(top.trim(), other)
   writeFileSync(join(dir, 'task'), `#!/usr/bin/env perl
 use strict;
 use Fcntl ':flock';
@@ -369,8 +398,13 @@ if ($ENV{MODE} eq 'kill') {
   assert.equal(locks(), 'free free', 'the completed gate leaked a lease lock')
   const selectors = ['GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']
   const inherited = Object.fromEntries(selectors.map(key => [key, join(dir, 'wrong')]))
-  const exported = execFileSync('bash', ['-c', prefix + ' env'], { cwd: dir, env: { ...env, ...inherited }, encoding: 'utf8' })
-  for (const key of selectors) assert.ok(!exported.includes(key + '='), 'leased command inherited ' + key)
+  const hook = { ...checkout, GIT_COMMON_DIR: checkout.GIT_DIR, GIT_PREFIX: 'hook/', GIT_IMPLICIT_WORK_TREE: '1' }
+  for (const settings of [inherited, hook]) {
+    const exported = execFileSync('bash', ['-c', prefix + ' env'], { cwd: dir, encoding: 'utf8',
+      env: { ...env, ...settings, GIT_CONFIG_GLOBAL: '/dev/null' } })
+    for (const key of Object.keys(settings)) assert.ok(!exported.includes(key + '='), 'leased command inherited ' + key)
+    assert.match(exported, /^GIT_CONFIG_GLOBAL=\/dev\/null$/m)
+  }
   console.log('PASS: the lease launcher owns the full gate through success, cancellation and runner death')
 }
 

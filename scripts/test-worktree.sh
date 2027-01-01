@@ -360,6 +360,9 @@ echo "==> only lane worktrees take leases and only completed removal returns the
     mkdir -p "$dest" "$(dirname "$helper")"
     cp -R "$repo/ai/skills/universal/orchestrate" "$repo/ai/skills/universal/dev-flow-support" "$dest/"
     printf '%s\n' '// dev-flow lane lease protocol v3' 'import { writeFileSync } from "node:fs"; writeFileSync(process.env.OLD_HELPER_CALLED, "decoy"); process.exit(1)' >"$helper"
+    if new unchecked --lane >"$test_tmp/preflight" 2>&1; then fail "accepted a launcher without gate checks"; fi
+    grep -q 'checks leased gate runners' "$test_tmp/preflight" || fail "missing launcher upgrade guidance"
+    refute_exists "$OLD_HELPER_CALLED" "used an older launcher without gate checks"
     printf 'dest: "./custom skills/"\nagents:\n  dest: .agents/skills\n' >"$manifest"
     bad_yq="$test_tmp/python-yq"
     bad_jq="$test_tmp/unavailable-jq"
@@ -430,8 +433,9 @@ EOF
     case "$output" in *"&& $launcher task check") : ;; *) fail "next command lacks the lease launcher" ;; esac
     # Copy each printed command into a fresh shell. The offline runner
     # checks both the granted environment and the arguments it received.
-    runner="$test_tmp/fixture runner.mjs"
-    cat >"$runner" <<'EOF'
+    runner="$test_tmp/session runner"
+    cat >"$test_tmp/current.mjs" <<'EOF'
+// dev-flow leased command group protocol v1
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 const { environment } = JSON.parse(readFileSync(process.env.marker))
@@ -440,15 +444,34 @@ assert.deepEqual(process.argv.slice(2), ['run', 'fixture:heavy',
   ...(process.env.record_dir ? ['--record', process.env.record_dir] : [])])
 console.log('gate verified')
 EOF
+    cat >"$test_tmp/old.mjs" <<'EOF'
+import { writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+writeFileSync(process.env.runner_started, 'started')
+execFileSync('task', [process.argv[3]])
+EOF
+    mkdir "$test_tmp/gate-bin"
+    printf '%s\n' '#!/bin/sh' 'echo "$@" >"$task_started"' >"$test_tmp/gate-bin/task"
+    chmod +x "$test_tmp/gate-bin/task"
+    export runner_started="$test_tmp/runner-started" task_started="$test_tmp/task-started"
     marker="$fixture/.git/dev-flow-lease-linked-${admin##*/}.json"
     for label in 'Heavy gate outside a run' 'Full gate inside a run'; do
         command_line="$(sed -n "s/^$label: //p" <<<"$output")"
-        case "$command_line" in "$launcher node "*) : ;; *) fail "$label lacks the printed launcher" ;; esac
+        case "$command_line" in "$launcher --gate node "*) : ;; *) fail "$label lacks the printed launcher or gate flag" ;; esac
         record_dir=""
         [ "$label" != 'Full gate inside a run' ] || record_dir="$test_tmp/run record"
+        ln -sf current.mjs "$runner"
         gate_result="$(cd "$tree" && runner="$runner" gate=fixture:heavy record_dir="$record_dir" marker="$marker" bash -c "$command_line")" ||
             fail "$label lost its lease or gate arguments"
         [ "$gate_result" = 'gate verified' ] || fail "$label did not run the fixture gate"
+        # Reuse the exact command after the session symlink changes.
+        ln -sf old.mjs "$runner"
+        if (cd "$tree" && PATH="$test_tmp/gate-bin:$PATH" runner="$runner" gate=fixture:heavy record_dir="$record_dir" bash -c "$command_line") >"$test_tmp/refused-gate" 2>&1; then
+            fail "$label accepted an incompatible runner"
+        fi
+        grep -q 'leased command group protocol' "$test_tmp/refused-gate" || fail "$label failed for the wrong reason"
+        refute_exists "$runner_started" "$label started the incompatible runner"
+        refute_exists "$task_started" "$label started a task"
     done
     [ -z "$(git -C "$tree" status --porcelain)" ] || fail "lease dirtied checkout"
     [ "$(lease_count)" -eq 1 ] || fail "reprovisioning took a second lease"

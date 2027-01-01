@@ -3,6 +3,7 @@
 // Usage: provision-lane.mjs --slate ID --session ID --owner-token TOKEN
 //                         --lane ID --facts FILE --policy FILE --nonce NONCE [--model ID] [--at UTC]
 // dev-flow lane lease protocol v3
+// dev-flow leased command group protocol v1
 // lease WORKTREE prints a command prefix. run ID -- COMMAND validates it.
 // release ADMIN drops reservations only after Git has removed the checkout.
 // recover WORKTREE ID replaces a known lost grant after operator confirmation.
@@ -956,9 +957,31 @@ function provisionLane(args, pin, verifyAdmin) {
   })
 }
 
+// Standalone commands explicitly mark the runner, which may have any
+// session alias. Briefs name gate-runner.mjs directly. Leave other Node
+// tools with a "run" subcommand untouched, including their path spelling.
+function checkedRunner(path, explicit) {
+  let runner
+  try { runner = realpathSync(path) } catch { /* Node diagnoses missing non-gate scripts */ }
+  if (!explicit && basename(path) !== 'gate-runner.mjs' && basename(runner ?? '') !== 'gate-runner.mjs') return path
+  if (!isAbsolute(path)) throw new Refusal('use the absolute path of the trusted session gate-runner.mjs')
+  try {
+    if (runner && statSync(runner).isFile() &&
+        readFileSync(runner, 'utf8').split(/\r?\n/).includes('// dev-flow leased command group protocol v1')) return runner
+  } catch { /* missing or unreadable runner */ }
+  throw new Refusal('the trusted session gate-runner.mjs must support leased command group protocol v1')
+}
+
 // As in gate-runner, forward cancellation once to the command's process
 // group and wait for its actual status. Fds 3 and 4 pin the checkout and slot.
 function runCommand(argv, { environment, lockFds }) {
+  const explicitGate = argv[0] === '--gate'
+  if (explicitGate) argv.shift()
+  if (argv[0] === 'node' && argv[2] === 'run' && argv[3] && !argv[1].startsWith('-')) {
+    argv[1] = checkedRunner(argv[1], explicitGate)
+  } else if (explicitGate) {
+    throw new UsageError('run ID -- --gate node RUNNER run GATE [ARGS...]')
+  }
   let child, interrupted
   const signals = ['SIGINT', 'SIGHUP', 'SIGTERM', 'SIGQUIT']
   const disarm = () => {
@@ -971,7 +994,9 @@ function runCommand(argv, { environment, lockFds }) {
   }
   for (const signal of signals) process.on(signal, forward)
   const env = { ...process.env, ...environment, DEVFLOW_LEASED_COMMAND: '1' }
-  for (const key of ['GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete env[key]
+  // Even selectors verified against this checkout would redirect a child's git -C.
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX', 'GIT_IMPLICIT_WORK_TREE',
+    'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete env[key]
   child = spawn(argv[0], argv.slice(1), { env, stdio: [0, 1, 2, ...lockFds], detached: true })
   if (interrupted) forward(interrupted)
   child.once('error', error => {

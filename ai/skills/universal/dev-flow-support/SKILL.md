@@ -155,14 +155,18 @@ printed command. In these examples, replace `<gate prefix>` with the saved text.
 
 ```sh
 # Outside a run
-<gate prefix> node "${runner:?}" run "${gate:?}"
+<gate prefix> --gate node "${runner:?}" run "${gate:?}"
 # Full gate inside a run
-<gate prefix> node "${runner:?}" run "${gate:?}" --record "${record_dir:?}"
+<gate prefix> --gate node "${runner:?}" run "${gate:?}" --record "${record_dir:?}"
 ```
 
-Keep any required runner flags. If the prefix or trusted runner is unavailable,
-or lease verification fails, stop. Never substitute a helper from the feature
-worktree or retry the gate without its prefix.
+Keep `--gate` after the prefix in both standalone commands, along with any
+required runner flags. The launcher resolves the runner path and checks for
+leased command group protocol v1 before each invocation. Lane briefs name
+`gate-runner.mjs` directly and receive the same check without `--gate`.
+This checks compatibility only. Use the trusted session's runner throughout.
+If the prefix or trusted runner is unavailable, or either check fails, stop.
+Never substitute a helper from the feature worktree or retry without the prefix.
 
 To cancel a leased full gate, send `SIGTERM` to the outer Node process
 running `provision-lane.mjs run`. It forwards the signal to the runner and
