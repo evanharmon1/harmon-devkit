@@ -1383,6 +1383,14 @@ function escapeCell(text) {
   return neutralizeMarkers(text).replaceAll('|', '\\|')
 }
 
+// Quote cap attribution literally. Escape input tags before escapeCell adds
+// its own line breaks, and Markdown after it protects closing references.
+function escapeAttribution(text) {
+  const literal = text.replaceAll('\\', '\\\\').replace(/&(?=#?\w+;)/g, '&amp;')
+    .replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+  return escapeCell(literal).replace(/[`*_\[\]~$]/g, '\\$&')
+}
+
 // ── settlements ─────────────────────────────────────────────────────────
 
 function buildSettlementIndex(run) {
@@ -1765,14 +1773,22 @@ function recordedPasses(record) {
 // A later observation of the same cycle can move a charge to the exempt
 // counter or back. Pass filenames sort lexically, so replay by numeric round.
 // Settlements account for spent ordinals without claiming a completed review.
-function integrationBudgetHistory(record) {
+function integrationBudgetHistory(record, receipts) {
   const { run, dir } = record
   const cycles = new Map()
   const passes = recordedPasses(record)
-    .map(({ envelope }) => envelope)
-    .filter((pass) => pass.role === 'integrator' && pass.run.run_id === run.run_id && pass.payload.codex_cycle)
-    .sort((a, b) => a.payload.integration_round - b.payload.integration_round)
-  for (const { payload } of passes) cycles.set(payload.codex_cycle.cycle, payload.codex_cycle)
+    .filter(({ envelope }) => envelope.role === 'integrator' && envelope.run.run_id === run.run_id)
+    .sort((a, b) => a.envelope.payload.integration_round - b.envelope.payload.integration_round)
+  // A missing trailing pass could have corrected the last known split.
+  const latest = receipts.filter((r) => r.stage === 'integration').sort((a, b) => b.round - a.round)[0]
+  if (latest && !passes.some(({ file, envelope }) =>
+    path.basename(file, '.json') === latest.file && envelope.payload.integration_round === latest.round)) {
+    fail(`integration spend indeterminate: missing pass for ${latest.file}`)
+  }
+  for (const { envelope } of passes) {
+    const cycle = envelope.payload.codex_cycle
+    if (cycle) cycles.set(cycle.cycle, cycle)
+  }
   try {
     for (const cycle of integrationSettlementHistory(run, dir).cycles) cycles.set(cycle.cycle, cycle)
   } catch (error) {
@@ -1793,11 +1809,11 @@ function authorizedRoundLines(record) {
   // Validate the stage's spend before filtering grants. A gap or disabled
   // stage must not hide an inadmissible settlement.
   const stages = new Set(run.cap_authorizations.map(({ stage }) => stage))
-  const history = stages.has('integration') ? integrationBudgetHistory(record) : []
+  const receipts = receiptedRounds(run)
+  const history = stages.has('integration') ? integrationBudgetHistory(record, receipts) : []
   const latest = history.at(-1)
   // A finding-free pass can be receipted before adjudication. Raw findings
   // still have to pass buildFindingIndex before either projection can run.
-  const receipts = receiptedRounds(run)
   const rounds = new Map()
   for (const stage of CONFIDENCE) {
     if (!stages.has(stage)) continue
@@ -1807,6 +1823,9 @@ function authorizedRoundLines(record) {
     const exhausted = slots ? exhaustedRounds(run, stage, adjudicated, slots) : []
     const present = [...adjudicated, ...receipted, ...exhausted]
     requireContiguousRounds(stage, present)
+    const ceiling = authorizedCeiling(run, stage, policy.rounds[stage])
+    const excess = present.find((round) => round > ceiling)
+    if (excess !== undefined) fail(`${stage} round ${excess} exceeds the authorized ceiling of ${ceiling}`)
     rounds.set(stage, new Set(present))
   }
   const lines = []
@@ -1825,9 +1844,9 @@ function authorizedRoundLines(record) {
     } else if (!rounds.get(stage).has(round)) continue
     const directive = run.directives?.find((d) => d.kind === 'extend-cap' && d.cap?.stage === stage &&
       d.cap.round === round && d.actor === actor && d.instruction === instruction && d.at === at)
-    const source = directive ? ` via ${escapeCell(directive.source)}` : ''
+    const source = directive ? ` via ${escapeAttribution(directive.source)}` : ''
     lines.push(`${stage} round ${round}/${cap}${counts} — maintainer authorized on ${at.slice(0, 10)} at ${at.slice(11, -1)} UTC ` +
-      `by ${escapeCell(actor)}${source} — “${escapeCell(instruction)}”`)
+      `by ${escapeAttribution(actor)}${source} — “${escapeAttribution(instruction)}”`)
   }
   if (latest?.authorized && history.some((item) => item.settled)) {
     lines.push('Retained settlements show budget spent without proving review completion.')
@@ -1885,8 +1904,9 @@ function directiveLine(directive) {
   if (directive.carried_findings.length > 0) {
     parts.push(`carries ${directive.carried_findings.map((entry) => `\`${entry.finding_id}\` (${carriedPriorityLabel(entry)})`).join(', ')}`)
   }
-  parts.push(`by ${escapeCell(directive.actor)} via ${escapeCell(directive.source)} at \`${shortSha(directive.head)}\`, ${directive.at}`)
-  return `${parts.join('; ')} — “${escapeCell(directive.instruction)}”`
+  const quote = directive.kind === 'extend-cap' ? escapeAttribution : escapeCell
+  parts.push(`by ${quote(directive.actor)} via ${quote(directive.source)} at \`${shortSha(directive.head)}\`, ${directive.at}`)
+  return `${parts.join('; ')} — “${quote(directive.instruction)}”`
 }
 
 const CONFIDENCE = ['challenge', 'review']

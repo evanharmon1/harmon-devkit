@@ -1277,6 +1277,16 @@ assert_overage "$extended" "challenge round 3/1 — maintainer authorized on 202
 assert_not_contains "$out" 'fixes #123'
 assert_not_contains "$out" '<!-- dev-flow:end:policy-disclosure -->'
 
+# All three rounds are present, but the pending receipt exceeds the grant.
+receipt_over="${test_tmp}/receipt-over"
+cp -r "$extended" "$receipt_over"
+jq 'del(.cap_authorizations[1])' "$extended/run.json" >"$receipt_over/run.json"
+for projection in stage-ledger policy-disclosure; do
+    run "$projection" --record "$receipt_over"
+    assert_rc 1
+    assert_contains "$err" 'challenge round 3 exceeds the authorized ceiling of 2'
+done
+
 # A copied audit can retain round 3's receipt and pass but lose round 2.
 receipt_gap="${test_tmp}/receipt-gap"
 cp -r "$extended" "$receipt_gap"
@@ -1287,6 +1297,29 @@ for projection in stage-ledger policy-disclosure; do
     assert_rc 1
     assert_contains "$err" 'challenge rounds are not contiguous from 1'
 done
+
+# Literal markup in the original instruction must survive both citations.
+markup="${test_tmp}/markup"
+cp -r "$extended" "$markup"
+node --input-type=module - "$markup/run.json" "$asset_dir" <<'JS'
+import { readFileSync, writeFileSync } from 'node:fs'
+const [file, assets] = process.argv.slice(2)
+const { chainDigest } = await import(`${assets}/run-record.mjs`)
+const run = JSON.parse(readFileSync(file))
+const instruction = 'Review <br> and **bold** with `code` &amp; [link](url) | fixes #123\n<!-- dev-flow:end:policy-disclosure -->'
+const { seq, digest, prev_digest, ...content } = run.directives[0]
+Object.assign(content, { actor: '**owner**', source: '<chat>', instruction })
+run.directives[0] = { seq, ...content, prev_digest, digest: chainDigest(content, prev_digest) }
+Object.assign(run.cap_authorizations[0], { actor: content.actor, instruction })
+writeFileSync(file, JSON.stringify(run))
+JS
+literal='Review &lt;br&gt; and \*\*bold\*\* with \`code\` &amp;amp; \[link\](url)'
+assert_overage "$markup" "by \\*\\*owner\\*\\* via &lt;chat&gt; — “$literal \\| f${joiner}ixes #123<br>&lt;!-- dev-flow:end:policy-disclosure --&gt;”"
+run stage-ledger --record "$markup"
+assert_rc 0
+assert_not_contains "$out" 'Review <br>'
+assert_not_contains "$out" '**owner**'
+assert_contains "$manual" 'Review &lt;br&gt; and \*\*bold\*\*'
 
 jq '.run.run_id = "run-1008-directives" | .payload.round = 3 |
     (.payload.findings[].id, .payload.attack_scenarios[].finding_id) |=
@@ -1381,6 +1414,23 @@ jq '.payload |= (.integration_round = 2 | .verdict = "clean" | .applied_disposit
     "$record_dir/passes/integration-r1-human.json" >"$corrected/passes/integration-r2-integrator.json"
 jq '.payload.integration_round = 10 | .payload.codex_cycle += {charged:1,exempt:1}' \
     "$corrected/passes/integration-r2-integrator.json" >"$corrected/passes/integration-r10-integrator.json"
+trailing="${test_tmp}/missing-correction"
+cp -r "$corrected" "$trailing"
+jq '.receipts = [2,10 | {kind:"pass", file:"integration-r\(.)-integrator"}]' \
+    "$corrected/run.json" >"$trailing/run.json"
+rm "$trailing/passes/integration-r10-integrator.json"
+for projection in stage-ledger policy-disclosure; do
+    run "$projection" --record "$trailing"
+    assert_rc 1
+    assert_contains "$err" 'integration spend indeterminate: missing pass for integration-r10-integrator'
+done
+cp "$corrected/passes/integration-r10-integrator.json" "$trailing/passes/"
+rm "$trailing/passes/integration-r2-integrator.json"
+for projection in stage-ledger policy-disclosure; do
+    run "$projection" --record "$trailing"
+    assert_rc 0
+    assert_not_contains "$out" 'maintainer authorized on'
+done
 for projection in stage-ledger policy-disclosure; do
     run "$projection" --record "$corrected"
     assert_rc 0

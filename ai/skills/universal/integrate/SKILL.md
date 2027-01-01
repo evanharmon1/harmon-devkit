@@ -409,14 +409,17 @@ add no charge. Remediation keeps its own cap.
   generated section.
 
 **Manual citation rules.** Use the same round, original cap, counters and
-attribution as above. Preserve the displayed wording verbatim while applying
-the same protections as `escapeCell` in `render-dev-flow.mjs` to all quoted
-text. Insert U+2060 WORD JOINER after the first letter of any closing keyword
+attribution as above. Preserve the actor, source and instruction literally
+as `escapeAttribution` in `render-dev-flow.mjs` does. Escape literal
+backslashes, HTML entities and angle brackets before adding line breaks.
+Apply the same protections as `escapeCell` to all quoted text.
+Insert U+2060 WORD JOINER after the first letter of any closing keyword
 followed by an issue reference. Encode `<!--` and `-->` as `&lt;!--` and
 `--&gt;` so a citation cannot create a section marker. Replace line breaks
-with `<br>` and escape table pipes as `\|`. Update both citations by hand as
-spend changes. If the instruction or spend cannot be established, stop and
-escalate.
+with `<br>` and escape table pipes as `\|`. Backslash-escape Markdown
+formatting characters. For example, cite `Review <br> and **bold**` as
+`Review &lt;br&gt; and \*\*bold\*\*`. Update both citations by hand as spend
+changes. If the instruction or spend cannot be established, stop and escalate.
 
 **The integration cap charges only cycles that review something new**
 (harmon-init#1326). A cycle whose head differs from the last reviewed head
