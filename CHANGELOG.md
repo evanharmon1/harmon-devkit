@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.89.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.88.0...v0.89.0) (2026-12-31)
+
+
+### Features
+
+* support custom skill paths, host gate settings and shared review findings ([#2685](https://github.com/evanharmon1/harmon-devkit/issues/2685)) ([e0b7bdf](https://github.com/evanharmon1/harmon-devkit/commit/e0b7bdff2c7b8ecbf1c36ab5b982b7bccc3faae9))
+
+
+### Bug Fixes
+
+* apply harmon-init v5.31.0 ([#2671](https://github.com/evanharmon1/harmon-devkit/issues/2671)) ([6e621c8](https://github.com/evanharmon1/harmon-devkit/commit/6e621c8cc3e09b11461e207edaa2f6b4908a6a5a))
+
 ## [0.88.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.87.0...v0.88.0) (2026-12-29)
 
 
