@@ -297,6 +297,51 @@ function laneEnvironment(result, tree) {
   console.log('PASS: lane pools honor validated machine settings, explicit overrides and the private default')
 }
 
+// A task that survives its runner can write as soon as teardown takes
+// the checkout. Block on the real lock instead of guessing a sleep time.
+{
+  const dir = join(temporary, 'leased gate')
+  mkdirSync(dir)
+  git(dir, 'init', '-q')
+  const env = { ...process.env, PATH: dir + ':' + process.env.PATH, DEVFLOW_GATE_DIR: dir,
+    DEVFLOW_GATE_PROBE_ROOT: dir }
+  for (const name of ['DEVFLOW_GATE_SLOT', 'DEVFLOW_LEASED_PRE_PR', 'DEVFLOW_LEASED_COMMAND']) delete env[name]
+  const prefix = execFileSync(process.execPath, [command, 'lease', '.'], { cwd: dir, env, encoding: 'utf8' }).trim()
+  writeFileSync(join(dir, 'task'), `#!/usr/bin/env perl
+use strict;
+use Fcntl ':flock';
+alarm 10;
+open my $admin, '<', '.git' or die $!;
+open my $slot, '<', 'lane-0.json' or die $!;
+die "lease not held" if flock($admin, LOCK_EX | LOCK_NB) || flock($slot, LOCK_EX | LOCK_NB);
+$SIG{TERM} = sub { print "stopped\\n"; exit 0 };
+$| = 1;
+print "running @ARGV\\n";
+if ($ENV{MODE} eq 'cancel') { sleep 10; exit 99 }
+if ($ENV{MODE} eq 'kill') {
+    my $runner = getppid;
+    $runner > 1 && kill('KILL', $runner) or die "no runner";
+    flock($admin, LOCK_EX) or die $!;
+    open my $late, '>', 'late' or die $!;
+    print $late "survived";
+}
+`, { mode: 0o755 })
+  for (const mode of ['success', 'cancel', 'kill']) {
+    const launcher = spawn('bash', ['-c', 'exec ' + prefix + ' node "$1" run verify --wait-max 0', '_',
+      join(support, 'gate-runner.mjs')], { cwd: dir, env: { ...env, MODE: mode }, stdio: ['ignore', 'pipe', 'inherit'] })
+    let output = ''
+    launcher.stdout.on('data', data => { output += data })
+    if (mode === 'cancel') launcher.stdout.once('data', () => launcher.kill('SIGTERM'))
+    // A survivor holds stdout open through its write under the teardown lock.
+    const end = await new Promise(resolve => launcher.once('close', (code, signal) => resolve({ code, signal })))
+    assert.equal(output, mode === 'cancel' ? 'running verify\nstopped\n' : 'running verify\n')
+    assert.deepEqual(end, mode === 'success' ? { code: 0, signal: null }
+      : { code: null, signal: mode === 'kill' ? 'SIGKILL' : 'SIGTERM' })
+    assert.ok(!existsSync(join(dir, 'late')), 'leased task wrote under the teardown lock after its runner died')
+  }
+  console.log('PASS: the lease launcher owns the full gate through success, cancellation and runner death')
+}
+
 // Neither a stale backlink nor a missing clone proves a command has exited.
 {
   const { repo } = fixture()

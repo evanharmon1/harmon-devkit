@@ -32,8 +32,9 @@
 //   DEVFLOW_GATE_WORKERS     The runner overwrites this with the admitted worker count.
 //   DEVFLOW_GATE_SLOT        Set by the runner for its gate: the slot it runs in,
 //                            or `none`. A runner started inside does not wait.
-//   DEVFLOW_LEASED_PRE_PR    Set to 1 by the leased advance owner. Its process
-//                            group covers every subgate, independent of slots.
+//   DEVFLOW_LEASED_PRE_PR    Set to 1 by the leased advance owner.
+//   DEVFLOW_LEASED_COMMAND   Set to 1 by the lane launcher. Either owner
+//                            supplies a process group independent of slots.
 //   DEVFLOW_GATE_PROBE_ROOT  Tests only: root for /proc, /sys and .config/dev-flow.
 import { accessSync, closeSync, constants as fsConstants, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
@@ -249,7 +250,7 @@ function memorySample(proc, leader) {
     if (!stat) continue; // gone between list and read
     const [, parent, , session] = fields(stat);
     if (!session) return NaN;
-    // Under a leased advance the task is the subtree root but has no session of its own.
+    // Under a lease owner the task is the subtree root but has no session of its own.
     if (Number(pid) === leader || Number(session) === leader) members.add(pid);
     if (!children.has(parent)) children.set(parent, []);
     children.get(parent).push(pid);
@@ -635,9 +636,9 @@ function nested() {
 // or to its whole group. The handlers are installed first: a signal that comes
 // while the gate is being started reaches it once it exists; before that the
 // runner ends by the signal.
-// A leased pre-PR owner cancels its entire group on timeout. Never detach a
-// subgate from that group or forward a signal the group already received.
-const ownsGateGroup = process.env.DEVFLOW_LEASED_PRE_PR !== "1";
+// A lease owner cancels the whole group. Never detach a subgate from that
+// group or forward a signal the group already received.
+const ownsGateGroup = process.env.DEVFLOW_LEASED_PRE_PR !== "1" && process.env.DEVFLOW_LEASED_COMMAND !== "1";
 let child = null;
 let stopSent = null; // the first stop signal sent on: a gate that was told to stop has shown nothing
 function onStop(signal) {
