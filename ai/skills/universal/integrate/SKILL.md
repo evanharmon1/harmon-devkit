@@ -394,17 +394,29 @@ add no charge. Remediation keeps its own cap.
   directive carry. Keep posting the live ledger in commentary while
   adjudication is pending. Publish the rendered attribution below the PR
   budget line alongside any rigor override and refresh it when spend changes.
+- **Blocked collection on an unchanged head.** A terminal review can spend
+  an extra charge even when thread resolution is unavailable. If neither a
+  pass nor a settlement can yet be recorded, independently verify the
+  terminal spend and its authorization for that head and cycle. Apply the
+  manual citation rules below in the live ledger and beside the PR budget,
+  outside generated blocks. Identify the head and cycle and mark the charge
+  as spent with collection blocked. Give no review credit and keep the
+  blocker in place. When the renderer accounts for that charge, remove the
+  manual citation so the charge appears only once.
 - **Without a record**, follow the hand-run procedure above. Cite the
   maintainer's instruction, actor, source and UTC time in the ledger and
-  beside the original budget in the PR body. Preserve the displayed wording
-  verbatim while applying the same protections as `escapeCell` in
-  `render-dev-flow.mjs` to all quoted text. Insert U+2060 WORD JOINER after
-  the first letter of any closing keyword followed by an issue reference.
-  Encode `<!--` and `-->` as `&lt;!--` and `--&gt;` so a citation cannot
-  create a section marker. Replace line breaks with `<br>` and escape table
-  pipes as `\|`. Update both citations by hand as spend changes. Never
-  invent a run or a generated section. If the instruction or spend cannot
-  be established, stop and escalate.
+  beside the original budget in the PR body. Never invent a run or a
+  generated section.
+
+**Manual citation rules.** Use the same round, original cap, counters and
+attribution as above. Preserve the displayed wording verbatim while applying
+the same protections as `escapeCell` in `render-dev-flow.mjs` to all quoted
+text. Insert U+2060 WORD JOINER after the first letter of any closing keyword
+followed by an issue reference. Encode `<!--` and `-->` as `&lt;!--` and
+`--&gt;` so a citation cannot create a section marker. Replace line breaks
+with `<br>` and escape table pipes as `\|`. Update both citations by hand as
+spend changes. If the instruction or spend cannot be established, stop and
+escalate.
 
 **The integration cap charges only cycles that review something new**
 (harmon-init#1326). A cycle whose head differs from the last reviewed head

@@ -1219,6 +1219,17 @@ done
     fail "rendering an authorized over-cap round rewrote policy.json's resolved review cap"
 
 echo "==> #683: the ledger and PR budget cite only used authorizations, against the original cap"
+manual="$(sed -n '/^\*\*Maintainer-authorized rounds past the cap/,/^\*\*The integration cap charges/p' \
+    "$repo_root/ai/skills/universal/integrate/SKILL.md" | tr -s '[:space:]' ' ')"
+assert_contains "$manual" 'Blocked collection on an unchanged head'
+assert_contains "$manual" 'thread resolution is unavailable'
+assert_contains "$manual" 'neither a pass nor a settlement can yet be recorded'
+assert_contains "$manual" 'independently verify the terminal spend and its authorization'
+assert_contains "$manual" 'manual citation rules below in the live ledger and beside the PR budget, outside generated blocks'
+assert_contains "$manual" 'Give no review credit and keep the blocker in place'
+assert_contains "$manual" 'When the renderer accounts for that charge, remove the manual citation'
+assert_contains "$manual" 'same protections as `escapeCell`'
+
 assert_overage() {
     local record="$1" line="$2" projection
     for projection in stage-ledger policy-disclosure; do
@@ -1265,6 +1276,18 @@ joiner="$(printf '\342\201\240')" # U+2060 WORD JOINER
 assert_overage "$extended" "challenge round 3/1 — maintainer authorized on 2026-09-20 at 01:02:03 UTC by owner — “Check A \\| B f${joiner}ixes #123<br>&lt;!-- dev-flow:end:policy-disclosure --&gt;”"
 assert_not_contains "$out" 'fixes #123'
 assert_not_contains "$out" '<!-- dev-flow:end:policy-disclosure -->'
+
+# A copied audit can retain round 3's receipt and pass but lose round 2.
+receipt_gap="${test_tmp}/receipt-gap"
+cp -r "$extended" "$receipt_gap"
+rm "$receipt_gap/adjudications/challenge-r2.json" "$receipt_gap/passes/challenge-r2-codex-cli.json"
+jq 'del(.receipts[1])' "$extended/run.json" >"$receipt_gap/run.json"
+for projection in stage-ledger policy-disclosure; do
+    run "$projection" --record "$receipt_gap"
+    assert_rc 1
+    assert_contains "$err" 'challenge rounds are not contiguous from 1'
+done
+
 jq '.run.run_id = "run-1008-directives" | .payload.round = 3 |
     (.payload.findings[].id, .payload.attack_scenarios[].finding_id) |=
         (if . then sub("challenge-r1"; "challenge-r3") else . end)' \
@@ -1384,12 +1407,12 @@ assert_overage "$sparse" 'integration round 3/1 (+1 exempt, +2 carried) — main
 
 echo "==> #683: retained settlement spends a cycle without an integrator pass"
 make_spent_record() {
-    local dir="$1" charge="$2"
+    local dir="$1" charge="$2" exempt="${3:-0}"
     mkdir -p "$dir/rulings"
     cp "$integration_cap_record"/{policy,run}.json "$dir/"
-    node --input-type=module - "$dir" "$asset_dir" "$charge" <<'JS'
+    node --input-type=module - "$dir" "$asset_dir" "$charge" "$exempt" <<'JS'
 import { readFileSync, writeFileSync } from 'node:fs'
-const [dir, assets, charge] = process.argv.slice(2)
+const [dir, assets, charge, exempt] = process.argv.slice(2)
 const { authorityNote, digestBytes } = await import(`${assets}/lib/integrator-review-authority.mjs`)
 const { chainDigest } = await import(`${assets}/run-record.mjs`)
 const run = JSON.parse(readFileSync(`${dir}/run.json`))
@@ -1411,7 +1434,7 @@ function retain(kind, minute, snapshot, parent = undefined) {
   return digest
 }
 const reserve = { repo: 'owner/repo', pr: run.pr.number, run_id: run.run_id, head: '2'.repeat(40),
-  reservation_id: 'a'.repeat(32), reserved_at: at(16), attempt: 1, charged_cycles: Number(charge), exempt_cycles: 0,
+  reservation_id: 'a'.repeat(32), reserved_at: at(16), attempt: 1, charged_cycles: Number(charge), exempt_cycles: Number(exempt),
   phase: 'reserved', trigger_comment_id: null, timeout_min: 15 }
 retain('reserve', 16, reserve)
 const attached = { ...reserve, phase: 'attached', trigger_comment_id: '200', first_trigger_comment_id: '200',
@@ -1433,16 +1456,29 @@ spent="${test_tmp}/dev-flow-v2/runs/run-637-fixture-0001"
 make_spent_record "$spent" 2
 assert_overage "$spent" 'integration round 2/1 (+0 exempt, +0 carried) — maintainer authorized on 2026-10-16'
 assert_not_contains "$out" 'unused third cycle'
-assert_contains "$out" 'settled spend only'
-# Cycle 3 later becomes exempt. The second charge still came from settlement.
+settlement_note='Retained settlements show budget spent without proving review completion.'
+assert_overage "$spent" "$settlement_note"
+# A later exempt pass updates the counters.
 mkdir -p "$spent/passes"
 jq '.payload.integration_round = 1 | .payload.codex_cycle += {cycle:3,charged:2,exempt:1}' \
     "$corrected/passes/integration-r2-integrator.json" >"$spent/passes/integration-r1-integrator.json"
 jq '.receipts = [{kind:"pass",file:"integration-r1-integrator"}]' "$spent/run.json" >"$spent/run.next"
 mv "$spent/run.next" "$spent/run.json"
 assert_overage "$spent" 'integration round 2/1 (+1 exempt, +0 carried) — maintainer authorized on 2026-10-16'
-assert_contains "$out" 'settled spend only'
+assert_contains "$out" "$settlement_note"
 assert_not_contains "$out" 'unused third cycle'
+
+# Conversely, cycle 3 can be an exempt settlement with cycle 2 missing.
+# No evidence identifies the second charge as a settlement in this audit.
+exempt_spent="${test_tmp}/exempt-spent/dev-flow-v2/runs/run-637-fixture-0001"
+make_spent_record "$exempt_spent" 2 1
+assert_overage "$exempt_spent" 'integration round 2/1 (+1 exempt, +0 carried) — maintainer authorized on 2026-10-16'
+for projection in stage-ledger policy-disclosure; do
+    run "$projection" --record "$exempt_spent"
+    assert_rc 0
+    assert_not_contains "$out" 'settled spend only'
+    assert_contains "$out" "$settlement_note"
+done
 
 echo "==> #683: the authorization for charge 2 cannot admit a settlement for charge 3"
 overspent="${test_tmp}/overspent/dev-flow-v2/runs/run-637-fixture-0001"
@@ -1451,6 +1487,18 @@ for projection in stage-ledger policy-disclosure; do
     run "$projection" --record "$overspent"
     assert_rc 1
     assert_contains "$err" 'rounds.integration cap is 1, but charged cycle 3 has no cap authorization admitting it'
+done
+
+echo "==> #683: integration grants require admitted history even with a gap or a disabled stage"
+jq '.cap_authorizations |= map(select(.round == 3))' "$exempt_spent/run.json" >"$exempt_spent/run.next"
+mv "$exempt_spent/run.next" "$exempt_spent/run.json"
+for cap in 1 0; do
+    jq --argjson cap "$cap" '.rounds.integration = $cap' "$spent/policy.json" >"$exempt_spent/policy.json"
+    for projection in stage-ledger policy-disclosure; do
+        run "$projection" --record "$exempt_spent"
+        assert_rc 1
+        assert_contains "$err" "rounds.integration cap is $cap, but charged cycle 2 has no cap authorization admitting it"
+    done
 done
 
 echo "==> #683: a review-only disclosure needs no retained integration rulings"

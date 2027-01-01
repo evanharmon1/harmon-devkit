@@ -993,6 +993,10 @@ function admittedIntegrationSpend(record, cycle) {
   return spend
 }
 
+function requireContiguousRounds(stage, present) {
+  if (!contiguousRounds(present)) fail(`${stage} rounds are not contiguous from 1 (present: ${present.join(', ')})`)
+}
+
 // validateCrossDocumentConsistency — the local (single-record-directory)
 // checks renderer/spec.md requires before publication, and that every
 // projection benefits from: a settlement naming a finding this record set
@@ -1062,7 +1066,7 @@ function validateCrossDocumentConsistency(record, options = {}) {
         const proved = slots && record.run ? exhaustedRounds(record.run, stage, adjudicated, slots).filter((round) => round <= maxRound) : []
         const present = [...adjudicated, ...proved]
         if (incompleteRound !== undefined) present.push(incompleteRound)
-        if (!contiguousRounds(present)) fail(`${stage} rounds are not contiguous from 1 (present: ${present.join(', ')})`)
+        requireContiguousRounds(stage, present)
       }
       if (cap !== undefined && maxRound !== undefined && maxRound > ceiling) {
         fail(
@@ -1786,28 +1790,31 @@ function integrationBudgetHistory(record) {
 function authorizedRoundLines(record) {
   const { run, policy } = record
   if (!policy || !run?.cap_authorizations?.length) return []
-  const rounds = new Set(record.adjudications.map(({ doc }) => `${doc.stage}:${doc.round}`))
+  // Validate the stage's spend before filtering grants. A gap or disabled
+  // stage must not hide an inadmissible settlement.
+  const stages = new Set(run.cap_authorizations.map(({ stage }) => stage))
+  const history = stages.has('integration') ? integrationBudgetHistory(record) : []
+  const latest = history.at(-1)
   // A finding-free pass can be receipted before adjudication. Raw findings
   // still have to pass buildFindingIndex before either projection can run.
-  for (const { stage, round } of receiptedRounds(run)) {
-    if (CONFIDENCE.includes(stage)) rounds.add(`${stage}:${round}`)
-  }
+  const receipts = receiptedRounds(run)
+  const rounds = new Map()
   for (const stage of CONFIDENCE) {
+    if (!stages.has(stage)) continue
     const slots = configuredSlots(policy, run, stage)
-    if (!slots) continue
     const adjudicated = record.adjudications.filter(({ doc }) => doc.stage === stage).map(({ doc }) => doc.round)
-    for (const round of exhaustedRounds(run, stage, adjudicated, slots)) rounds.add(`${stage}:${round}`)
+    const receipted = receipts.filter((pass) => pass.stage === stage).map((pass) => pass.round)
+    const exhausted = slots ? exhaustedRounds(run, stage, adjudicated, slots) : []
+    const present = [...adjudicated, ...receipted, ...exhausted]
+    requireContiguousRounds(stage, present)
+    rounds.set(stage, new Set(present))
   }
-  let history
   const lines = []
   for (const { stage, round, at, actor, instruction } of run.cap_authorizations) {
     const cap = policy.rounds[stage]
     if (!isAuthorizedOverCap(run, stage, round, cap)) continue
     let counts = ''
-    let settlement = ''
     if (stage === 'integration') {
-      history ??= integrationBudgetHistory(record)
-      const latest = history.at(-1)
       if (!latest || round > latest.charged) continue
       // Cumulative spend proves the charge, but only a matching snapshot
       // establishes the exempt and carried counts at that charge.
@@ -1815,15 +1822,15 @@ function authorizedRoundLines(record) {
       counts = snapshot
         ? ` (+${snapshot.exempt} exempt, +${snapshot.carried} carried)`
         : ' (exempt and carried counts unknown)'
-      // Later exempt cycles update the counters without changing which
-      // cycle spent this charge.
-      if (history.find((item) => item.charged === round)?.settled) settlement = ' · settled spend only'
-    } else if (!rounds.has(`${stage}:${round}`)) continue
+    } else if (!rounds.get(stage).has(round)) continue
     const directive = run.directives?.find((d) => d.kind === 'extend-cap' && d.cap?.stage === stage &&
       d.cap.round === round && d.actor === actor && d.instruction === instruction && d.at === at)
     const source = directive ? ` via ${escapeCell(directive.source)}` : ''
     lines.push(`${stage} round ${round}/${cap}${counts} — maintainer authorized on ${at.slice(0, 10)} at ${at.slice(11, -1)} UTC ` +
-      `by ${escapeCell(actor)}${source} — “${escapeCell(instruction)}”${settlement}`)
+      `by ${escapeCell(actor)}${source} — “${escapeCell(instruction)}”`)
+  }
+  if (latest?.authorized && history.some((item) => item.settled)) {
+    lines.push('Retained settlements show budget spent without proving review completion.')
   }
   return lines
 }
