@@ -204,6 +204,8 @@ lane_helper() {
 if [ "$lane" -eq 1 ]; then
     command -v node >/dev/null || die "--lane requires node"
     helper="$(lane_helper)" || die "--lane could not resolve the orchestrate lease helper in the main checkout"
+    grep -Fxq '// dev-flow leased command group protocol v1' "$helper" ||
+        die "--lane requires an orchestrate launcher that checks leased gate runners"
     node "$helper" check-pool || die "--lane requires an available gate directory and file locking"
 fi
 
@@ -1240,9 +1242,10 @@ echo "Branch:         $branch"
 if [ "$lane" -eq 1 ]; then
     printf 'In every shell, enter this worktree with the same DEVFLOW_GATE_DIR setting.\n'
     printf 'Prefix each top-level gate command with %s\n' "$launcher"
-    printf 'When a heavy gate is due, set runner to the absolute path of the trusted gate-runner.mjs and gate to the resolved target. For a counted full gate also set record_dir.\n'
-    printf 'Heavy gate outside a run: %s node "${runner:?}" run "${gate:?}"\n' "$launcher"
-    printf 'Full gate inside a run: %s node "${runner:?}" run "${gate:?}" --record "${record_dir:?}"\n' "$launcher"
+    printf 'When a heavy gate is due, set runner to the absolute path of the trusted session gate-runner.mjs and gate to the resolved target. For a counted full gate also set record_dir.\n'
+    printf 'The launcher checks the runner for leased command group support each time. Stop if it refuses.\n'
+    printf 'Heavy gate outside a run: %s --gate node "${runner:?}" run "${gate:?}"\n' "$launcher"
+    printf 'Full gate inside a run: %s --gate node "${runner:?}" run "${gate:?}" --record "${record_dir:?}"\n' "$launcher"
     printf 'Next:           cd %q && %s task check\n' "$tree" "$launcher"
 else
     echo "Next:           cd $tree && task check"
