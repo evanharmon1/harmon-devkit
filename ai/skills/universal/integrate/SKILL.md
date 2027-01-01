@@ -109,6 +109,9 @@ the slate lock, the same value on every write — or a non-promotion ending with
 --outcome capped|escalated|abandoned --exit "<why>"`, then releases the slate
 lock with `run-record.mjs lock release --slate solo-<run-id> --session <its
 session> --owner-token <token>` (`/implement` § 6a step 6).
+While a maintainer decision on a cap extension is pending, pause before
+that solo close procedure and keep the run open (see “Maintainer-authorized
+rounds past the cap” below).
 
 **Persist integration evidence through the writer.** Receipt each completed
 integrator envelope with `run-record.mjs receipt`; an envelope with a non-null
@@ -374,11 +377,19 @@ round above a positive cap needs its own authorization, with no gaps.
 Agents never grant themselves more rounds, edit the resolved caps or reopen
 a disabled stage. Convergence, findings and all gates still apply.
 
+**Pending decision or final stop.** At a cap escalation, stop work and
+report the blocker. While awaiting the maintainer's decision, keep the
+same run open. In a solo run, pause before `close` and lock release in
+`/implement` § 6a step 6. If authorized, record the extension before
+resuming in that run. If the stop is final, follow the normal terminal
+close procedure. A closed run cannot accept another authorization.
+
 Continue numbering in the same run. For every extra round used, show
 `round n/cap — maintainer authorized on <date>` in the stage ledger with
 the original denominator, the recorded time, actor, source when available
-and verbatim instruction. Use the run-wide challenge or review round. For
-integration, show `round n/cap (+m exempt, +k carried)` with the latest
+and verbatim instruction subject to secret redaction. Use the run-wide
+challenge or review round. For integration, show
+`round n/cap (+m exempt, +k carried)` with the latest
 corrected charged count as `n` and the carry generation as `k`. If only a
 later snapshot proves an earlier charge, mark the earlier exempt and
 carried counts unknown. A retained settlement can spend budget without
@@ -389,8 +400,9 @@ add no charge. Remediation keeps its own cap.
   and UTC time using `run-record.mjs directive --kind extend-cap --cap-stage <stage> --cap-round <n>`
   under the directive procedure above. The writer projects it into
   `run.json`'s `cap_authorizations[]`. A receipted pass with no findings can
-  appear before adjudication. Both `stage-ledger` and `policy-disclosure`
-  reject outstanding raw findings without an adjudication or a valid
+  appear before adjudication if its matching pass file is present.
+  Both `stage-ledger` and `policy-disclosure` reject outstanding raw
+  findings without an adjudication or a valid
   directive carry. Keep posting the live ledger in commentary while
   adjudication is pending. Publish the rendered attribution below the PR
   budget line alongside any rigor override and refresh it when spend changes.
@@ -403,13 +415,21 @@ add no charge. Remediation keeps its own cap.
   as spent with collection blocked. Give no review credit and keep the
   blocker in place. When the renderer accounts for that charge, remove the
   manual citation so the charge appears only once.
-- **Without a record**, follow the hand-run procedure above. Cite the
+- **Without a record**, the installed checker still governs. Its `reserve`
+  reads extensions only from the supplied run record. If it cannot reserve
+  an extra charged cycle, stop and escalate before triggering review.
+  Never bypass the checker or raise the cap. Use the legacy hand-run
+  procedure only where the checker is absent and policy permits it. Cite the
   maintainer's instruction, actor, source and UTC time in the ledger and
   beside the original budget in the PR body. Never invent a run or a
   generated section.
 
-**Manual citation rules.** Use the same round, original cap, counters and
-attribution as above. Preserve the actor, source and instruction literally
+**Manual citation rules.** Before escaping or publishing any attribution,
+scan the raw actor, source and instruction with the repository's secret
+scanner and replace detected spans with `[REDACTED:<rule ID>]`. Keep the
+original local. Scan the final output too. If either scan cannot run, stop
+and escalate without posting. Use the same round, original cap, counters and
+attribution as above. Preserve the redacted text literally
 as `escapeAttribution` in `render-dev-flow.mjs` does. Escape literal
 backslashes, HTML entities and angle brackets before adding line breaks.
 Apply the same protections as `escapeCell` to all quoted text.
@@ -3715,7 +3735,8 @@ that loops indefinitely:
    **integration** cap's cycles are spent with the condition still
    unresolved): stop. A resolved cap of 0 on either axis reaches this
    condition on the spot, having spent zero rounds of that kind — see the
-   cap-resolution note above.
+   cap-resolution note above. If a cap decision is pending, report the
+   blocker and pause before terminal closure as described above.
 3. **No progress** — the same failure signature or finding survives two
    consecutive rounds unchanged **and** it is the sole remaining blocker
    (or the rounds made no material progress overall): stop early; burning
@@ -3743,8 +3764,8 @@ with the standing promotion named in the report.
 For every stop except Ready for human review, leave the PR draft and post a
 summary comment on the PR for the maintainer: what was fixed, what remains
 unresolved and why (including
-findings you dispute, with evidence), and what you recommend. Then end — do
-not keep iterating past a stop condition.
+findings you dispute, with evidence), and what you recommend. Stop iterating.
+Pause while a cap decision is pending. End the run only on a final stop.
 
 **Do not use `render-dev-flow.sh blocker-comment` for an integration stop.**
 Integration writes no verdict of its own, so the projection would report the
