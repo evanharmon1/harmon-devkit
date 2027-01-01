@@ -1383,10 +1383,10 @@ function escapeCell(text) {
   return neutralizeMarkers(text).replaceAll('|', '\\|')
 }
 
-// Quote cap attribution literally. Escape input tags before escapeCell adds
-// its own line breaks, and Markdown after it protects closing references.
+// Scan before escaping: Markdown escapes can split a credential prefix.
+// Escape input tags before escapeCell adds its own line breaks.
 function escapeAttribution(text) {
-  const literal = text.replaceAll('\\', '\\\\').replace(/&(?=#?\w+;)/g, '&amp;')
+  const literal = secretScanAndRedact(text).replaceAll('\\', '\\\\').replace(/&(?=#?\w+;)/g, '&amp;')
     .replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   return escapeCell(literal).replace(/[`*_\[\]~$]/g, '\\$&')
 }
@@ -1819,9 +1819,22 @@ function authorizedRoundLines(record) {
     if (!stages.has(stage)) continue
     const slots = configuredSlots(policy, run, stage)
     const adjudicated = record.adjudications.filter(({ doc }) => doc.stage === stage).map(({ doc }) => doc.round)
-    const receipted = receipts.filter((pass) => pass.stage === stage).map((pass) => pass.round)
     const exhausted = slots ? exhaustedRounds(run, stage, adjudicated, slots) : []
-    const present = [...adjudicated, ...receipted, ...exhausted]
+    // Adjudicated and exhausted rounds stand on their own in partial audits.
+    // Otherwise require the completed pass the writer receipts for this slot.
+    const proved = new Set([...adjudicated, ...exhausted])
+    const present = [...proved]
+    const role = stage === 'challenge' ? 'challenger' : 'reviewer'
+    for (const receipt of receipts) {
+      if (receipt.stage !== stage || proved.has(receipt.round)) continue
+      const pass = record.passes.find(({ file }) => path.basename(file, '.json') === receipt.file)?.envelope
+      if (!pass || pass.run.run_id !== run.run_id || pass.role !== role || pass.status !== 'completed' ||
+          pass.payload.stage !== stage || pass.payload.round !== receipt.round ||
+          (pass.payload.slot ?? pass.payload.finder) !== receipt.slot) {
+        fail(`confidence receipt without a matching pass: ${receipt.file}`)
+      }
+      present.push(receipt.round)
+    }
     requireContiguousRounds(stage, present)
     const ceiling = authorizedCeiling(run, stage, policy.rounds[stage])
     const excess = present.find((round) => round > ceiling)
@@ -2245,7 +2258,7 @@ function renderReadinessInput(record, options = {}) {
 // placeholder and rule ID. This is a SHALL, not best-effort, so a scanner
 // that cannot run is a hard failure here — never a silent skip, which would
 // let an environment without gitleaks quietly publish unscanned evidence.
-// Applied once to the whole rendered text (never per-field): every
+// Always scan the whole rendered text, even for pre-scanned attribution: every
 // projection's output ultimately becomes something that can be posted to
 // GitHub, and scanning the complete text is simpler and cannot miss a field
 // by omission the way scattering calls across individual interpolations can.

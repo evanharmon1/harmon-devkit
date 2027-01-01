@@ -1229,6 +1229,14 @@ assert_contains "$manual" 'manual citation rules below in the live ledger and be
 assert_contains "$manual" 'Give no review credit and keep the blocker in place'
 assert_contains "$manual" 'When the renderer accounts for that charge, remove the manual citation'
 assert_contains "$manual" 'same protections as `escapeCell`'
+assert_contains "$manual" "While awaiting the maintainer's decision, keep the same run open"
+assert_contains "$manual" 'In a solo run, pause before `close` and lock release in `/implement` § 6a step 6'
+assert_contains "$manual" 'If the stop is final, follow the normal terminal close procedure'
+assert_contains "$manual" 'Its `reserve` reads extensions only from the supplied run record'
+assert_contains "$manual" 'stop and escalate before triggering review'
+assert_contains "$manual" 'Never bypass the checker or raise the cap'
+assert_contains "$manual" 'Before escaping or publishing any attribution, scan the raw actor, source and instruction'
+assert_contains "$manual" 'Scan the final output too'
 
 assert_overage() {
     local record="$1" line="$2" projection
@@ -1277,6 +1285,38 @@ assert_overage "$extended" "challenge round 3/1 — maintainer authorized on 202
 assert_not_contains "$out" 'fixes #123'
 assert_not_contains "$out" '<!-- dev-flow:end:policy-disclosure -->'
 
+# A receipt alone cannot establish a pending round's spend. Use valid
+# envelopes with the wrong identity so schema rejection cannot mask the bug.
+receipt_only="${test_tmp}/receipt-only"
+cp -r "$extended" "$receipt_only"
+pending_pass="passes/challenge-r3-codex-cli.json"
+for mismatch in missing run role stage round slot; do
+    case "$mismatch" in
+    missing) mv "$receipt_only/$pending_pass" "$receipt_only/passes/challenge-r3-other.json" ;;
+    run) jq '.run.run_id = "foreign-run"' "$extended/$pending_pass" >"$receipt_only/$pending_pass" ;;
+    role) jq '.role = "reviewer" | del(.payload.attack_scenarios)' "$extended/$pending_pass" >"$receipt_only/$pending_pass" ;;
+    stage) jq '.role = "reviewer" | .payload.stage = "review" | del(.payload.attack_scenarios)' "$extended/$pending_pass" >"$receipt_only/$pending_pass" ;;
+    round) jq '.payload.round = 2' "$extended/$pending_pass" >"$receipt_only/$pending_pass" ;;
+    slot) jq '.payload.slot = "another-slot"' "$extended/$pending_pass" >"$receipt_only/$pending_pass" ;;
+    esac
+    for projection in stage-ledger policy-disclosure; do
+        run "$projection" --record "$receipt_only"
+        assert_rc 1
+        assert_contains "$err" 'confidence receipt without a matching pass: challenge-r3-codex-cli'
+    done
+done
+
+# A partial audit can retain adjudication (round 2) or proof of exhaustion
+# (round 3) independently of the underlying pass files.
+partial_spend="${test_tmp}/partial-spend"
+cp -r "$extended" "$partial_spend"
+rm "$partial_spend/passes/challenge-r2-codex-cli.json" "$partial_spend/$pending_pass"
+jq '.stages.challenge.finders = ["codex-cli","second"]' "$extended/policy.json" >"$partial_spend/policy.json"
+jq '.slot_failures = [{stage:"challenge",round:3,slot:"second",reason:"finder_unavailable"}]' \
+    "$extended/run.json" >"$partial_spend/run.json"
+assert_overage "$partial_spend" 'challenge round 2/1 — maintainer authorized on'
+assert_overage "$partial_spend" 'challenge round 3/1 — maintainer authorized on'
+
 # All three rounds are present, but the pending receipt exceeds the grant.
 receipt_over="${test_tmp}/receipt-over"
 cp -r "$extended" "$receipt_over"
@@ -1320,6 +1360,42 @@ assert_rc 0
 assert_not_contains "$out" 'Review <br>'
 assert_not_contains "$out" '**owner**'
 assert_contains "$manual" 'Review &lt;br&gt; and \*\*bold\*\*'
+
+echo "==> #683: scan raw cap attribution before Markdown escaping"
+private_record="${test_tmp}/private-attribution"
+cp -r "$extended" "$private_record"
+node --input-type=module - "$private_record" "$asset_dir" <<'JS'
+import { spawnSync } from 'node:child_process'
+import { readFileSync, writeFileSync } from 'node:fs'
+const [dir, assets] = process.argv.slice(2)
+const { chainDigest } = await import(`${assets}/run-record.mjs`)
+// Build a deterministic mock in memory. Never echo inputs or child output,
+// even when a check fails.
+const mock = ['ghp', Array.from({ length: 36 }, (_, i) => ((i * 7) % 36).toString(36)).join('')].join('_')
+function scan(input) {
+  const result = spawnSync('gitleaks', ['detect', '--pipe', '--no-banner', '--exit-code', '0',
+    '--report-format', 'json', '--report-path', '-'], { input, encoding: 'utf8' })
+  if (result.status !== 0) throw new Error('mock scan failed')
+  try { return JSON.parse(result.stdout) } catch { throw new Error('invalid mock scan report') }
+}
+const match = scan(mock).find((finding) => finding.Secret === mock)
+if (!match || scan(mock.replace('_', '\\_')).length) throw new Error('expected detection only on raw mock')
+const file = `${dir}/run.json`
+const run = JSON.parse(readFileSync(file))
+const { seq, digest, prev_digest, ...content } = run.directives[0]
+Object.assign(content, { actor: mock, source: mock, instruction: mock })
+run.directives[0] = { seq, ...content, prev_digest, digest: chainDigest(content, prev_digest) }
+Object.assign(run.cap_authorizations[0], { actor: mock, instruction: mock })
+writeFileSync(file, JSON.stringify(run))
+for (const projection of ['stage-ledger', 'policy-disclosure', 'directives']) {
+  const result = spawnSync(process.execPath, [`${assets}/render-dev-flow.mjs`, projection, '--record', dir], { encoding: 'utf8' })
+  const text = result.stdout.replaceAll('\\', '')
+  const count = text.split(`[REDACTED:${match.RuleID}]`).length - 1
+  if (result.status !== 0 || text.includes(mock) || result.stderr.includes(mock) || count !== (projection === 'stage-ledger' ? 6 : 3)) {
+    throw new Error(`${projection} did not safely redact cap attribution`)
+  }
+}
+JS
 
 jq '.run.run_id = "run-1008-directives" | .payload.round = 3 |
     (.payload.findings[].id, .payload.attack_scenarios[].finding_id) |=
