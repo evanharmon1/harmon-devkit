@@ -1247,7 +1247,7 @@ assert_rc 0
 assert_not_contains "$out" 'maintainer authorized on'
 jq '.receipts = [1,2,3 | {kind:"pass", file:"challenge-r\(.)-codex-cli"}] |
     .cap_authorizations += [{stage:"challenge", round:3, actor:"owner", at:"2026-09-20T01:02:03Z",
-        instruction:"Check A | B\n<!-- dev-flow:end:policy-disclosure -->"}]' "$extended/run.json" >"$extended/run.next"
+        instruction:"Check A | B fixes #123\n<!-- dev-flow:end:policy-disclosure -->"}]' "$extended/run.json" >"$extended/run.next"
 mv "$extended/run.next" "$extended/run.json"
 # Round 3 has a real receipted pass and no adjudication yet. No raw
 # finding can be left out of the projection just to disclose an overage.
@@ -1261,7 +1261,9 @@ for n in 1 2 3; do
         "$record_dir/adjudications/challenge-r1.json" >"$extended/adjudications/challenge-r$n.json"
 done
 assert_overage "$extended" 'challenge round 2/1 — maintainer authorized on 2026-09-19 at 12:30:00 UTC by evanharmon1 via operator session — “one more challenge round”'
-assert_overage "$extended" 'challenge round 3/1 — maintainer authorized on 2026-09-20 at 01:02:03 UTC by owner — “Check A \| B<br>&lt;!-- dev-flow:end:policy-disclosure --&gt;”'
+joiner="$(printf '\342\201\240')" # U+2060 WORD JOINER
+assert_overage "$extended" "challenge round 3/1 — maintainer authorized on 2026-09-20 at 01:02:03 UTC by owner — “Check A \\| B f${joiner}ixes #123<br>&lt;!-- dev-flow:end:policy-disclosure --&gt;”"
+assert_not_contains "$out" 'fixes #123'
 assert_not_contains "$out" '<!-- dev-flow:end:policy-disclosure -->'
 jq '.run.run_id = "run-1008-directives" | .payload.round = 3 |
     (.payload.findings[].id, .payload.attack_scenarios[].finding_id) |=
@@ -1369,13 +1371,25 @@ jq '.payload.integration_round = 11 | .head = ("3"*40) |
     "$corrected/passes/integration-r10-integrator.json" >"$corrected/passes/integration-r11-integrator.json"
 assert_overage "$corrected" 'integration round 2/1 (+1 exempt, +2 carried) — maintainer authorized on 2026-10-16'
 
+echo "==> #683: a later cumulative charge cannot supply missing historical counters"
+sparse="${test_tmp}/sparse-overages"
+mkdir -p "$sparse/passes"
+cp "$corrected/policy.json" "$sparse/"
+jq '.settlements = [] | .cap_authorizations += [(.cap_authorizations[0] | .round = 3 | .instruction = "run charged cycle 3")]' \
+    "$corrected/run.json" >"$sparse/run.json"
+jq '.payload.codex_cycle += {cycle:4,charged:3}' \
+    "$corrected/passes/integration-r11-integrator.json" >"$sparse/passes/integration-r11-integrator.json"
+assert_overage "$sparse" 'integration round 2/1 (exempt and carried counts unknown) — maintainer authorized on 2026-10-16'
+assert_overage "$sparse" 'integration round 3/1 (+1 exempt, +2 carried) — maintainer authorized on 2026-10-16'
+
 echo "==> #683: retained settlement spends a cycle without an integrator pass"
-spent="${test_tmp}/dev-flow-v2/runs/run-637-fixture-0001"
-mkdir -p "$spent/rulings"
-cp "$integration_cap_record"/{policy,run}.json "$spent/"
-node --input-type=module - "$spent" "$asset_dir" <<'JS'
+make_spent_record() {
+    local dir="$1" charge="$2"
+    mkdir -p "$dir/rulings"
+    cp "$integration_cap_record"/{policy,run}.json "$dir/"
+    node --input-type=module - "$dir" "$asset_dir" "$charge" <<'JS'
 import { readFileSync, writeFileSync } from 'node:fs'
-const [dir, assets] = process.argv.slice(2)
+const [dir, assets, charge] = process.argv.slice(2)
 const { authorityNote, digestBytes } = await import(`${assets}/lib/integrator-review-authority.mjs`)
 const { chainDigest } = await import(`${assets}/run-record.mjs`)
 const run = JSON.parse(readFileSync(`${dir}/run.json`))
@@ -1384,7 +1398,7 @@ const binding = { ...run.pr, bound_at: at(10) }
 run.pr_bindings = [{ ...binding, seq: 0, prev_digest: 'genesis', digest: chainDigest(binding, 'genesis') }]
 run.settlements = []
 run.receipts = []
-run.cap_authorizations.push({ ...run.cap_authorizations[0], round: 3, instruction: 'unused third cycle' })
+if (charge === '2') run.cap_authorizations.push({ ...run.cap_authorizations[0], round: 3, instruction: 'unused third cycle' })
 let previous = null
 function retain(kind, minute, snapshot, parent = undefined) {
   const bytes = JSON.stringify({ schema: 1, kind, captured_at: at(minute), snapshot,
@@ -1397,7 +1411,7 @@ function retain(kind, minute, snapshot, parent = undefined) {
   return digest
 }
 const reserve = { repo: 'owner/repo', pr: run.pr.number, run_id: run.run_id, head: '2'.repeat(40),
-  reservation_id: 'a'.repeat(32), reserved_at: at(16), attempt: 1, charged_cycles: 2, exempt_cycles: 0,
+  reservation_id: 'a'.repeat(32), reserved_at: at(16), attempt: 1, charged_cycles: Number(charge), exempt_cycles: 0,
   phase: 'reserved', trigger_comment_id: null, timeout_min: 15 }
 retain('reserve', 16, reserve)
 const attached = { ...reserve, phase: 'attached', trigger_comment_id: '200', first_trigger_comment_id: '200',
@@ -1408,12 +1422,15 @@ retain('settle', 20, { ...attached, phase: 'spent', settlement_kind: 'retained-t
     reserved_at: at(16), trigger_comment_id: '200', reservation_id: reserve.reservation_id,
     run_id: run.run_id, settled_at: at(19), reason: 'head moved before receipt' }] }, parent)
 // An unused reservation is refunded and replaced at the same ordinal.
-const unused = { ...reserve, charged_cycles: 3, head: '9'.repeat(40), reserved_at: at(21), reservation_id: 'b'.repeat(32) }
+const unused = { ...reserve, charged_cycles: Number(charge) + 1, head: '9'.repeat(40), reserved_at: at(21), reservation_id: 'b'.repeat(32) }
 retain('reserve', 21, unused)
 retain('reserve', 23, { ...unused, reserved_at: at(23), reservation_id: 'c'.repeat(32),
   superseded_reservations: [{ head: unused.head, reserved_at: at(21), released_at: at(22) }] })
 writeFileSync(`${dir}/run.json`, JSON.stringify(run))
 JS
+}
+spent="${test_tmp}/dev-flow-v2/runs/run-637-fixture-0001"
+make_spent_record "$spent" 2
 assert_overage "$spent" 'integration round 2/1 (+0 exempt, +0 carried) — maintainer authorized on 2026-10-16'
 assert_not_contains "$out" 'unused third cycle'
 assert_contains "$out" 'settled spend only'
@@ -1426,6 +1443,24 @@ mv "$spent/run.next" "$spent/run.json"
 assert_overage "$spent" 'integration round 2/1 (+1 exempt, +0 carried) — maintainer authorized on 2026-10-16'
 assert_contains "$out" 'settled spend only'
 assert_not_contains "$out" 'unused third cycle'
+
+echo "==> #683: the authorization for charge 2 cannot admit a settlement for charge 3"
+overspent="${test_tmp}/overspent/dev-flow-v2/runs/run-637-fixture-0001"
+make_spent_record "$overspent" 3
+for projection in stage-ledger policy-disclosure; do
+    run "$projection" --record "$overspent"
+    assert_rc 1
+    assert_contains "$err" 'rounds.integration cap is 1, but charged cycle 3 has no cap authorization admitting it'
+done
+
+echo "==> #683: a review-only disclosure needs no retained integration rulings"
+audit_review="${test_tmp}/review-without-rulings"
+cp -r "$over_cap" "$audit_review"
+jq --slurpfile spent "$spent/run.json" '.interventions = $spent[0].interventions' \
+    "$over_cap/run.json" >"$audit_review/run.json"
+assert_overage "$audit_review" 'review round 2/1 — maintainer authorized on 2026-10-12'
+
+# An integration disclosure still requires the original validated evidence.
 for ruling in "$spent"/rulings/*; do printf 'invalid' >"$ruling"; done
 run policy-disclosure --record "$spent"
 assert_rc 1

@@ -67,6 +67,9 @@
 //   run.json              One run.schema.json document. Required except when
 //                         rendering adjudication-record/round-table without
 //                         any settlement/blocker context.
+//   rulings/              Retained settlement evidence in the original
+//                         dev-flow-v2/runs/<run_id> layout. Consulted only
+//                         when disclosing integration authorizations.
 //   adjudications/*.json  One or more adjudication.schema.json documents
 //                         (one per round). Every *.json file in the
 //                         directory is read; order is irrelevant, output
@@ -982,6 +985,14 @@ const REFERENCE_VALUE_PATTERN = {
   issue_number: /^(?:[1-9][0-9]*|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*)$/
 }
 
+// Passes and retained settlements must meet the same admission rule.
+function admittedIntegrationSpend(record, cycle) {
+  const cap = record.policy.rounds.integration
+  const spend = integrationCycleAccounting(cycle, { run: record.run, cap })
+  if (!spend.admitted) fail(`policy.json: rounds.integration cap is ${cap}, but charged cycle ${spend.charged} has no cap authorization admitting it`)
+  return spend
+}
+
 // validateCrossDocumentConsistency — the local (single-record-directory)
 // checks renderer/spec.md requires before publication, and that every
 // projection benefits from: a settlement naming a finding this record set
@@ -1061,9 +1072,7 @@ function validateCrossDocumentConsistency(record, options = {}) {
       }
     }
     for (const { envelope } of record.passes) {
-      if (envelope.role !== 'integrator') continue
-      const spend = integrationCycleAccounting(envelope.payload.codex_cycle, { run: record.run, cap: record.policy.rounds.integration })
-      if (!spend.admitted) fail(`policy.json: rounds.integration cap is ${record.policy.rounds.integration}, but charged cycle ${spend.charged} has no cap authorization admitting it`)
+      if (envelope.role === 'integrator') admittedIntegrationSpend(record, envelope.payload.codex_cycle)
     }
   }
 
@@ -1753,7 +1762,7 @@ function recordedPasses(record) {
 // counter or back. Pass filenames sort lexically, so replay by numeric round.
 // Settlements account for spent ordinals without claiming a completed review.
 function integrationBudgetHistory(record) {
-  const { run, policy, dir } = record
+  const { run, dir } = record
   const cycles = new Map()
   const passes = recordedPasses(record)
     .map(({ envelope }) => envelope)
@@ -1766,7 +1775,7 @@ function integrationBudgetHistory(record) {
     fail(`integration settlement history: ${error.message}`)
   }
   return [...cycles.values()].sort((a, b) => a.cycle - b.cycle).map((cycle) => ({
-    ...integrationCycleAccounting(cycle, { run, cap: policy.rounds.integration }),
+    ...admittedIntegrationSpend(record, cycle),
     carried: cycle.carried?.generation ?? 0,
     settled: cycle.settled_at !== undefined
   }))
@@ -1789,7 +1798,7 @@ function authorizedRoundLines(record) {
     const adjudicated = record.adjudications.filter(({ doc }) => doc.stage === stage).map(({ doc }) => doc.round)
     for (const round of exhaustedRounds(run, stage, adjudicated, slots)) rounds.add(`${stage}:${round}`)
   }
-  const history = integrationBudgetHistory(record)
+  let history
   const lines = []
   for (const { stage, round, at, actor, instruction } of run.cap_authorizations) {
     const cap = policy.rounds[stage]
@@ -1797,11 +1806,15 @@ function authorizedRoundLines(record) {
     let counts = ''
     let settlement = ''
     if (stage === 'integration') {
+      history ??= integrationBudgetHistory(record)
       const latest = history.at(-1)
       if (!latest || round > latest.charged) continue
-      // A sparse audit can prove earlier spend only through a later snapshot.
-      const snapshot = history.findLast((item) => item.charged === round) ?? latest
-      counts = ` (+${snapshot.exempt} exempt, +${snapshot.carried} carried)`
+      // Cumulative spend proves the charge, but only a matching snapshot
+      // establishes the exempt and carried counts at that charge.
+      const snapshot = history.findLast((item) => item.charged === round)
+      counts = snapshot
+        ? ` (+${snapshot.exempt} exempt, +${snapshot.carried} carried)`
+        : ' (exempt and carried counts unknown)'
       // Later exempt cycles update the counters without changing which
       // cycle spent this charge.
       if (history.find((item) => item.charged === round)?.settled) settlement = ' · settled spend only'
