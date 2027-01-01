@@ -347,7 +347,7 @@ function laneEnvironment(slot) {
 }
 
 // The same flock(2) contract as worktree:rm. Stock macOS has the syscall
-// through Perl but no flock(1). Only the lock operation inherits the fd.
+// through Perl but no flock(1). The supervised command inherits both readers.
 // Slot locks are always taken under the pool lock and must never wait.
 function acquireLock(path, shared, slot = false) {
   const flags = slot ? constants.O_NOFOLLOW | constants.O_NONBLOCK : constants.O_DIRECTORY
@@ -632,7 +632,8 @@ function releaseRemoved(path) {
 function withLaneLease(worktree, action, options = {}) {
   const revParse = (...args) => scratchGit(['rev-parse', ...args], worktree).trim()
   const admin = realpathSync(revParse('--absolute-git-dir'))
-  return withLock(acquireLock(admin, options.lookup || options.command), locked => {
+  const checkout = acquireLock(admin, options.lookup || options.command)
+  return withLock(checkout, locked => {
     if (revParse('--show-toplevel') !== worktree ||
         realpathSync(revParse('--absolute-git-dir')) !== admin) throw new Refusal('expected lane worktree root')
     const common = realpathSync(revParse('--path-format=absolute', '--git-common-dir'))
@@ -658,8 +659,11 @@ function withLaneLease(worktree, action, options = {}) {
     const { id, slot, fresh } = grant
     try {
       const launcher = `node ${shellPath(join(ASSETS, 'provision-lane.mjs'))} run ${id} --`
-      const invoke = () => action({ lease_file: file, launcher, environment: laneEnvironment(slot) }, id)
-      return grant.reader ? withLock(grant.reader, invoke) : invoke()
+      const lease = { lease_file: file, launcher, environment: laneEnvironment(slot) }
+      if (!grant.reader) return action(lease, id)
+      // Duplicate these open descriptions into the supervised child at
+      // spawn. Either process can then outlive the other without a lock gap.
+      return withLock(grant.reader, () => action({ ...lease, lockFds: [checkout.fd, grant.reader.fd] }, id))
     } catch (error) {
       // The durable run requires this checkout even if activation failed.
       if (fresh && (!options.binding || !entry(options.binding))) withPool(pool => releaseSlot(pool, file, id))
@@ -953,8 +957,8 @@ function provisionLane(args, pin, verifyAdmin) {
 }
 
 // As in gate-runner, forward cancellation once to the command's process
-// group and wait for its actual status. No descendant holds the admin fd.
-function runCommand(argv, environment) {
+// group and wait for its actual status. Fds 3 and 4 pin the checkout and slot.
+function runCommand(argv, { environment, lockFds }) {
   let child, interrupted
   const signals = ['SIGINT', 'SIGHUP', 'SIGTERM', 'SIGQUIT']
   const disarm = () => {
@@ -967,7 +971,8 @@ function runCommand(argv, environment) {
   }
   for (const signal of signals) process.on(signal, forward)
   const env = { ...process.env, ...environment, DEVFLOW_LEASED_COMMAND: '1' }
-  child = spawn(argv[0], argv.slice(1), { env, stdio: 'inherit', detached: true })
+  for (const key of ['GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete env[key]
+  child = spawn(argv[0], argv.slice(1), { env, stdio: [0, 1, 2, ...lockFds], detached: true })
   if (interrupted) forward(interrupted)
   child.once('error', error => {
     disarm()
@@ -1004,7 +1009,7 @@ function main(argv) {
   if (argv.length === 2 && argv[0] === 'release') return releaseRemoved(argv[1])
   if (argv[0] === 'run') {
     if (!argv[1] || argv[2] !== '--' || !argv[3]) throw new UsageError('run ID -- COMMAND [ARGS...]')
-    withVerifiedLaneLease(process.cwd(), argv[1], ({ environment }) => runCommand(argv.slice(3), environment))
+    withVerifiedLaneLease(process.cwd(), argv[1], grant => runCommand(argv.slice(3), grant))
     return
   }
   const flags = new Set(['slate', 'session', 'owner-token', 'lane', 'facts', 'policy', 'nonce', 'model', 'at', 'repo-root'])
