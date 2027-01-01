@@ -1813,10 +1813,13 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
     number**: 1 for the stage's first cycle, one more for each cycle a later
     pass actually drives (a re-dispatch after a `pending` result continues the
     same cycle rather than starting a new one). At cap 0 say so instead.
-    That ordinal counts every cycle, so it may legitimately exceed the
-    integration cap once base-merge-only cycles are exempt from it
-    (harmon-init#1326) — what may not exceed the cap is the CHARGED count the
-    reserve state keeps, which is the number the readiness gate checks;
+    The ordinal includes exempt cycles (harmon-init#1326). The readiness gate
+    checks the charged count kept by `reserve`. Keep the original `integration`
+    cap as the disclosure denominator and pass it unchanged to `reserve` and
+    the readiness gate. Above a positive cap, dispatch the next charged
+    cycle only if the run record authorizes that charge and every intervening
+    charge above the cap. Otherwise stop and escalate. The `integration_exempt`
+    and `remediation` ceilings remain independent.
   - the resolved `stages.integration.review_trigger` and the number of
     remediation pushes this stage has made so far — the two inputs the
     agent's §3 hands to `trigger-timing` to order CI settlement against the
