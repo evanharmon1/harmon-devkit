@@ -727,9 +727,13 @@ on with the inline procedure.
    `deferred-findings`) with `render-dev-flow.sh`'s `publish` subcommand as
    `/review` does. `/integrate` then takes `--record <record_directory>` and
    records promotion with `promote`.
-6. **End the run either way.** A run that stops short of promotion — a
-   `capped` or `diverging` stage, an escalation, an abandoned change — is
-   ended with `close --outcome capped|escalated|abandoned --exit "<why>"`
+6. **Pause or close the solo run.** While a cap decision is pending, stop
+   work, report the blocker and keep the same run open and its slate lock
+   held. This includes challenge and review before a PR exists. If the
+   maintainer authorizes another round, record the extension before resuming
+   in the same run. Only a final stop short of promotion — a `capped` or
+   `diverging` stage, an escalation, an abandoned change — calls for
+   `close --outcome capped|escalated|abandoned --exit "<why>"`
    (every adjudicated round's evidence marker must already be posted, except
    `--outcome abandoned` with `--ruling <file>` for a run whose round cannot
    be published and that the maintainer rules is to end — see `review/SKILL.md`,

@@ -145,6 +145,7 @@ import { adjudicationSources, hasExplicitGrouping, mismatchedGroup, representati
 import { createSchemaValidator } from './lib/json-schema-subset.mjs'
 import { authorizedCeiling, isAuthorizedOverCap, integrationCycleAccounting, validateCapAuthorizations, contiguousRounds } from './lib/cap-authorizations.mjs'
 import { integrationSettlementHistory } from './lib/checker-cycle-history.mjs'
+import { integratorReceiptObservationErrors } from './lib/integrator-receipt-auth.mjs'
 import { carriedFindings, carriedPriorityLabel, directiveLabel, exhaustedRounds, replayDirectives } from './lib/directives.mjs'
 import { glyphsById } from './lib/glyph-legend.mjs'
 import { carriedIndex, configuredSlots, isDeferredWork, isUnsettled, receiptedRounds } from './lib/open-findings.mjs'
@@ -1778,6 +1779,8 @@ function integrationBudgetHistory(record, receipts) {
   const cycles = new Map()
   const passes = recordedPasses(record)
     .filter(({ envelope }) => envelope.role === 'integrator' && envelope.run.run_id === run.run_id)
+    // Legacy directories may also contain unreceiptable pending diagnostics.
+    .filter(({ envelope }) => envelope.status === 'completed' && integratorReceiptObservationErrors(envelope.payload).length === 0)
     .sort((a, b) => a.envelope.payload.integration_round - b.envelope.payload.integration_round)
   // A missing trailing pass could have corrected the last known split.
   const latest = receipts.filter((r) => r.stage === 'integration').sort((a, b) => b.round - a.round)[0]
@@ -1829,7 +1832,7 @@ function authorizedRoundLines(record) {
       if (receipt.stage !== stage || proved.has(receipt.round)) continue
       const pass = record.passes.find(({ file }) => path.basename(file, '.json') === receipt.file)?.envelope
       if (!pass || pass.run.run_id !== run.run_id || pass.role !== role || pass.status !== 'completed' ||
-          pass.payload.stage !== stage || pass.payload.round !== receipt.round ||
+          pass.payload.stage !== stage || pass.payload.round !== receipt.round || pass.payload.reviewed_head !== pass.head ||
           (pass.payload.slot ?? pass.payload.finder) !== receipt.slot) {
         fail(`confidence receipt without a matching pass: ${receipt.file}`)
       }
