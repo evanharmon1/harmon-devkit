@@ -10458,10 +10458,10 @@ requirements = (
         "using the run's verified repository and issue destination",
         "including a final comment over 60,000 bytes, stop and report a publication blocker before posting any part",
         "Never manually split a round, construct a comment marker, or post round evidence directly",
-        "non-canonical evidence marker",
-        "marker whose destination disagrees with the comment's parent",
-        "in `source.malformed_markers` in its JSON report even when discovery selects a valid run",
-        "If discovery cannot select a valid run and finds trusted malformed markers, it exits 11",
+        "`retro-run-report.mjs` exits 11 when discovery cannot select a valid run and finds either a "
+        "trusted non-canonical evidence marker or a trusted marker whose destination disagrees with "
+        "the comment's parent.",
+        "Discovery can still select a run identified by another valid marker.",
     )),
     (sys.argv[2], "Resolved policy", (
         brief_publish, "never copy the rendered block by hand",
