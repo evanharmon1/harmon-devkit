@@ -956,22 +956,35 @@ function provisionLane(args, pin, verifyAdmin) {
 // group and wait for its actual status. No descendant holds the admin fd.
 function runCommand(argv, environment) {
   let child, interrupted
+  const signals = ['SIGINT', 'SIGHUP', 'SIGTERM', 'SIGQUIT']
+  const disarm = () => {
+    for (const signal of signals) process.off(signal, forward)
+  }
   function forward(signal) {
     interrupted ??= signal
     if (!child?.pid) return
     try { process.kill(-child.pid, signal) } catch { /* already exited */ }
   }
-  for (const signal of ['SIGINT', 'SIGHUP', 'SIGTERM', 'SIGQUIT']) {
-    process.on(signal, () => forward(signal))
-  }
-  child = spawn(argv[0], argv.slice(1), { env: { ...process.env, ...environment }, stdio: 'inherit', detached: true })
+  for (const signal of signals) process.on(signal, forward)
+  const env = { ...process.env, ...environment, DEVFLOW_LEASED_COMMAND: '1' }
+  child = spawn(argv[0], argv.slice(1), { env, stdio: 'inherit', detached: true })
   if (interrupted) forward(interrupted)
   child.once('error', error => {
+    disarm()
     console.error(error.message)
     process.exitCode = error.code === 'ENOENT' ? 127 : 126
   })
   child.once('exit', (code, signal) => {
+    disarm()
     if (code === 0 && interrupted) signal = interrupted
+    // A killed runner cannot stop its task. Clean up this command's group
+    // synchronously before either lock is released, including on self-signal.
+    try { process.kill(-child.pid, 'SIGKILL') } catch (error) {
+      if (error.code !== 'ESRCH') {
+        console.error(`cannot stop leased command group: ${error.message}`)
+        if (code === 0) code = 1
+      }
+    }
     if (!signal) { process.exitCode = code; return }
     process.removeAllListeners(signal)
     process.kill(process.pid, signal)
