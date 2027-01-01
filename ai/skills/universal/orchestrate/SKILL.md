@@ -1406,6 +1406,32 @@ because old pane output must not satisfy a later attempt.
 
 Run vendored integrate assets from the lane worktree, or from a checkout at the PR base or newer; never from a main checkout that may be behind.
 
+**Publish the recorded policy disclosure at draft open.** For a dev-flow v2
+run with a record, the PR body's policy section is the
+`<!-- dev-flow:begin:policy-disclosure -->` block rendered by
+`dev-flow-support/assets/render-dev-flow.mjs`. Publish that block verbatim
+through the following wrapper after confirming the pushed head is a draft.
+This also applies when the orchestrator opens the draft for the lane.
+
+```sh
+<support-dir>/render-dev-flow.sh publish --record <record-directory> --repo <owner/repo> --pr <n> --head <sha> --sections policy-disclosure,deferred-findings
+gh pr view <n> --repo <owner/repo> --json body -q .body | <support-dir>/render-dev-flow.sh check-pr-body
+```
+
+Never hand-write the policy block or copy it from the brief. Follow the
+[lane brief's Resolved policy instructions](assets/lane-brief.md#resolved-policy)
+for the separate disclosure prose outside the markers. A failed publication
+or live-body check leaves PR-open confirmation incomplete. Stop and report it.
+
+**Use the shipped writer for round evidence.**
+`review/assets/post-evidence.sh` is the only supported writer of round evidence
+comments, including those posted before draft open. Follow `/review`'s
+publication recipe with the run's verified issue destination. Report a
+publication blocker if the helper cannot post the round. A trusted
+non-canonical evidence marker or a marker whose destination disagrees with the
+comment's parent makes harvesting indeterminate. `retro-run-report.mjs` exits 11
+in either case.
+
 Before promoting a lane's PR, confirm the lane produced v2 evidence
 appropriate to its topology and resolved policy for the lane's active
 run ID. Each enabled confidence stage (resolved cap ≥ 1) must have its
