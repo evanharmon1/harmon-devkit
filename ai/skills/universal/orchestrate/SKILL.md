@@ -1440,10 +1440,10 @@ bytes, stop and report a publication blocker before posting any part. Never
 manually split a round, construct a comment marker, or post round evidence
 directly. For an ambiguous POST, follow the helper's re-arm procedure.
 
-`retro-run-report.mjs` records a non-canonical evidence marker or a marker whose
-destination disagrees with the comment's parent in `source.malformed_markers`
-in its JSON report even when discovery selects a valid run. If discovery cannot
-select a valid run and finds trusted malformed markers, it exits 11.
+`retro-run-report.mjs` exits 11 when discovery cannot select a valid run and
+finds either a trusted non-canonical evidence marker or a trusted marker whose
+destination disagrees with the comment's parent. Discovery can still select a
+run identified by another valid marker.
 
 Before promoting a lane's PR, confirm the lane produced v2 evidence
 appropriate to its topology and resolved policy for the lane's active
