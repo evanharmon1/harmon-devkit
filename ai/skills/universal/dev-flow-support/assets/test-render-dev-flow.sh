@@ -1229,9 +1229,15 @@ assert_contains "$manual" 'manual citation rules below in the live ledger and be
 assert_contains "$manual" 'Give no review credit and keep the blocker in place'
 assert_contains "$manual" 'When the renderer accounts for that charge, remove the manual citation'
 assert_contains "$manual" 'same protections as `escapeCell`'
-assert_contains "$manual" "While awaiting the maintainer's decision, keep the same run open"
-assert_contains "$manual" 'In a solo run, pause before `close` and lock release in `/implement` § 6a step 6'
-assert_contains "$manual" 'If the stop is final, follow the normal terminal close procedure'
+# A pre-PR solo stop reaches the implementation procedure before integration.
+solo_close="$(sed -n '/^### 6a\./,/^## 7\./p' "$repo_root/ai/skills/universal/implement/SKILL.md" |
+    sed -n '/^6\. /,/^$/p' | tr -s '[:space:]' ' ')"
+assert_contains "$solo_close" 'While a cap decision is pending'
+assert_contains "$solo_close" 'keep the same run open and its slate lock held'
+assert_contains "$solo_close" 'record the extension before resuming in the same run'
+assert_contains "$solo_close" 'Only a final stop short of promotion'
+assert_contains "$solo_close" 'After `promote` or `close`, release the slate lock'
+assert_contains "$manual" 'For solo runs follow `/implement` § 6a step 6'
 assert_contains "$manual" 'Its `reserve` reads extensions only from the supplied run record'
 assert_contains "$manual" 'stop and escalate before triggering review'
 assert_contains "$manual" 'Never bypass the checker or raise the cap'
@@ -1290,7 +1296,7 @@ assert_not_contains "$out" '<!-- dev-flow:end:policy-disclosure -->'
 receipt_only="${test_tmp}/receipt-only"
 cp -r "$extended" "$receipt_only"
 pending_pass="passes/challenge-r3-codex-cli.json"
-for mismatch in missing run role stage round slot; do
+for mismatch in missing run role stage round slot head; do
     case "$mismatch" in
     missing) mv "$receipt_only/$pending_pass" "$receipt_only/passes/challenge-r3-other.json" ;;
     run) jq '.run.run_id = "foreign-run"' "$extended/$pending_pass" >"$receipt_only/$pending_pass" ;;
@@ -1298,6 +1304,7 @@ for mismatch in missing run role stage round slot; do
     stage) jq '.role = "reviewer" | .payload.stage = "review" | del(.payload.attack_scenarios)' "$extended/$pending_pass" >"$receipt_only/$pending_pass" ;;
     round) jq '.payload.round = 2' "$extended/$pending_pass" >"$receipt_only/$pending_pass" ;;
     slot) jq '.payload.slot = "another-slot"' "$extended/$pending_pass" >"$receipt_only/$pending_pass" ;;
+    head) jq '.payload.reviewed_head = ("2"*40)' "$extended/$pending_pass" >"$receipt_only/$pending_pass" ;;
     esac
     for projection in stage-ledger policy-disclosure; do
         run "$projection" --record "$receipt_only"
@@ -1473,6 +1480,20 @@ jq '.cap_authorizations += [(.cap_authorizations[0] | .round = 3 | .instruction 
 mv "$retry_record/run.next" "$retry_record/run.json"
 assert_overage "$retry_record" 'integration round 2/1 (+1 exempt, +0 carried) — maintainer authorized on 2026-10-16'
 assert_not_contains "$out" 'future cycle'
+# Without receipts, a saved pending diagnostic for cycle 4 must neither
+# spend the next grant nor displace the terminal evidence for charge 2.
+jq '.payload.integration_round = 6 | .payload.codex_cycle += {cycle:4,charged:3,attempt:1}' \
+    "$retry_record/passes/integration-r5-integrator.json" >"$retry_record/passes/integration-r6-integrator.json"
+for projection in stage-ledger policy-disclosure; do
+    run "$projection" --record "$retry_record"
+    assert_rc 0
+    assert_contains "$out" 'integration round 2/1 (+1 exempt, +0 carried)'
+    assert_not_contains "$out" 'integration round 3/1'
+done
+# A terminal escalation on that cycle does establish spend.
+jq '.payload |= (.integration_round = 7 | .verdict = "escalate" | .codex_cycle += {attempt:2,exit_code:13})' \
+    "$retry_record/passes/integration-r6-integrator.json" >"$retry_record/passes/integration-r7-integrator.json"
+assert_overage "$retry_record" 'integration round 3/1 (+1 exempt, +0 carried)'
 jq '.receipts = []' "$retry_record/run.json" >"$retry_record/run.next"
 mv "$retry_record/run.next" "$retry_record/run.json"
 run policy-disclosure --record "$retry_record"

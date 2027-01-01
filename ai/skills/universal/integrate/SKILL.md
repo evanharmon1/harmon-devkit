@@ -109,9 +109,6 @@ the slate lock, the same value on every write — or a non-promotion ending with
 --outcome capped|escalated|abandoned --exit "<why>"`, then releases the slate
 lock with `run-record.mjs lock release --slate solo-<run-id> --session <its
 session> --owner-token <token>` (`/implement` § 6a step 6).
-While a maintainer decision on a cap extension is pending, pause before
-that solo close procedure and keep the run open (see “Maintainer-authorized
-rounds past the cap” below).
 
 **Persist integration evidence through the writer.** Receipt each completed
 integrator envelope with `run-record.mjs receipt`; an envelope with a non-null
@@ -377,12 +374,9 @@ round above a positive cap needs its own authorization, with no gaps.
 Agents never grant themselves more rounds, edit the resolved caps or reopen
 a disabled stage. Convergence, findings and all gates still apply.
 
-**Pending decision or final stop.** At a cap escalation, stop work and
-report the blocker. While awaiting the maintainer's decision, keep the
-same run open. In a solo run, pause before `close` and lock release in
-`/implement` § 6a step 6. If authorized, record the extension before
-resuming in that run. If the stop is final, follow the normal terminal
-close procedure. A closed run cannot accept another authorization.
+While a cap decision is pending, report the blocker and pause work with
+the run open and the slate lock held. For solo runs follow `/implement` § 6a
+step 6. Record any authorized extension before resuming.
 
 Continue numbering in the same run. For every extra round used, show
 `round n/cap — maintainer authorized on <date>` in the stage ledger with
@@ -3735,8 +3729,7 @@ that loops indefinitely:
    **integration** cap's cycles are spent with the condition still
    unresolved): stop. A resolved cap of 0 on either axis reaches this
    condition on the spot, having spent zero rounds of that kind — see the
-   cap-resolution note above. If a cap decision is pending, report the
-   blocker and pause before terminal closure as described above.
+   cap-resolution note above.
 3. **No progress** — the same failure signature or finding survives two
    consecutive rounds unchanged **and** it is the sole remaining blocker
    (or the rounds made no material progress overall): stop early; burning
@@ -3765,7 +3758,6 @@ For every stop except Ready for human review, leave the PR draft and post a
 summary comment on the PR for the maintainer: what was fixed, what remains
 unresolved and why (including
 findings you dispute, with evidence), and what you recommend. Stop iterating.
-Pause while a cap decision is pending. End the run only on a final stop.
 
 **Do not use `render-dev-flow.sh blocker-comment` for an integration stop.**
 Integration writes no verdict of its own, so the projection would report the
