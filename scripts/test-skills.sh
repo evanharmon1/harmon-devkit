@@ -10424,8 +10424,8 @@ for doc in "$ORCH_MD" "$LANE_BRIEF_MD"; do
         grep -qF "follow \`integrate/SKILL.md\` §2's rule" "$doc"
 done
 
-# harmon-devkit#1514: the PR-open procedure must produce harvestable v2 evidence.
-expect_ok "orchestrate and lane briefs require canonical disclosure and round evidence (#1514)" \
+# harmon-devkit#1514: pin the publication instructions in their owning sections.
+expect_ok "PR-open and lane-brief publication guidance (#1514)" \
     python3 - "$ORCH_MD" "$LANE_BRIEF_MD" <<'PY1514'
 from pathlib import Path
 import sys
@@ -10436,23 +10436,39 @@ def section(path, title):
     return " ".join(body.split())
 
 
-publish = "<support-dir>/render-dev-flow.sh publish --record"
-sections = "--sections policy-disclosure,deferred-findings"
-check = "gh pr view <n> --repo <owner/repo> --json body -q .body | <support-dir>/render-dev-flow.sh check-pr-body"
+brief_publish = (
+    "<support-dir>/render-dev-flow.sh publish --record {{record-directory}} "
+    "--repo <owner/repo> --pr <n> --head <sha> --sections policy-disclosure,deferred-findings"
+)
+brief_check = "gh pr view <n> --repo <owner/repo> --json body -q .body | <support-dir>/render-dev-flow.sh check-pr-body"
 requirements = (
     (sys.argv[1], "PR-open confirmation", (
         "`dev-flow-support/assets/render-dev-flow.mjs`",
         "<!-- dev-flow:begin:policy-disclosure -->", "Publish that block verbatim",
-        "Never hand-write the policy block", publish, sections, check,
+        "Never hand-write the policy block",
+        "Set `sections` to `policy-disclosure,deferred-findings`, or to "
+        "`policy-disclosure,deferred-findings,directives` when the run record contains directives.",
+        '"$support_dir/render-dev-flow.sh" publish --record "$record_dir" --repo "$repo" '
+        '--pr "$pr" --head "$head" --sections "$sections" || exit 1',
+        'pr_body="$(gh pr view "$pr" --repo "$repo" --json body -q .body)" || exit 1',
+        r"""printf '%s\n' "$pr_body" | "$support_dir/render-dev-flow.sh" check-pr-body || exit 1""",
+        "If publication, the live body read, or the body check fails, stop and report",
         "`review/assets/post-evidence.sh` is the only supported writer of round evidence comments",
-        "`retro-run-report.mjs` exits 11", "non-canonical evidence marker",
+        "For orchestrated runs, this rule takes precedence over `/review`'s manual split procedure",
+        "using the run's verified repository and issue destination",
+        "including a final comment over 60,000 bytes, stop and report a publication blocker before posting any part",
+        "Never manually split a round, construct a comment marker, or post round evidence directly",
+        "non-canonical evidence marker",
         "marker whose destination disagrees with the comment's parent",
+        "in `source.malformed_markers` in its JSON report even when discovery selects a valid run",
+        "If discovery cannot select a valid run and finds trusted malformed markers, it exits 11",
     )),
     (sys.argv[2], "Resolved policy", (
-        publish, sections, "never copy the rendered block by hand",
+        brief_publish, "never copy the rendered block by hand",
+        "or write a second hand-made policy section, and never write the rigor and rounds line by hand",
         "as prose outside the `policy-disclosure` markers",
     )),
-    (sys.argv[2], "PR requirements", (publish, sections, check)),
+    (sys.argv[2], "PR requirements", (brief_publish, brief_check)),
 )
 missing = []
 for path, title, phrases in requirements:
