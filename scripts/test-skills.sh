@@ -10424,6 +10424,43 @@ for doc in "$ORCH_MD" "$LANE_BRIEF_MD"; do
         grep -qF "follow \`integrate/SKILL.md\` §2's rule" "$doc"
 done
 
+# harmon-devkit#1514: the PR-open procedure must produce harvestable v2 evidence.
+expect_ok "orchestrate and lane briefs require canonical disclosure and round evidence (#1514)" \
+    python3 - "$ORCH_MD" "$LANE_BRIEF_MD" <<'PY1514'
+from pathlib import Path
+import sys
+
+
+def section(path, title):
+    body = Path(path).read_text().split(f"\n## {title}\n", 1)[1].split("\n## ", 1)[0]
+    return " ".join(body.split())
+
+
+publish = "<support-dir>/render-dev-flow.sh publish --record"
+sections = "--sections policy-disclosure,deferred-findings"
+check = "gh pr view <n> --repo <owner/repo> --json body -q .body | <support-dir>/render-dev-flow.sh check-pr-body"
+requirements = (
+    (sys.argv[1], "PR-open confirmation", (
+        "`dev-flow-support/assets/render-dev-flow.mjs`",
+        "<!-- dev-flow:begin:policy-disclosure -->", "Publish that block verbatim",
+        "Never hand-write the policy block", publish, sections, check,
+        "`review/assets/post-evidence.sh` is the only supported writer of round evidence comments",
+        "`retro-run-report.mjs` exits 11", "non-canonical evidence marker",
+        "marker whose destination disagrees with the comment's parent",
+    )),
+    (sys.argv[2], "Resolved policy", (
+        publish, sections, "never copy the rendered block by hand",
+        "as prose outside the `policy-disclosure` markers",
+    )),
+    (sys.argv[2], "PR requirements", (publish, sections, check)),
+)
+missing = []
+for path, title, phrases in requirements:
+    body = section(path, title)
+    missing.extend(f"{path} ({title}) is missing {phrase!r}" for phrase in phrases if phrase not in body)
+assert not missing, "\n".join(missing)
+PY1514
+
 # harmon-devkit#1528: integration assets run from the lane worktree or a
 # checkout whose freshness is checked against the PR base.
 ASSET_FRESHNESS_SENTENCE='Run vendored integrate assets from the lane worktree, or from a checkout at the PR base or newer; never from a main checkout that may be behind.'
