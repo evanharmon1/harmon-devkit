@@ -26,8 +26,8 @@
 //                         (--stage/--round, or the sole round supplied),
 //                         plus an Exit line from --verdict when given.
 //   policy-disclosure     Markdown: the rigor announcement line, plus any
-//                         off-default/off-profile disclosures, from
-//                         --policy.
+//                         off-default/off-profile disclosures and each
+//                         maintainer-authorized round actually used.
 //   blocker-comment       Markdown: head/stage/outcome/unresolved/next
 //                         action, from run.json + --verdict. Requires --head
 //                         (the caller's actual current HEAD — never inferred
@@ -52,7 +52,7 @@
 //                         epochs and cumulative invocations — the PR-body
 //                         handoff section.
 //   stage-ledger          Markdown: the AGENTS.md stage-ledger table's Stage,
-//                         Directive and Next rows for the run's open stage.
+//                         Round (authorized overages), Directive and Next rows.
 //                         Its Directive rows are the SAME directiveLine()
 //                         strings the directives section renders, so the
 //                         ledger and the handoff never keep independent
@@ -143,7 +143,7 @@ import { createSchemaValidator } from './lib/json-schema-subset.mjs'
 import { authorizedCeiling, isAuthorizedOverCap, integrationCycleAccounting, validateCapAuthorizations, contiguousRounds } from './lib/cap-authorizations.mjs'
 import { carriedFindings, carriedPriorityLabel, directiveLabel, exhaustedRounds, replayDirectives } from './lib/directives.mjs'
 import { glyphsById } from './lib/glyph-legend.mjs'
-import { carriedIndex, configuredSlots, isDeferredWork, isUnsettled } from './lib/open-findings.mjs'
+import { carriedIndex, configuredSlots, isDeferredWork, isUnsettled, receiptedRounds } from './lib/open-findings.mjs'
 
 // The package's OWN schema copy, resolved from this file's location — never a
 // repository-root `ai/schemas`. A vendored consumer has no `ai/` tree, and the
@@ -1739,25 +1739,68 @@ function policyLine(policy) {
   return `rigor: \`${neutralizeMarkers(rigor.level)}\` (\`${neutralizeMarkers(rigor.source)}\`)${capText}`
 }
 
+// Older audit records predate receipts. Once the run tracks them, a pass
+// file left behind before its receipt landed is not evidence of spend.
+function recordedPasses(record) {
+  const receipts = record.run?.receipts
+  if (receipts === undefined) return record.passes
+  const files = new Set(receipts.filter((r) => r.kind === 'pass').map((r) => r.file))
+  return record.passes.filter(({ file }) => files.has(path.basename(file, '.json')))
+}
+
+// One line per used authorization, shared by the ledger and the PR budget.
+// An extend-cap directive supplies attribution, never evidence that work ran.
+function authorizedRoundLines(record) {
+  const { run, policy } = record
+  if (!policy || !run?.cap_authorizations?.length) return []
+  const rounds = new Set(record.adjudications.map(({ doc }) => `${doc.stage}:${doc.round}`))
+  // An invocation can have a receipt before its adjudication is recorded.
+  for (const { stage, round } of receiptedRounds(run)) {
+    if (CONFIDENCE.includes(stage)) rounds.add(`${stage}:${round}`)
+  }
+  for (const stage of CONFIDENCE) {
+    const slots = configuredSlots(policy, run, stage)
+    if (!slots) continue
+    const adjudicated = record.adjudications.filter(({ doc }) => doc.stage === stage).map(({ doc }) => doc.round)
+    for (const round of exhaustedRounds(run, stage, adjudicated, slots)) rounds.add(`${stage}:${round}`)
+  }
+  // A retry or a carry can repeat the same cumulative snapshot. A single
+  // snapshot also accounts for every earlier charged cycle, even in an audit
+  // record that omits the earlier passes.
+  let charged = 0
+  for (const { envelope } of recordedPasses(record)) {
+    if (envelope.role !== 'integrator' || envelope.run.run_id !== run.run_id) continue
+    const spend = integrationCycleAccounting(envelope.payload.codex_cycle, { run, cap: policy.rounds.integration })
+    charged = Math.max(charged, spend.charged)
+  }
+  const lines = []
+  for (const { stage, round, at, actor, instruction } of run.cap_authorizations) {
+    const cap = policy.rounds[stage]
+    if (!isAuthorizedOverCap(run, stage, round, cap)) continue
+    if (stage === 'integration' ? round > charged : !rounds.has(`${stage}:${round}`)) continue
+    const directive = run.directives?.find((d) => d.kind === 'extend-cap' && d.cap?.stage === stage &&
+      d.cap.round === round && d.actor === actor && d.instruction === instruction && d.at === at)
+    const source = directive ? ` via ${escapeCell(directive.source)}` : ''
+    lines.push(`${stage} round ${round}/${cap} — maintainer authorized on ${at.slice(0, 10)} at ${at.slice(11, -1)} UTC ` +
+      `by ${escapeCell(actor)}${source} — “${escapeCell(instruction)}”`)
+  }
+  return lines
+}
+
 function renderPolicyDisclosure(record) {
   if (!record.policy) fail('policy-disclosure requires policy.json in the record directory')
   const lines = [policyLine(record.policy)]
+  const overages = authorizedRoundLines(record)
   const disclosures = record.policy.disclosures || []
   const finderModels = Object.entries(record.policy.finder_models || {})
     .flatMap(([stage, entries]) => entries.map((entry) => renderFinderModel(stage, entry)))
-  if (disclosures.length > 0 || finderModels.length > 0) {
+  if (overages.length > 0 || disclosures.length > 0 || finderModels.length > 0) {
     lines.push('')
+    for (const line of overages) lines.push(`- ${line}`)
     for (const d of disclosures) lines.push(`- ${renderPolicyDisclosureEntry(d)}`)
     for (const line of finderModels) lines.push(`- ${line}`)
   }
-  const receipts = record.run?.receipts
-  const passReceipts = new Set(
-    (receipts ?? [])
-      .filter((receipt) => receipt?.kind === 'pass')
-      .map((receipt) => receipt.file)
-  )
-  const effortObservations = record.passes
-    .filter(({ file }) => receipts === undefined || passReceipts.has(path.basename(file, '.json')))
+  const effortObservations = recordedPasses(record)
     .flatMap(({ envelope }) => {
       const payload = envelope.payload
       return (payload.invocation_observations || []).map((observation) => ({
@@ -1868,6 +1911,7 @@ function renderStageLedger(record) {
   const ended = state.ended.get(open.stage)
   if (ended) stageParts.push(`ended by directive #${ended.seq}`)
   const lines = ['| 📍 Ledger | |', '|---|---|', `| **Stage** | ${stageParts.join(' · ')} |`]
+  for (const line of authorizedRoundLines(record)) lines.push(`| **Round** | ${line} |`)
   for (const directive of run.directives ?? []) lines.push(`| **Directive** | ${directiveLine(directive)} |`)
   let next
   if (run.outcome !== null) next = `run ended (${run.outcome})`

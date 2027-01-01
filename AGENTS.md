@@ -398,6 +398,9 @@ Binding on every stage, skill, and harness, whatever rigor resolved:
   reached with a P0/P1 still open is an escalation, not a licence to move on;
   and each stage is bounded for its own reason, so a decision to stop one loop
   is never a decision about another's.
+  Only the maintainer may explicitly authorize an extra round above a positive
+  challenge, review or integration cap, and agents must count and disclose it
+  against the original cap as described in the `integrate` skill.
 - **Never self-apply a `rigor:`, `strategy:`, or `tier:` label** (nor the
   retired `method:`), except the derived classification Tier (§ "Rigor and
   Strategy"), and never treat a label as arming anything.

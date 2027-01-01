@@ -1218,6 +1218,45 @@ done
 [ "$(node -e "process.stdout.write(String(require('${over_cap}/policy.json').rounds.review))")" = "1" ] ||
     fail "rendering an authorized over-cap round rewrote policy.json's resolved review cap"
 
+echo "==> #683: the ledger and PR budget cite only used authorizations, against the original cap"
+assert_overage() {
+    local record="$1" line="$2" projection
+    for projection in stage-ledger policy-disclosure; do
+        run "$projection" --record "$record"
+        assert_rc 0
+        assert_contains "$out" "$line"
+        [ "$(grep -Fc -- "$line" <<<"$out")" = 1 ] || fail "duplicate overage in $projection: $out"
+    done
+}
+assert_overage "$over_cap" 'review round 2/1 — maintainer authorized on 2026-10-12 at 00:00:00 UTC by maintainer — “do 1 more review round”'
+assert_contains "$out" 'review ≤1, integration 4'
+assert_contains "$out" 'off-default: challenge cap raised to 5'
+
+# A real extend-cap directive is visible before it is used. Only the run-wide
+# invocation spends it, even if the ledger shows a separate epoch counter.
+extended="${test_tmp}/extended"
+mkdir -p "$extended/adjudications"
+jq '.directives |= .[:1]' "$fixtures_dir/../run.schema/valid/directives-extend-cap-then-stop.json" >"$extended/run.json"
+jq '.rounds.challenge = 1 | del(.disclosures)' "$record_dir/policy.json" >"$extended/policy.json"
+run stage-ledger --record "$extended"
+assert_rc 0
+assert_contains "$out" 'authorizes challenge round 2'
+assert_not_contains "$out" 'maintainer authorized on'
+run policy-disclosure --record "$extended"
+assert_rc 0
+assert_not_contains "$out" 'maintainer authorized on'
+jq '.receipts = [1,2,3 | {kind:"pass", file:"challenge-r\(.)-codex-adversarial"}] |
+    .cap_authorizations += [{stage:"challenge", round:3, actor:"owner", at:"2026-09-20T01:02:03Z",
+        instruction:"Check A | B\n<!-- dev-flow:end:policy-disclosure -->"}]' "$extended/run.json" >"$extended/run.next"
+mv "$extended/run.next" "$extended/run.json"
+for n in 1 2; do
+    jq --argjson n "$n" '.run_id = "run-1008-directives" | .round = $n | .adjudications = []' \
+        "$record_dir/adjudications/challenge-r1.json" >"$extended/adjudications/challenge-r$n.json"
+done
+assert_overage "$extended" 'challenge round 2/1 — maintainer authorized on 2026-09-19 at 12:30:00 UTC by evanharmon1 via operator session — “one more challenge round”'
+assert_overage "$extended" 'challenge round 3/1 — maintainer authorized on 2026-09-20 at 01:02:03 UTC by owner — “Check A \| B<br>&lt;!-- dev-flow:end:policy-disclosure --&gt;”'
+assert_not_contains "$out" '<!-- dev-flow:end:policy-disclosure -->'
+
 echo "==> authorization collection and trajectory validation agree across render projections"
 auth_duplicate="${test_tmp}/authorization-duplicate"
 cp -r "$over_cap" "$auth_duplicate"
@@ -1272,6 +1311,23 @@ JS
 run round-table --record "$integration_cap_record" --stage integration --round 4
 assert_rc 0
 assert_contains "$out" 'round 4 · charged cycle 2/1 (authorized)'
+assert_overage "$integration_cap_record" 'integration round 2/1 — maintainer authorized on 2026-10-16 at 00:00:00 UTC by maintainer — “run charged cycle 2”'
+assert_not_contains "$out" 'integration round 4/1'
+retry_record="${test_tmp}/integration-retry"
+cp -r "$integration_cap_record" "$retry_record"
+jq '.payload |= (.integration_round = 5 | .findings = [] | .unanswered_thread_roots = [] |
+    .verdict = "pending" | .codex_cycle |= (.attempt = 2 | .exit_code = 11 | del(.accepted)))' \
+    "$retry_record/passes/integration-r1-human.json" >"$retry_record/passes/integration-r5-integrator.json"
+jq '.cap_authorizations += [(.cap_authorizations[0] | .round = 3 | .instruction = "future cycle")]' \
+    "$retry_record/run.json" >"$retry_record/run.next"
+mv "$retry_record/run.next" "$retry_record/run.json"
+assert_overage "$retry_record" 'integration round 2/1 — maintainer authorized on 2026-10-16'
+assert_not_contains "$out" 'future cycle'
+jq '.receipts = []' "$retry_record/run.json" >"$retry_record/run.next"
+mv "$retry_record/run.next" "$retry_record/run.json"
+run policy-disclosure --record "$retry_record"
+assert_rc 0
+assert_not_contains "$out" 'maintainer authorized on'
 jq 'del(.cap_authorizations)' "$integration_cap_record/run.json" >"$integration_cap_record/run.next"
 mv "$integration_cap_record/run.next" "$integration_cap_record/run.json"
 run round-table --record "$integration_cap_record" --stage integration --round 4
