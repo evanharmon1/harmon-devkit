@@ -16,7 +16,7 @@ set -euo pipefail
 # The runner's own variables. A verify that itself runs under a runner would
 # otherwise make every case here a nested gate in somebody else's directory.
 unset DEVFLOW_GATE_DIR DEVFLOW_GATE_KEEP_FREE DEVFLOW_GATE_SLOT DEVFLOW_GATE_PROBE_ROOT DEVFLOW_GATE_COST_RUNS
-unset TASK_CONCURRENCY DEVFLOW_GATE_WORKERS DEVFLOW_LEASED_PRE_PR
+unset TASK_CONCURRENCY DEVFLOW_GATE_WORKERS DEVFLOW_LEASED_PRE_PR DEVFLOW_LEASED_COMMAND
 # The stub's directory starts from an empty value of this script's own: no
 # directory named in the environment is ever deleted here.
 STUB_DIR=
@@ -722,19 +722,21 @@ ended "$closed"
 [ -z "$(slot_files "$own_gates")" ] || fail "a runner whose stderr was closed left its slot behind"
 pass "a reader of stderr that went away does not end the runner or fail its gate"
 
-for route in runner group leased; do
+for route in runner group leased pre-pr; do
     fresh
     if [ "$route" = leased ]; then
+        DEVFLOW_LEASED_COMMAND=1 STUB_MODE=signals launch signal run check
+    elif [ "$route" = pre-pr ]; then
         DEVFLOW_LEASED_PRE_PR=1 STUB_MODE=signals launch signal run check
     else
         STUB_MODE=signals launch signal run check
     fi
     wait_for "the gate to start" entered 1
     wait_for "the gate's command to start" test -e "$STUB_DIR/command-ready"
-    # Only the leased pre-PR owner supplies a group for the entire gate.
+    # Both lease owners supply a group for the entire gate.
     # Otherwise signals are forwarded to a separate group. Counts alone
     # cannot distinguish two closely spaced signals that merged into one.
-    if [ "$route" = leased ]; then
+    if [ "$route" = leased ] || [ "$route" = pre-pr ]; then
         [ "$(<"$STUB_DIR/gate-group")" = "$launched" ] || fail "nested gate detached from the leased group"
     else
         [ "$(<"$STUB_DIR/gate-group")" != "$launched" ] || fail "the gate runs in the runner's process group"
