@@ -141,6 +141,7 @@ import { fileURLToPath } from 'node:url'
 import { adjudicationSources, hasExplicitGrouping, mismatchedGroup, representativeSource } from './dev-flow-exit.mjs'
 import { createSchemaValidator } from './lib/json-schema-subset.mjs'
 import { authorizedCeiling, isAuthorizedOverCap, integrationCycleAccounting, validateCapAuthorizations, contiguousRounds } from './lib/cap-authorizations.mjs'
+import { integrationSettlementHistory } from './lib/checker-cycle-history.mjs'
 import { carriedFindings, carriedPriorityLabel, directiveLabel, exhaustedRounds, replayDirectives } from './lib/directives.mjs'
 import { glyphsById } from './lib/glyph-legend.mjs'
 import { carriedIndex, configuredSlots, isDeferredWork, isUnsettled, receiptedRounds } from './lib/open-findings.mjs'
@@ -369,7 +370,7 @@ function validateAgainst(schemasDir, schemaBasename, instance, location) {
 // record. A malformed document fails loudly naming the file, rather than
 // silently rendering from a partial parse.
 function loadRecord(dir, schemasDir) {
-  const record = { run: null, adjudications: [], passes: [], verdict: null, policy: null }
+  const record = { dir, run: null, adjudications: [], passes: [], verdict: null, policy: null }
 
   const runFile = path.join(dir, 'run.json')
   if (fs.existsSync(runFile)) {
@@ -1748,13 +1749,37 @@ function recordedPasses(record) {
   return record.passes.filter(({ file }) => files.has(path.basename(file, '.json')))
 }
 
+// A later observation of the same cycle can move a charge to the exempt
+// counter or back. Pass filenames sort lexically, so replay by numeric round.
+// Settlements account for spent ordinals without claiming a completed review.
+function integrationBudgetHistory(record) {
+  const { run, policy, dir } = record
+  const cycles = new Map()
+  const passes = recordedPasses(record)
+    .map(({ envelope }) => envelope)
+    .filter((pass) => pass.role === 'integrator' && pass.run.run_id === run.run_id && pass.payload.codex_cycle)
+    .sort((a, b) => a.payload.integration_round - b.payload.integration_round)
+  for (const { payload } of passes) cycles.set(payload.codex_cycle.cycle, payload.codex_cycle)
+  try {
+    for (const cycle of integrationSettlementHistory(run, dir).cycles) cycles.set(cycle.cycle, cycle)
+  } catch (error) {
+    fail(`integration settlement history: ${error.message}`)
+  }
+  return [...cycles.values()].sort((a, b) => a.cycle - b.cycle).map((cycle) => ({
+    ...integrationCycleAccounting(cycle, { run, cap: policy.rounds.integration }),
+    carried: cycle.carried?.generation ?? 0,
+    settled: cycle.settled_at !== undefined
+  }))
+}
+
 // One line per used authorization, shared by the ledger and the PR budget.
 // An extend-cap directive supplies attribution, never evidence that work ran.
 function authorizedRoundLines(record) {
   const { run, policy } = record
   if (!policy || !run?.cap_authorizations?.length) return []
   const rounds = new Set(record.adjudications.map(({ doc }) => `${doc.stage}:${doc.round}`))
-  // An invocation can have a receipt before its adjudication is recorded.
+  // A finding-free pass can be receipted before adjudication. Raw findings
+  // still have to pass buildFindingIndex before either projection can run.
   for (const { stage, round } of receiptedRounds(run)) {
     if (CONFIDENCE.includes(stage)) rounds.add(`${stage}:${round}`)
   }
@@ -1764,25 +1789,28 @@ function authorizedRoundLines(record) {
     const adjudicated = record.adjudications.filter(({ doc }) => doc.stage === stage).map(({ doc }) => doc.round)
     for (const round of exhaustedRounds(run, stage, adjudicated, slots)) rounds.add(`${stage}:${round}`)
   }
-  // A retry or a carry can repeat the same cumulative snapshot. A single
-  // snapshot also accounts for every earlier charged cycle, even in an audit
-  // record that omits the earlier passes.
-  let charged = 0
-  for (const { envelope } of recordedPasses(record)) {
-    if (envelope.role !== 'integrator' || envelope.run.run_id !== run.run_id) continue
-    const spend = integrationCycleAccounting(envelope.payload.codex_cycle, { run, cap: policy.rounds.integration })
-    charged = Math.max(charged, spend.charged)
-  }
+  const history = integrationBudgetHistory(record)
   const lines = []
   for (const { stage, round, at, actor, instruction } of run.cap_authorizations) {
     const cap = policy.rounds[stage]
     if (!isAuthorizedOverCap(run, stage, round, cap)) continue
-    if (stage === 'integration' ? round > charged : !rounds.has(`${stage}:${round}`)) continue
+    let counts = ''
+    let settlement = ''
+    if (stage === 'integration') {
+      const latest = history.at(-1)
+      if (!latest || round > latest.charged) continue
+      // A sparse audit can prove earlier spend only through a later snapshot.
+      const snapshot = history.findLast((item) => item.charged === round) ?? latest
+      counts = ` (+${snapshot.exempt} exempt, +${snapshot.carried} carried)`
+      // Later exempt cycles update the counters without changing which
+      // cycle spent this charge.
+      if (history.find((item) => item.charged === round)?.settled) settlement = ' · settled spend only'
+    } else if (!rounds.has(`${stage}:${round}`)) continue
     const directive = run.directives?.find((d) => d.kind === 'extend-cap' && d.cap?.stage === stage &&
       d.cap.round === round && d.actor === actor && d.instruction === instruction && d.at === at)
     const source = directive ? ` via ${escapeCell(directive.source)}` : ''
-    lines.push(`${stage} round ${round}/${cap} — maintainer authorized on ${at.slice(0, 10)} at ${at.slice(11, -1)} UTC ` +
-      `by ${escapeCell(actor)}${source} — “${escapeCell(instruction)}”`)
+    lines.push(`${stage} round ${round}/${cap}${counts} — maintainer authorized on ${at.slice(0, 10)} at ${at.slice(11, -1)} UTC ` +
+      `by ${escapeCell(actor)}${source} — “${escapeCell(instruction)}”${settlement}`)
   }
   return lines
 }

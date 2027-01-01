@@ -1235,7 +1235,7 @@ assert_contains "$out" 'off-default: challenge cap raised to 5'
 # A real extend-cap directive is visible before it is used. Only the run-wide
 # invocation spends it, even if the ledger shows a separate epoch counter.
 extended="${test_tmp}/extended"
-mkdir -p "$extended/adjudications"
+mkdir -p "$extended/adjudications" "$extended/passes"
 jq '.directives |= .[:1]' "$fixtures_dir/../run.schema/valid/directives-extend-cap-then-stop.json" >"$extended/run.json"
 jq '.rounds.challenge = 1 | del(.disclosures)' "$record_dir/policy.json" >"$extended/policy.json"
 run stage-ledger --record "$extended"
@@ -1245,17 +1245,33 @@ assert_not_contains "$out" 'maintainer authorized on'
 run policy-disclosure --record "$extended"
 assert_rc 0
 assert_not_contains "$out" 'maintainer authorized on'
-jq '.receipts = [1,2,3 | {kind:"pass", file:"challenge-r\(.)-codex-adversarial"}] |
+jq '.receipts = [1,2,3 | {kind:"pass", file:"challenge-r\(.)-codex-cli"}] |
     .cap_authorizations += [{stage:"challenge", round:3, actor:"owner", at:"2026-09-20T01:02:03Z",
         instruction:"Check A | B\n<!-- dev-flow:end:policy-disclosure -->"}]' "$extended/run.json" >"$extended/run.next"
 mv "$extended/run.next" "$extended/run.json"
-for n in 1 2; do
+# Round 3 has a real receipted pass and no adjudication yet. No raw
+# finding can be left out of the projection just to disclose an overage.
+for n in 1 2 3; do
+    jq --argjson n "$n" '.run.run_id = "run-1008-directives" | .payload.round = $n |
+        .payload.findings = [] | .payload.counts = {P0:0,P1:0,P2:0,P3:0} |
+        .payload.attack_scenarios |= map(select(.outcome == "held"))' \
+        "$record_dir/passes/challenge-r1-codex-cli.json" >"$extended/passes/challenge-r$n-codex-cli.json"
+    if [ "$n" = 3 ]; then continue; fi
     jq --argjson n "$n" '.run_id = "run-1008-directives" | .round = $n | .adjudications = []' \
         "$record_dir/adjudications/challenge-r1.json" >"$extended/adjudications/challenge-r$n.json"
 done
 assert_overage "$extended" 'challenge round 2/1 — maintainer authorized on 2026-09-19 at 12:30:00 UTC by evanharmon1 via operator session — “one more challenge round”'
 assert_overage "$extended" 'challenge round 3/1 — maintainer authorized on 2026-09-20 at 01:02:03 UTC by owner — “Check A \| B<br>&lt;!-- dev-flow:end:policy-disclosure --&gt;”'
 assert_not_contains "$out" '<!-- dev-flow:end:policy-disclosure -->'
+jq '.run.run_id = "run-1008-directives" | .payload.round = 3 |
+    (.payload.findings[].id, .payload.attack_scenarios[].finding_id) |=
+        (if . then sub("challenge-r1"; "challenge-r3") else . end)' \
+    "$record_dir/passes/challenge-r1-codex-cli.json" >"$extended/passes/challenge-r3-codex-cli.json"
+for projection in stage-ledger policy-disclosure; do
+    run "$projection" --record "$extended"
+    assert_rc 1
+    assert_contains "$err" 'challenge-r3-codex-cli-1 was never adjudicated'
+done
 
 echo "==> authorization collection and trajectory validation agree across render projections"
 auth_duplicate="${test_tmp}/authorization-duplicate"
@@ -1311,7 +1327,7 @@ JS
 run round-table --record "$integration_cap_record" --stage integration --round 4
 assert_rc 0
 assert_contains "$out" 'round 4 · charged cycle 2/1 (authorized)'
-assert_overage "$integration_cap_record" 'integration round 2/1 — maintainer authorized on 2026-10-16 at 00:00:00 UTC by maintainer — “run charged cycle 2”'
+assert_overage "$integration_cap_record" 'integration round 2/1 (+1 exempt, +0 carried) — maintainer authorized on 2026-10-16 at 00:00:00 UTC by maintainer — “run charged cycle 2”'
 assert_not_contains "$out" 'integration round 4/1'
 retry_record="${test_tmp}/integration-retry"
 cp -r "$integration_cap_record" "$retry_record"
@@ -1321,13 +1337,100 @@ jq '.payload |= (.integration_round = 5 | .findings = [] | .unanswered_thread_ro
 jq '.cap_authorizations += [(.cap_authorizations[0] | .round = 3 | .instruction = "future cycle")]' \
     "$retry_record/run.json" >"$retry_record/run.next"
 mv "$retry_record/run.next" "$retry_record/run.json"
-assert_overage "$retry_record" 'integration round 2/1 — maintainer authorized on 2026-10-16'
+assert_overage "$retry_record" 'integration round 2/1 (+1 exempt, +0 carried) — maintainer authorized on 2026-10-16'
 assert_not_contains "$out" 'future cycle'
 jq '.receipts = []' "$retry_record/run.json" >"$retry_record/run.next"
 mv "$retry_record/run.next" "$retry_record/run.json"
 run policy-disclosure --record "$retry_record"
 assert_rc 0
 assert_not_contains "$out" 'maintainer authorized on'
+
+echo "==> #683: the latest numeric pass corrects the split and a carry spends no new cycle"
+corrected="${test_tmp}/corrected"
+cp -r "$record_dir" "$corrected"
+cp "$integration_cap_record"/{policy,run}.json "$corrected/"
+# Lexical order (10 before 2) would restore the obsolete charged count.
+jq '.payload |= (.integration_round = 2 | .verdict = "clean" | .applied_dispositions = [] |
+    .unanswered_thread_roots = [] | .findings = [] |
+    .codex_cycle += {cycle:2,charged:2,exempt:0,exit_code:0})' \
+    "$record_dir/passes/integration-r1-human.json" >"$corrected/passes/integration-r2-integrator.json"
+jq '.payload.integration_round = 10 | .payload.codex_cycle += {charged:1,exempt:1}' \
+    "$corrected/passes/integration-r2-integrator.json" >"$corrected/passes/integration-r10-integrator.json"
+for projection in stage-ledger policy-disclosure; do
+    run "$projection" --record "$corrected"
+    assert_rc 0
+    assert_not_contains "$out" 'maintainer authorized on'
+done
+jq '.payload.integration_round = 11 | .head = ("3"*40) |
+    .payload.codex_cycle += {head:.head,cycle:3,charged:2,exempt:1,
+        carried:{origin_head:("2"*40),attests_head:.head,from_head:("4"*40),
+        base_sha:("5"*40),change_id:("6"*40),algorithm:"git-diff-digest/three-dot/v1",
+        generation:2,carried_at:"2026-10-16T01:00:00Z"}}' \
+    "$corrected/passes/integration-r10-integrator.json" >"$corrected/passes/integration-r11-integrator.json"
+assert_overage "$corrected" 'integration round 2/1 (+1 exempt, +2 carried) — maintainer authorized on 2026-10-16'
+
+echo "==> #683: retained settlement spends a cycle without an integrator pass"
+spent="${test_tmp}/dev-flow-v2/runs/run-637-fixture-0001"
+mkdir -p "$spent/rulings"
+cp "$integration_cap_record"/{policy,run}.json "$spent/"
+node --input-type=module - "$spent" "$asset_dir" <<'JS'
+import { readFileSync, writeFileSync } from 'node:fs'
+const [dir, assets] = process.argv.slice(2)
+const { authorityNote, digestBytes } = await import(`${assets}/lib/integrator-review-authority.mjs`)
+const { chainDigest } = await import(`${assets}/run-record.mjs`)
+const run = JSON.parse(readFileSync(`${dir}/run.json`))
+const at = (m) => `2026-10-16T00:${m}:00Z`
+const binding = { ...run.pr, bound_at: at(10) }
+run.pr_bindings = [{ ...binding, seq: 0, prev_digest: 'genesis', digest: chainDigest(binding, 'genesis') }]
+run.settlements = []
+run.receipts = []
+run.cap_authorizations.push({ ...run.cap_authorizations[0], round: 3, instruction: 'unused third cycle' })
+let previous = null
+function retain(kind, minute, snapshot, parent = undefined) {
+  const bytes = JSON.stringify({ schema: 1, kind, captured_at: at(minute), snapshot,
+    previous_authority_digest: previous, parent_authority_digest: parent })
+  const digest = digestBytes(bytes)
+  writeFileSync(`${dir}/rulings/${digest}`, bytes)
+  run.interventions.push({ kind: 'other', at: at(minute),
+    note: `${authorityNote(kind, digest)} [ruling dev-flow-v2/runs/${run.run_id}/rulings/${digest} sha256=${digest}]` })
+  previous = digest
+  return digest
+}
+const reserve = { repo: 'owner/repo', pr: run.pr.number, run_id: run.run_id, head: '2'.repeat(40),
+  reservation_id: 'a'.repeat(32), reserved_at: at(16), attempt: 1, charged_cycles: 2, exempt_cycles: 0,
+  phase: 'reserved', trigger_comment_id: null, timeout_min: 15 }
+retain('reserve', 16, reserve)
+const attached = { ...reserve, phase: 'attached', trigger_comment_id: '200', first_trigger_comment_id: '200',
+  requested_at: at(17), last_reviewed_head: reserve.head, last_reviewed_verdict: 'clean', last_reviewed_base_sha: '8'.repeat(40) }
+const parent = retain('attach', 18, attached)
+retain('settle', 20, { ...attached, phase: 'spent', settlement_kind: 'retained-terminal-review',
+  settlement_head: '9'.repeat(40), spent_reservations: [{ head: reserve.head, attempt: 1,
+    reserved_at: at(16), trigger_comment_id: '200', reservation_id: reserve.reservation_id,
+    run_id: run.run_id, settled_at: at(19), reason: 'head moved before receipt' }] }, parent)
+// An unused reservation is refunded and replaced at the same ordinal.
+const unused = { ...reserve, charged_cycles: 3, head: '9'.repeat(40), reserved_at: at(21), reservation_id: 'b'.repeat(32) }
+retain('reserve', 21, unused)
+retain('reserve', 23, { ...unused, reserved_at: at(23), reservation_id: 'c'.repeat(32),
+  superseded_reservations: [{ head: unused.head, reserved_at: at(21), released_at: at(22) }] })
+writeFileSync(`${dir}/run.json`, JSON.stringify(run))
+JS
+assert_overage "$spent" 'integration round 2/1 (+0 exempt, +0 carried) — maintainer authorized on 2026-10-16'
+assert_not_contains "$out" 'unused third cycle'
+assert_contains "$out" 'settled spend only'
+# Cycle 3 later becomes exempt. The second charge still came from settlement.
+mkdir -p "$spent/passes"
+jq '.payload.integration_round = 1 | .payload.codex_cycle += {cycle:3,charged:2,exempt:1}' \
+    "$corrected/passes/integration-r2-integrator.json" >"$spent/passes/integration-r1-integrator.json"
+jq '.receipts = [{kind:"pass",file:"integration-r1-integrator"}]' "$spent/run.json" >"$spent/run.next"
+mv "$spent/run.next" "$spent/run.json"
+assert_overage "$spent" 'integration round 2/1 (+1 exempt, +0 carried) — maintainer authorized on 2026-10-16'
+assert_contains "$out" 'settled spend only'
+assert_not_contains "$out" 'unused third cycle'
+for ruling in "$spent"/rulings/*; do printf 'invalid' >"$ruling"; done
+run policy-disclosure --record "$spent"
+assert_rc 1
+assert_contains "$err" 'ruling digest does not match'
+
 jq 'del(.cap_authorizations)' "$integration_cap_record/run.json" >"$integration_cap_record/run.next"
 mv "$integration_cap_record/run.next" "$integration_cap_record/run.json"
 run round-table --record "$integration_cap_record" --stage integration --round 4
