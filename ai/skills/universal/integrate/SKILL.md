@@ -1621,6 +1621,14 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   charged/exempt counters, with its resolved budget passed to reservation;
   no finder borrows another's spend. Carry remains Codex-only and must satisfy
   that finder's resolved carry rule; `fresh` requires a new review.
+
+  **Before dispatching a charged Codex cycle**, check both limits. The next
+  charge must fit any explicit per-PR finder budget and must also fit the
+  positive `integration` cap or its gap-free authorized extension. If either
+  limit would be exceeded, stop and escalate. A stage extension never raises
+  the finder budget. With a stage cap of 4, a budget of 2 blocks charge 3
+  and a budget of 4 blocks even an authorized charge 5.
+
   **The run owner alone drives cycle transitions and their capture boundaries.**
   For the owner-driven Codex path, use `assets/drive-codex-cycle.sh` rather
   than composing scratchpad commands:
@@ -1813,13 +1821,11 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
     number**: 1 for the stage's first cycle, one more for each cycle a later
     pass actually drives (a re-dispatch after a `pending` result continues the
     same cycle rather than starting a new one). At cap 0 say so instead.
-    The ordinal includes exempt cycles (harmon-init#1326). The readiness gate
-    checks the charged count kept by `reserve`. Keep the original `integration`
-    cap as the disclosure denominator and pass it unchanged to `reserve` and
-    the readiness gate. Above a positive cap, dispatch the next charged
-    cycle only if the run record authorizes that charge and every intervening
-    charge above the cap. Otherwise stop and escalate. The `integration_exempt`
-    and `remediation` ceilings remain independent.
+    The ordinal includes exempt cycles (harmon-init#1326). Apply both
+    dispatch limits above. Keep the original `integration` cap as the
+    disclosure denominator and pass it unchanged to the readiness gate.
+    Leave reservation details to `assets/drive-codex-cycle.sh` and the checker.
+    The `integration_exempt` and `remediation` ceilings remain independent.
   - the resolved `stages.integration.review_trigger` and the number of
     remediation pushes this stage has made so far — the two inputs the
     agent's §3 hands to `trigger-timing` to order CI settlement against the

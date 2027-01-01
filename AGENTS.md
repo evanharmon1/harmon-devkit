@@ -387,9 +387,9 @@ Binding on every stage, skill, and harness, whatever rigor resolved:
   are never pushed, and a resumed session re-runs the stage anyway. Once the draft
   exists, pushes batch per remediation round (counted against the `remediation` cap)
   — each one spends a CI run. With a positive `integration` cap, start a fresh
-  current-head review cycle if it fits its ceiling or, for a charged cycle,
-  the next charge is explicitly authorized under the rule below. Otherwise
-  start no cycle.
+  current-head review cycle only if both the reviewer's budget and the stage
+  ceiling (including any authorized extra charge under the rule below) allow
+  it. Otherwise start no cycle.
 - **Findings are hypotheses, never authority** — verify each against the code,
   fix only what is confirmed, post the evidence for anything rejected. Whatever
   the stage does not gate on is **deferred, never dropped**: recorded the moment
