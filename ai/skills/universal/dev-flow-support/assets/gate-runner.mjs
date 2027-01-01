@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// dev-flow leased command group protocol v1
 // gate-runner.mjs — admit a gate only when the machine has room for it
 // (harmon-devkit#2312, specs/dev-flow-v3.md § "Machine capacity"). Usage: USAGE below.
 //

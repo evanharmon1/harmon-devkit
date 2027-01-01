@@ -38,6 +38,18 @@ if [ "$1" = security ] && [ -n "\${STUB_LEASE:-}" ]; then
     perl -MFcntl=:flock -e 'open(my $d, "<", shift) or die; exit(flock($d, LOCK_EX | LOCK_NB) ? 1 : 0)' "$(git rev-parse --absolute-git-dir)" &&
         echo locked >>"$STUB_LEASE"
     case "$STUB_SECURITY" in
+        kill-owner)
+            exec perl -MFcntl=:flock -e '
+                alarm 10;
+                my $owner = getppid;
+                $owner > 1 && kill("KILL", $owner) or die "no owner";
+                select undef, undef, undef, 0.02 while getppid == $owner;
+                for (@ARGV) {
+                    open my $fd, "<", $_ or die $!;
+                    die "unlocked $_" if flock($fd, LOCK_EX | LOCK_NB);
+                }
+                print "both locks held after owner death";
+            ' .git "$DEVFLOW_GATE_DIR/lane-0.json" ;;
         leader-killed|leader-error|leader-success|stop-owner)
             (sleep 2; echo "$STUB_SECURITY" >>"$STUB_LEASE.late") &
             echo "started child $!"
@@ -85,6 +97,7 @@ process.exit(3)
 chmodSync(join(bin, 'task'), 0o755); chmodSync(join(bin, 'gh'), 0o755)
 const baseEnv = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_CONFIG_GLOBAL: join(tmp, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' }
 delete baseEnv.DEVFLOW_LEASED_PRE_PR // Only the fixture's owner can place its task in a leased group.
+delete baseEnv.DEVFLOW_LEASED_COMMAND
 for (const k of Object.keys(baseEnv)) if (/^(STUB_|RUN_RECORD_OWNER_TOKEN$)/.test(k)) delete baseEnv[k]
 const read = (p) => JSON.parse(readFileSync(p, 'utf8'))
 const put = (p, v) => writeFileSync(p, `${JSON.stringify(v, null, 2)}\n`)
@@ -364,6 +377,14 @@ console.log('PASS: only an advance verdict on the captured head starts the chain
     environment.DEVFLOW_SANDBOX].join(' ') + '\nlocked\n')
   resetStubs()
   const beforeTimeout = lane.record()
+  const lostOwner = advance('kill-owner')
+  assert.equal(lostOwner.signal, 'SIGKILL')
+  assert.match(lostOwner.stderr, /both locks held after owner death/)
+  assert.equal(calls(), 'task security\n')
+  assert.deepEqual(lane.record(), beforeTimeout)
+  execFileSync('perl', ['-MFcntl=:flock', '-e', 'for (@ARGV) { open my $fd, "<", $_ or die $!; flock($fd, LOCK_EX | LOCK_NB) or die "still locked $_" }',
+    join(lane.repo, '.git'), join(pool, 'lane-0.json')])
+  resetStubs()
   // Both children inherit the captured streams, so a survivor writes its
   // sentinel before spawnSync can see EOF. No timing guess or PID probe.
   const timeout = advance('descendant')

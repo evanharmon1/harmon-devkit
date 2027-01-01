@@ -164,6 +164,10 @@ Keep any required runner flags. If the prefix or trusted runner is unavailable,
 or lease verification fails, stop. Never substitute a helper from the feature
 worktree or retry the gate without its prefix.
 
+To cancel a leased full gate, send `SIGTERM` to the outer Node process
+running `provision-lane.mjs run`. It forwards the signal to the runner and
+its task together. Signalling only the runner can leave its task running.
+
 **Pre-PR gate for a leased lane.** Before creating a run or writing any new
 fields, verify that the governing recorder, advance command's run writer,
 validators and schema support every planned field, including a pass receipt's
