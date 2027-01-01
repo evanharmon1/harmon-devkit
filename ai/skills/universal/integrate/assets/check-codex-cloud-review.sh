@@ -125,9 +125,9 @@ and manufacture an exemption. `--previous-head` is therefore optional and
 purely confirmatory — supply it to have the reservation refuse rather than
 proceed if your idea of the last reviewed head disagrees with the record.
 
---record DIR optionally supplies run.json cap_authorizations, bound to --run-id.
-Only contiguous integration authorizations admit extra charged cycles; they never
-raise the exempt ceiling or enable a cap-0 stage.
+--record DIR supplies run.json cap_authorizations, bound to --run-id, and
+the resolved policy.json for Codex. Contiguous integration authorizations
+never raise an explicit Codex budget or the exempt ceiling, or enable cap 0.
 
 --integration-cap and --integration-exempt-cap make `reserve` REFUSE a cycle
 that would exceed the ceiling it belongs to. A ceiling checked only by the
@@ -3020,6 +3020,20 @@ reserve)
         die "the integration cap ($integration_cap) is already spent; no authorized charged cycle remains to reserve"
     carried_charged=$(jq -r '.charged' <<<"$cycle_accounting")
     carried_exempt=$(jq -r '.exempt' <<<"$cycle_accounting")
+    # The stage grant applies only to the stage cap. Compare the classified
+    # total, so an exemption or retry at the finder limit costs nothing and
+    # a failed comparison that charged the cycle cannot slip past the limit.
+    if [ -n "$record_dir" ] && [ "${finder_slug:-codex-cloud}" = codex-cloud ]; then
+        jq -se --argjson charged "$carried_charged" '
+          if length != 1 or (.[0].stages.integration | type) != "object"
+          then error("expected one resolved integration policy") else .[0].stages.integration.finder end |
+          if . == null then [] elif type == "array" then map(select(.id == "codex-cloud"))
+          else error("invalid integration finder policy") end |
+          if length > 1 then error("duplicate codex-cloud policy") else .[0].budget end |
+          . == null or (type == "number" and . > 0 and . == floor and $charged <= .)
+        ' "$record_dir/policy.json" >/dev/null ||
+            die "cannot admit $carried_charged charged cycles under the resolved codex-cloud finder budget"
+    fi
     if [ "$attempt" = "2" ]; then
         # harmon-devkit#573: the one bounded re-trigger exists for a reviewer
         # that did not answer. A reviewer that answered "my code-review usage

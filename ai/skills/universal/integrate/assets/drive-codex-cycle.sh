@@ -135,17 +135,7 @@ codex_policy="$(jq -er '
 ' "$record/policy.json")"
 carry_policy="$(jq -r '.carry' <<<"$codex_policy")"
 finder_budget="$(jq -r '.budget // empty' <<<"$codex_policy")"
-if [ -n "$finder_budget" ]; then
-    if [ "$finder_budget" -eq 0 ]; then
-        refuse 'codex-cloud finder budget is 0 (zero budget); no Codex review cycle may run'
-    fi
-    if [ "$finder_budget" -lt "$integration_cap" ]; then
-        integration_cap="$finder_budget"
-        if [ "$exempt_cap" -gt 0 ]; then
-            exempt_cap="$integration_cap"
-        fi
-    fi
-fi
+[ "$finder_budget" != 0 ] || refuse 'codex-cloud finder budget is 0 (zero budget); no Codex review cycle may run'
 timing="$("$checker" trigger-timing --review-trigger "$review_trigger" --remediation "$remediation")"
 order="$(jq -er '.order | select(. == "after-ci" or . == "with-push")' <<<"$timing")"
 timeout_bin="$(command -v timeout || command -v gtimeout)" || refuse 'GNU timeout (timeout or gtimeout) is required'
@@ -268,7 +258,16 @@ if [ -f "$state" ] && jq -e --arg head "$head" --arg run "$run_id" \
     --argjson attempt "$attempt" '.head == $head and .run_id == $run and .attempt == $attempt' "$state" >/dev/null; then
     phase="$(jq -er '.phase' "$state")"
     case "$phase" in
-    reserved | attached | terminal) ;;
+    reserved)
+        # Resume skips reserve. An older driver may have admitted a stage
+        # extension past this finder's limit. Never post that reservation.
+        if [ -n "$finder_budget" ]; then
+            jq -e --argjson budget "$finder_budget" '
+              .charged_cycles | type == "number" and . >= 0 and . == floor and . <= $budget
+            ' "$state" >/dev/null || refuse "reserved charged count is missing or outside the codex-cloud finder budget ($finder_budget)"
+        fi
+        ;;
+    attached | terminal) ;;
     released)
         [ "$attempt" = 1 ] || refuse 'a released reservation must restart at attempt 1'
         phase=new
