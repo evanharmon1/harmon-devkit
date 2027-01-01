@@ -368,6 +368,26 @@ from what `AGENTS.md` actually states, never from inferring its vintage.
 bounds how many current-head Codex cloud-review cycles this stage may drive;
 the **remediation cap** bounds how many fix pushes it may make.
 
+**Maintainer-authorized rounds past the cap** (harmon-devkit#683). Stop at
+the ceiling unless the maintainer explicitly orders another round. Record
+each such session instruction verbatim with its actor, source and UTC time
+using `run-record.mjs directive --kind extend-cap --cap-stage <stage> --cap-round <n>`
+under the directive procedure above. The writer projects it into
+`run.json`'s `cap_authorizations[]`. Each round above a positive cap needs
+its own entry, with no gaps. Agents never grant themselves more rounds,
+edit the resolved caps or reopen a disabled stage.
+
+Continue numbering in the same run. For every extra round used, show
+`round n/cap — maintainer authorized on <date>` in the stage ledger with
+the original denominator, the recorded time, actor, source when available
+and verbatim instruction. Use the run-wide challenge or review round, or the **charged**
+integration cycle count. Keep exempt cycles and carried heads alongside it.
+Retries spend no additional round and remediation has its own unchanged cap.
+Never count an unused authorization as a round. Publish the same dated
+attribution immediately below the PR budget line in `policy-disclosure`
+alongside any rigor override, and refresh that section when another extra
+round runs. Convergence, findings and all gates still apply.
+
 **The integration cap charges only cycles that review something new**
 (harmon-init#1326). A cycle whose head differs from the last reviewed head
 ONLY by a base merge that changed no file under review re-reads identical code
