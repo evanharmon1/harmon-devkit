@@ -1431,14 +1431,25 @@ incomplete.
 
 **Use the shipped writer for round evidence.**
 `review/assets/post-evidence.sh` is the only supported writer of round evidence
-comments, including those posted before draft open. Follow `/review`'s helper
-invocation using the run's verified repository and issue destination. For
-orchestrated runs, this rule takes precedence over `/review`'s manual split
+comments, including those posted before draft open. Before invoking either
+publication route, confirm with a live read of the expected repository that
+the run's bound issue number resolves to an issue. Reject a pull request at
+that number. If the read fails or the issue's identity or type is uncertain,
+stop and report a publication blocker.
+
+Use `/review`'s publication procedure for confidence rounds. For integration
+rounds, use `integrate/assets/drive-handoff.sh` as documented in
+`integrate/SKILL.md` § 2. The driver calls the same writer with
+`--role integrator` and `--finder integrator`. Never post a separate copy of the
+round evidence.
+
+For orchestrated runs, this rule takes precedence over `/review`'s manual split
 procedure and the helper's diagnostic suggesting a split. If the helper cannot
 publish the whole round as one comment, including a final comment over 60,000
 bytes, stop and report a publication blocker before posting any part. Never
 manually split a round, construct a comment marker, or post round evidence
-directly. For an ambiguous POST, follow the helper's re-arm procedure.
+directly. For an ambiguous POST, resume through the same route so the writer
+can re-arm.
 
 `retro-run-report.mjs` exits 11 when discovery cannot select a valid run and
 finds either a trusted non-canonical evidence marker or a trusted marker whose

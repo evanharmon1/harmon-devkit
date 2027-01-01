@@ -10454,8 +10454,14 @@ requirements = (
         r"""printf '%s\n' "$pr_body" | "$support_dir/render-dev-flow.sh" check-pr-body || exit 1""",
         "If publication, the live body read, or the body check fails, stop and report",
         "`review/assets/post-evidence.sh` is the only supported writer of round evidence comments",
+        "Before invoking either publication route, confirm with a live read of the expected repository "
+        "that the run's bound issue number resolves to an issue. Reject a pull request at that number.",
+        "If the read fails or the issue's identity or type is uncertain, stop and report a publication blocker.",
+        "Use `/review`'s publication procedure for confidence rounds.",
+        "For integration rounds, use `integrate/assets/drive-handoff.sh` as documented in `integrate/SKILL.md` § 2.",
+        "The driver calls the same writer with `--role integrator` and `--finder integrator`.",
+        "Never post a separate copy of the round evidence.",
         "For orchestrated runs, this rule takes precedence over `/review`'s manual split procedure",
-        "using the run's verified repository and issue destination",
         "including a final comment over 60,000 bytes, stop and report a publication blocker before posting any part",
         "Never manually split a round, construct a comment marker, or post round evidence directly",
         "`retro-run-report.mjs` exits 11 when discovery cannot select a valid run and finds either a "
@@ -10474,7 +10480,8 @@ missing = []
 for path, title, phrases in requirements:
     body = section(path, title)
     missing.extend(f"{path} ({title}) is missing {phrase!r}" for phrase in phrases if phrase not in body)
-assert not missing, "\n".join(missing)
+if missing:
+    sys.exit("\n".join(missing))
 PY1514
 
 # harmon-devkit#1528: integration assets run from the lane worktree or a
