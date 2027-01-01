@@ -44,8 +44,8 @@ if /bin/bash -c '[[ $BASH_VERSION == 3.2* ]]'; then
 fi
 
 # Exercise the owner driver before the classifier fixtures replace PATH/cwd.
-# Retain real timing responses and invalid-state carry errors from the checker;
-# stub the remaining transitions and external dependencies.
+# Use the real checker for timing, invalid-state carry and the budget cases.
+# The trigger broker and GitHub are always offline doubles.
 driver_tests() (
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
         GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
@@ -90,6 +90,7 @@ carry)
     case "$DRIVER_CASE" in carry | parent-carry | fresh | identity) exit 0 ;; esac
     exit 17 ;;
 reserve)
+    case "$DRIVER_CASE" in real-*) exec "$DRIVER_CHECKER" reserve "$@" ;; esac
     [ "$DRIVER_CASE" != failed-reserve ] || exit 8
     supplied_attempt=1
     supplied_cap=
@@ -195,6 +196,7 @@ if [ "$1" = --input-type=module ]; then
     printf '%s\n' owner-check >>"$DRIVER_LOG"
     exec "$DRIVER_NODE" "$@"
 fi
+case "$1" in */lib/*.mjs) exec "$DRIVER_NODE" "$@" ;; esac
 kind= parent=
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -235,8 +237,22 @@ STUB
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "$DRIVER_CASE" = hung-head ] || [ -f "$DRIVER_LOG.hang" ]; then exec "$DRIVER_SLEEP" 30; fi
+if [[ "$*" == *baseRefOid* ]]; then
+    exec git -C "$(dirname "$DRIVER_CHECKER")" rev-parse HEAD
+fi
 if [ "${1:-}" = api ]; then
+    case "$*" in
+    *'/issues/37/comments?'*) echo '[[]]'; exit 0 ;;
+    *'/pulls/37') echo '{"base":{"ref":"main","sha":"3333333333333333333333333333333333333333"}}'; exit 0 ;;
+    *'/compare/1111'*)
+        echo compare >>"$DRIVER_LOG"
+        case "$DRIVER_CASE" in
+        real-failed-compare) exit 1 ;;
+        real-exempt) echo '{"status":"ahead","files":[{"filename":"other"}]}'; exit 0 ;;
+        esac ;;
+    esac
     case "$DRIVER_CASE" in
+    real-*) echo '{"status":"ahead","files":[{"filename":"reviewed"}]}'; exit 0 ;;
     c-superseded)
         printf '{"status":"diverged"}\n'
         exit 0
@@ -382,6 +398,14 @@ STUB
                 >"$DRIVER_STATE"
             ;;
         esac
+        case "$DRIVER_CASE" in
+        real-*)
+            mkdir -p "$(dirname "$DRIVER_STATE")"
+            cp "$driver_tmp/seed.json" "$DRIVER_STATE"
+            rm -f "${DRIVER_STATE%.json}.spend.json"
+            if [[ "$DRIVER_CASE" == real-retry* ]]; then extra_args=(--attempt 2); fi
+            ;;
+        esac
         if "$driver" --repo another/project --pr 37 --head "$DRIVER_HEAD" \
             --repo-dir "$driver_clone" --slate slate-test --session owner --owner-token "$driver_token" \
             --run-id run-test --wait-seconds 4 --interval-seconds 1 \
@@ -428,7 +452,7 @@ STUB
     assert_driver 0 $'trigger-timing\ncarry\nci\nreserve\ncapture-reserve\ntrigger\ncheck\ncapture-attach'
     DRIVER_RETRY_TIMEOUT=11 run_driver_case retry-timeout
     assert_driver 89 $'trigger-timing\ncarry\nci\nreserve'
-    run_driver_case carry
+    DRIVER_FINDER_JSON='[{"id":"codex-cloud","budget":1}]' run_driver_case carry
     assert_driver 0 $'trigger-timing\ncarry\ncapture-carry\ncheck'
     run_driver_case identity
     assert_driver 0 $'trigger-timing\ncarry\ncapture-carry\ncheck'
@@ -523,10 +547,63 @@ STUB
     run_driver_case hung-poll-head
     assert_driver 124 $'trigger-timing\nci\nreserve\ncapture-reserve\ntrigger\ncheck'
     [ "$(tail -1 "$DRIVER_LOG.timeouts")" = 2 ] || exit 1
+    # #683: the real reserve must decide before any capture or trigger. With
+    # cap 2 and a grant for charge 3, only a separate budget can block it.
+    (
+        export DRIVER_INT_CAP=2 DRIVER_EXEMPT_CAP=2
+        echo "==> #683: Codex reservation enforces the explicit budget after classification"
+        record="$common/dev-flow-v2/runs/run-test"
+        jq -n '{run_id:"run-test",cap_authorizations:[{stage:"integration",round:3,
+          actor:"maintainer",instruction:"run charge 3",at:"2026-10-16T00:00:00Z"}]}' >"$record/run.json"
+        seed="$driver_tmp/seed.json"
+        jq -n --arg head 1111111111111111111111111111111111111111 '{
+          version:2,repo:"another/project",pr:37,run_id:"run-test",attempt:1,
+          head:$head,phase:"attached",requested_at:"2020-01-01T00:00:00Z",trigger_comment_id:42,
+          last_reviewed_head:$head,last_reviewed_base_sha:"3333333333333333333333333333333333333333",
+          charge:"charged",charged_cycles:2,exempt_cycles:0,integration_exempt_cap:2
+        }' >"$driver_tmp/prior.json"
+        cp "$driver_tmp/prior.json" "$seed"
+        compare_steps=$'trigger-timing\nci\nreserve\ncompare'
+        posted=$'\ncapture-reserve\ntrigger\ncheck\ncapture-attach'
+        refused_budget() {
+            run_driver_case "$1"
+            assert_driver 2 "$2"
+            grep -Fq 'finder budget' "$driver_tmp/output" || exit 1
+            cmp "$DRIVER_STATE" "$seed"
+            [ ! -e "${DRIVER_STATE%.json}.spend.json" ] || exit 1
+        }
+        DRIVER_FINDER_JSON='[{"id":"codex-cloud","carry":"fresh"}]'
+        run_driver_case real-omitted
+        assert_driver 0 "$compare_steps$posted"
+        jq -e '.charged_cycles == 3 and .integration_exempt_cap == 2' "$DRIVER_STATE" >/dev/null
+        cp "$DRIVER_STATE" "$driver_tmp/granted.json"
+        DRIVER_FINDER_JSON='[{"id":"codex-cloud","carry":"fresh","budget":2}]'
+        refused_budget real-equal "$compare_steps"
+        refused_budget real-failed-compare "$compare_steps"
+        # An already reserved over-budget trigger from an older driver is unsafe too.
+        cp "$driver_tmp/granted.json" "$seed"
+        refused_budget real-resume trigger-timing
+        jq --arg head "$DRIVER_HEAD" '.head=$head' "$driver_tmp/prior.json" >"$seed"
+        run_driver_case real-retry
+        assert_driver 0 "$clean_steps"
+        jq -e '.attempt == 2 and .charged_cycles == 2' "$DRIVER_STATE" >/dev/null
+        cp "$DRIVER_STATE" "$seed"
+        run_driver_case real-retry-resume
+        assert_driver 0 "trigger-timing$posted"
+        cmp "$seed" "$DRIVER_STATE"
+        # A smaller charged budget leaves both exempt slots intact.
+        DRIVER_FINDER_JSON='[{"id":"codex-cloud","carry":"fresh","budget":1}]'
+        jq '.charged_cycles=1 | .exempt_cycles=1' "$driver_tmp/prior.json" >"$seed"
+        refused_budget real-lower "$compare_steps"
+        run_driver_case real-exempt
+        assert_driver 0 "$compare_steps$posted"
+        jq -e '.charge == "exempt" and .charged_cycles == 1 and .exempt_cycles == 2 and
+          .integration_exempt_cap == 2' "$DRIVER_STATE" >/dev/null
+    )
     # Pre-reservation hardening matrix (#1851): closed exit 14, non-draft refusal,
     # head comparison (superseded/unreadable exit 2, proven predecessor lag delegating
     # through carry -> reserve on new phases and assert_head exit 2 on resumed phases),
-    # and codex-cloud finder budget clamping.
+    # and preservation of the stage ceilings for every finder budget.
     hardening_table=(
         'non-draft-carry|5|5||carry|2|trigger-timing||PR is not an open draft'
         'closed-carry|5|5||carry|14|trigger-timing||pr-not-open'
@@ -539,9 +616,9 @@ STUB
         'lagging-resumed|5|5||attached|2|trigger-timing,carry||PR is not an open draft on the captured head'
         'budget-0|5|5|[{"id":"codex-cloud","budget":0,"gates":true}]|carry|2|||zero budget'
         'budget-0-ungated|5|5|[{"id":"codex-cloud","budget":0,"gates":false}]|none|2|||zero budget'
-        'budget-clamp|5|5|[{"id":"codex-cloud","budget":2}]|none|0|trigger-timing,ci,reserve,capture-reserve,trigger,check,capture-attach|2:2|'
-        'budget-clamp-exempt0|5|0|[{"id":"codex-cloud","budget":2}]|none|0|trigger-timing,ci,reserve,capture-reserve,trigger,check,capture-attach|2:0|'
-        'budget-clamp-ungated|5|5|[{"id":"codex-cloud","budget":2,"gates":false}]|none|0|trigger-timing,ci,reserve,capture-reserve,trigger,check,capture-attach|2:2|'
+        'budget-lower|5|5|[{"id":"codex-cloud","budget":2}]|none|0|trigger-timing,ci,reserve,capture-reserve,trigger,check,capture-attach|5:5|'
+        'budget-lower-exempt0|5|0|[{"id":"codex-cloud","budget":2}]|none|0|trigger-timing,ci,reserve,capture-reserve,trigger,check,capture-attach|5:0|'
+        'budget-lower-ungated|5|5|[{"id":"codex-cloud","budget":2,"gates":false}]|none|0|trigger-timing,ci,reserve,capture-reserve,trigger,check,capture-attach|5:5|'
         'budget-above-cap|3|3|[{"id":"codex-cloud","budget":5}]|none|0|trigger-timing,ci,reserve,capture-reserve,trigger,check,capture-attach|3:3|'
         'budget-null|4|4|[{"id":"codex-cloud","budget":null}]|none|0|trigger-timing,ci,reserve,capture-reserve,trigger,check,capture-attach|4:4|'
     )
@@ -689,7 +766,6 @@ JSON
     )
     echo 'run-owner Codex cycle driver: PASS'
 )
-driver_tests
 
 bin_dir="${test_tmp}/bin"
 fixtures="${test_tmp}/fixtures"
@@ -722,6 +798,7 @@ git -C "$test_repo" add ai/skills/universal/integrate/assets \
 git -C "$test_repo" commit -q -m "test: seed checker fixture assets"
 git -C "$test_repo" commit -q --allow-empty -m "previous head"
 git -C "$test_repo" commit -q --allow-empty -m "current head"
+driver_tests
 cd "$test_repo"
 
 fail() {
@@ -7829,6 +7906,15 @@ for invalid_authorization in \
     cmp -s "$state" "$auth_record/state-before.json" || fail "invalid collection changed the reserved state"
 done
 cp "$auth_record/valid.json" "$auth_record/run.json"
+echo "==> reserve cannot treat a missing resolved policy as an omitted Codex budget"
+if missing_policy_out="$("$helper" reserve --state "$state" --repo example/repo --pr 493 \
+    --head "$classifier_new" --attempt 1 --run-id run-a --record "$auth_record" --timeout-min 15 \
+    --integration-cap 1 --integration-exempt-cap 1 2>&1)"; then
+    fail "missing policy must not admit an extra charge"
+fi
+grep -Fq 'finder budget' <<<"$missing_policy_out" || fail "unexpected refusal: $missing_policy_out"
+cmp -s "$state" "$auth_record/state-before.json" || fail "missing policy changed the reserved state"
+echo '{"stages":{"integration":{"finders":["codex-cloud"]}}}' >"$auth_record/policy.json"
 "$helper" reserve --state "$state" --repo example/repo --pr 493 \
     --head "$classifier_new" --attempt 1 --run-id run-a --record "$auth_record" --timeout-min 15 \
     --integration-cap 1 --integration-exempt-cap 1 >/dev/null || fail "authorized cycle must reserve"
