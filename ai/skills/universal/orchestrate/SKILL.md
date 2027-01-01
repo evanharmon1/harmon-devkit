@@ -1410,27 +1410,40 @@ Run vendored integrate assets from the lane worktree, or from a checkout at the 
 run with a record, the PR body's policy section is the
 `<!-- dev-flow:begin:policy-disclosure -->` block rendered by
 `dev-flow-support/assets/render-dev-flow.mjs`. Publish that block verbatim
-through the following wrapper after confirming the pushed head is a draft.
-This also applies when the orchestrator opens the draft for the lane.
+through the following wrapper after confirming the PR is a draft on the pushed
+head. This also applies when the orchestrator opens the draft for the lane.
+Use the active `record_dir` and the confirmed draft's `repo`, `pr`, and `head`.
+Set `sections` to `policy-disclosure,deferred-findings`, or to
+`policy-disclosure,deferred-findings,directives` when the run record contains
+directives.
 
 ```sh
-<support-dir>/render-dev-flow.sh publish --record <record-directory> --repo <owner/repo> --pr <n> --head <sha> --sections policy-disclosure,deferred-findings
-gh pr view <n> --repo <owner/repo> --json body -q .body | <support-dir>/render-dev-flow.sh check-pr-body
+"$support_dir/render-dev-flow.sh" publish --record "$record_dir" --repo "$repo" --pr "$pr" --head "$head" --sections "$sections" || exit 1
+pr_body="$(gh pr view "$pr" --repo "$repo" --json body -q .body)" || exit 1
+printf '%s\n' "$pr_body" | "$support_dir/render-dev-flow.sh" check-pr-body || exit 1
 ```
 
 Never hand-write the policy block or copy it from the brief. Follow the
 [lane brief's Resolved policy instructions](assets/lane-brief.md#resolved-policy)
-for the separate disclosure prose outside the markers. A failed publication
-or live-body check leaves PR-open confirmation incomplete. Stop and report it.
+for the separate disclosure prose outside the markers. If publication, the live
+body read, or the body check fails, stop and report PR-open confirmation as
+incomplete.
 
 **Use the shipped writer for round evidence.**
 `review/assets/post-evidence.sh` is the only supported writer of round evidence
-comments, including those posted before draft open. Follow `/review`'s
-publication recipe with the run's verified issue destination. Report a
-publication blocker if the helper cannot post the round. A trusted
-non-canonical evidence marker or a marker whose destination disagrees with the
-comment's parent makes harvesting indeterminate. `retro-run-report.mjs` exits 11
-in either case.
+comments, including those posted before draft open. Follow `/review`'s helper
+invocation using the run's verified repository and issue destination. For
+orchestrated runs, this rule takes precedence over `/review`'s manual split
+procedure and the helper's diagnostic suggesting a split. If the helper cannot
+publish the whole round as one comment, including a final comment over 60,000
+bytes, stop and report a publication blocker before posting any part. Never
+manually split a round, construct a comment marker, or post round evidence
+directly. For an ambiguous POST, follow the helper's re-arm procedure.
+
+`retro-run-report.mjs` records a non-canonical evidence marker or a marker whose
+destination disagrees with the comment's parent in `source.malformed_markers`
+in its JSON report even when discovery selects a valid run. If discovery cannot
+select a valid run and finds trusted malformed markers, it exits 11.
 
 Before promoting a lane's PR, confirm the lane produced v2 evidence
 appropriate to its topology and resolved policy for the lane's active
