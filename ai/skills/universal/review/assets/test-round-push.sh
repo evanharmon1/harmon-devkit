@@ -2777,6 +2777,20 @@ EOF
     GIT_DIR="$root/work/.git" GIT_WORK_TREE="$root/work" owner_push leased --fix-test fixture-test >"$root/leased.log" 2>&1 ||
         fail "leased push: $(cat "$root/leased.log")"
     [ "$(cat "$OWNER_GATE_MARKER")" = "$expected" ] || fail 'named test missed leased resources'
+    # Only the merge base can supply the runner, even when the feature
+    # branch installs one that understands the launcher's process group.
+    old_runner() {
+        sed -e '/^\/\/ dev-flow leased command group protocol /d' -e 's/^const ownsGateGroup = .*/const ownsGateGroup = true;/' \
+            "$support_dir/gate-runner.mjs" >ai/skills/universal/dev-flow-support/assets/gate-runner.mjs
+    }
+    owner_fixture leased-old-runner old_runner
+    commit_on . 'test: branch-only leased runner' ai/skills/universal/dev-flow-support/assets/gate-runner.mjs \
+        "$(cat "$support_dir/gate-runner.mjs")" >/dev/null
+    node "$lease_tool" lease "$PWD" >/dev/null
+    if owner_push old-runner >"$root/old-runner.log" 2>&1; then fail 'leased push accepted an incompatible base runner'; fi
+    grep -q 'merge base.*leased command group' "$root/old-runner.log" || fail "runner preflight: $(cat "$root/old-runner.log")"
+    [ ! -e "$OWNER_GATE_MARKER" ] || fail 'incompatible leased runner reached the gate'
+    [ ! -e "$owner_state" ] || jq -e '(.actions // []) | length == 0' "$owner_state" >/dev/null || fail 'incompatible leased runner reserved a push'
     # With no run binding a stale linked marker belongs to the previous
     # checkout. The ordinary replacement must work even on an older install.
     owner_fixture ordinary-replacement

@@ -222,6 +222,13 @@ if grep -q -- '--run-record' "$broker"; then
     [ -f "$(dirname "$runner")/lib/gate-ledger.mjs" ] && [ ! -L "$(dirname "$runner")/lib/gate-ledger.mjs" ] ||
         fail 'merge base lacks the gate runner lib/gate-ledger.mjs; no branch-code fallback'
 fi
+# Only the leased launcher sources this transaction. Check the exact base
+# bytes verified by find_asset before any reservation or stale-event repair.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    [ "${DEVFLOW_LEASED_COMMAND:-}" = 1 ] || fail 'the installed launcher lacks leased command group support'
+    [ -n "$runner" ] && grep -Fxq '// dev-flow leased command group protocol v1' "$runner" ||
+        fail 'the merge base lacks a runner with leased command group support; update the governing base before retrying'
+fi
 # The fixer leaves the named tests to the broker: without one that runs them, nobody would.
 [ "${#fix_tests[@]}" -eq 0 ] || grep -q -- '--fix-test' "$broker" ||
     fail 'the broker of the merge base does not know --fix-test: bring the branch up to date with the default branch, or run the named tests yourself and start again without --fix-test'

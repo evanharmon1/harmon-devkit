@@ -318,6 +318,10 @@ $SIG{TERM} = sub { print "stopped\\n"; exit 0 };
 $| = 1;
 print "running @ARGV\\n";
 if ($ENV{MODE} eq 'cancel') { sleep 10; exit 99 }
+if ($ENV{MODE} eq 'launcher') {
+    select undef, undef, undef, 0.02 until -e 'finish';
+    print "finished\\n";
+}
 if ($ENV{MODE} eq 'kill') {
     my $runner = getppid;
     $runner > 1 && kill('KILL', $runner) or die "no runner";
@@ -339,6 +343,34 @@ if ($ENV{MODE} eq 'kill') {
       : { code: null, signal: mode === 'kill' ? 'SIGKILL' : 'SIGTERM' })
     assert.ok(!existsSync(join(dir, 'late')), 'leased task wrote under the teardown lock after its runner died')
   }
+  // Kill only the outer launcher. Its exit precedes EOF while the real
+  // runner and task still hold stdout. Probe both resources independently.
+  const locks = () => execFileSync('perl', ['-MFcntl=:flock', '-e', `
+    for (@ARGV) {
+      open my $fd, '<', $_ or die $!;
+      print flock($fd, LOCK_EX | LOCK_NB) ? "free " : "held ";
+    }`, '.git', 'lane-0.json'], { cwd: dir, encoding: 'utf8' }).trim()
+  const owner = spawn('bash', ['-c', 'exec ' + prefix + ' node "$1" run verify --wait-max 0', '_',
+    join(support, 'gate-runner.mjs')], { cwd: dir, env: { ...env, MODE: 'launcher' }, stdio: ['ignore', 'pipe', 'inherit'] })
+  let output = ''
+  const closed = new Promise(resolve => owner.once('close', resolve))
+  const exited = new Promise(resolve => owner.once('exit', (_, signal) => resolve(signal)))
+  owner.stdout.on('data', data => { output += data })
+  owner.stdout.once('data', () => owner.kill('SIGKILL'))
+  try {
+    assert.equal(await exited, 'SIGKILL')
+    assert.equal(output, 'running verify\n')
+    assert.equal(locks(), 'held held', 'launcher death released the checkout or slot during the gate')
+  } finally {
+    writeFileSync(join(dir, 'finish'), '')
+    await closed
+  }
+  assert.equal(output, 'running verify\nfinished\n')
+  assert.equal(locks(), 'free free', 'the completed gate leaked a lease lock')
+  const selectors = ['GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']
+  const inherited = Object.fromEntries(selectors.map(key => [key, join(dir, 'wrong')]))
+  const exported = execFileSync('bash', ['-c', prefix + ' env'], { cwd: dir, env: { ...env, ...inherited }, encoding: 'utf8' })
+  for (const key of selectors) assert.ok(!exported.includes(key + '='), 'leased command inherited ' + key)
   console.log('PASS: the lease launcher owns the full gate through success, cancellation and runner death')
 }
 
