@@ -2217,6 +2217,13 @@ exec '${realGit}' "$@"
     anc.sg('switch', '-q', 'fix-anc-drop');
     const p1Path = join(anc.sDir, 'passes', `review-r1-${anc.sFinder}.json`);
     const p1 = read(p1Path); p1.head = orphanH1; p1.payload.reviewed_head = orphanH1; put(p1Path, p1);
+    // Keep the synthetic receipt valid so the prover reaches the ancestry check.
+    const runPath = join(anc.sDir, 'run.json');
+    const record = read(runPath);
+    const receipt = record.receipts?.find((r) => r.kind === 'pass' && r.file === `review-r1-${anc.sFinder}`);
+    assert.ok(receipt, `anc-drop missing pass receipt for review-r1-${anc.sFinder}`);
+    receipt.digest = `sha256:${createHash('sha256').update(readFileSync(p1Path)).digest('hex')}`;
+    put(runPath, record);
     const a1Path = join(anc.sDir, 'adjudications/review-r1.json');
     const a1 = read(a1Path); a1.reviewed_head = orphanH1; put(a1Path, a1);
     const vPath = join(anc.sDir, 'verification.review.json');
