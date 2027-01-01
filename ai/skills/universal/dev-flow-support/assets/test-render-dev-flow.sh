@@ -1445,6 +1445,19 @@ for reason in finder_unavailable breadth_exhausted; do
     assert_contains "$out" 'Spent: review 1/1 (authorized) · incomplete round 2'
 done
 
+echo "==> #683: remediation dispatch and the integrator brief honor the same authorized charge"
+push_rule="$(sed -n '/^- \*\*One conventional commit per adjudicated round/,/^- \*\*Findings are hypotheses/p' \
+    "$repo_root/AGENTS.md" | tr -s '[:space:]' ' ')"
+assert_contains "$push_rule" 'With a positive `integration` cap'
+assert_contains "$push_rule" 'the next charge is explicitly authorized under the rule below'
+assert_contains "$push_rule" 'Otherwise start no cycle'
+dispatch="$(sed -n '/the resolved `integration_round` ordinal/,/the resolved `stages.integration.review_trigger`/p' \
+    "$repo_root/ai/skills/universal/integrate/SKILL.md" | tr -s '[:space:]' ' ')"
+assert_contains "$dispatch" 'original `integration` cap as the disclosure denominator'
+assert_contains "$dispatch" 'pass it unchanged to `reserve` and the readiness gate'
+assert_contains "$dispatch" 'the run record authorizes that charge and every intervening charge above the cap'
+assert_contains "$dispatch" 'Otherwise stop and escalate'
+
 echo "==> integration renderer uses charged cycles rather than adjudication rounds"
 integration_cap_record="${test_tmp}/integration-cap-authorized"
 cp -r "$record_dir" "$integration_cap_record"
