@@ -1221,6 +1221,14 @@ done
 echo "==> #683: the ledger and PR budget cite only used authorizations, against the original cap"
 manual="$(sed -n '/^\*\*Maintainer-authorized rounds past the cap/,/^\*\*The integration cap charges/p' \
     "$repo_root/ai/skills/universal/integrate/SKILL.md" | tr -s '[:space:]' ' ')"
+assert_contains "$manual" 'advisory Codex charges (`gates=false` with a positive budget)'
+assert_contains "$manual" 'Keep advisory reviews out of `codex_cycle` and `finder_cycles`'
+assert_contains "$manual" 'independent checker and run evidence to bind the run, PR, head and cycle'
+assert_contains "$manual" 'latest corrected counters and the matching grant'
+assert_contains "$manual" 'report unresolved spend without guessing'
+assert_contains "$manual" 'original charge against the original cap and the cycle ordinal separately'
+assert_contains "$manual" 'A citation never proves review completion'
+assert_contains "$manual" 'remove refunded or superseded citations'
 assert_contains "$manual" 'Blocked collection on an unchanged head'
 assert_contains "$manual" 'thread resolution is unavailable'
 assert_contains "$manual" 'neither a pass nor a settlement can yet be recorded'
@@ -1452,6 +1460,13 @@ assert_contains "$push_rule" 'With a positive `integration` cap'
 assert_contains "$push_rule" "both the reviewer's budget and the stage ceiling"
 assert_contains "$push_rule" 'including any authorized extra charge under the rule below'
 assert_contains "$push_rule" 'Otherwise start no cycle'
+finder_limits="$(sed -n '/Each finder uses its own checker state/,/The run owner alone drives cycle transitions/p' \
+    "$repo_root/ai/skills/universal/integrate/SKILL.md" | tr -s '[:space:]' ' ')"
+assert_contains "$finder_limits" "checks only this run's charged total"
+assert_contains "$finder_limits" 'the run owner must verify the remaining explicit per-PR finder budget across all runs'
+assert_contains "$finder_limits" 'If room is exhausted or uncertain, stop and escalate before any possible charge'
+assert_contains "$finder_limits" 'A stage extension never increases the finder budget'
+assert_contains "$finder_limits" 'Exempt cycles use their own ceiling. Carries and retries add no charge'
 dispatch="$(sed -n '/the resolved `integration_round` ordinal/,/the resolved `stages.integration.review_trigger`/p' \
     "$repo_root/ai/skills/universal/integrate/SKILL.md" | tr -s '[:space:]' ' ')"
 assert_contains "$dispatch" 'original `integration` cap as the disclosure denominator'

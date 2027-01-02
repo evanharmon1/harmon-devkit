@@ -10461,9 +10461,15 @@ requirements = (
         "For integration rounds, use `integrate/assets/drive-handoff.sh` as documented in `integrate/SKILL.md` § 2.",
         "The driver calls the same writer with `--role integrator` and `--finder integrator`.",
         "Never post a separate copy of the round evidence.",
+        "For a finding-free integration round, the owner must supply a valid empty adjudication "
+        "with `--adjudication <file>` to publish evidence.",
+        "Without a recorded adjudication, the driver may update the PR body without posting or registering evidence.",
         "For orchestrated runs, this rule takes precedence over `/review`'s manual split procedure",
         "including a final comment over 60,000 bytes, stop and report a publication blocker before posting any part",
         "Never manually split a round, construct a comment marker, or post round evidence directly",
+        "If the PR head moves after a lost integration evidence POST response and the driver can no longer "
+        "reach the writer, stop and report a recovery blocker.",
+        "Never bypass the driver or invent evidence.",
         "`retro-run-report.mjs` exits 11 when discovery cannot select a valid run and finds either a "
         "trusted non-canonical evidence marker or a trusted marker whose destination disagrees with "
         "the comment's parent.",
