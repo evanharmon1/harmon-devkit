@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.90.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.89.0...v0.90.0) (2027-01-01)
+
+
+### Features
+
+* **orchestrate:** lease disjoint ports and sandbox identities to lanes ([4eb0fb3](https://github.com/evanharmon1/harmon-devkit/commit/4eb0fb3cef50e81b1f16f359d20bc35f5bdbeb28))
+* **retro:** report escaped defects by stage and finder ([a20c77c](https://github.com/evanharmon1/harmon-devkit/commit/a20c77cd96ffc5b654efe08fbda457db16425fef))
+* **review:** preserve validated findings across confidence rounds ([05e6741](https://github.com/evanharmon1/harmon-devkit/commit/05e6741134023fecc502529665f97290776f8817))
+
+
+### Bug Fixes
+
+* **dev-flow-support:** keep older merge-base pre-PR gates leased ([2fd42b6](https://github.com/evanharmon1/harmon-devkit/commit/2fd42b68da367b64920bff1d50e69b6689e6b9fc))
+* **dev-flow:** align lane leases and review evidence across batch entry points ([15bbb6c](https://github.com/evanharmon1/harmon-devkit/commit/15bbb6caa617bcca9f7c163eb690c36c4f5a725a))
+* **dev-flow:** check record compatibility and verify peers before admission ([7d7a028](https://github.com/evanharmon1/harmon-devkit/commit/7d7a028f2c7f5badba3f45fa39a81f5a8ba3ce6c))
+* **dev-flow:** keep nested gates in the leased process group ([e090471](https://github.com/evanharmon1/harmon-devkit/commit/e0904716206b24c71f1952a30ce4cafd9edead97))
+* **dev-flow:** protect occupied slots and bind reviews to the correct clone ([08db922](https://github.com/evanharmon1/harmon-devkit/commit/08db9228a7e3661a06f83f02d4150fdef73b2990))
+* **dev-flow:** retain lease locks through launcher loss ([0535e9b](https://github.com/evanharmon1/harmon-devkit/commit/0535e9b9e43d4cf9339580829928a322b8b7344f))
+* **dev-flow:** stop leased gate children when the task leader exits ([e85c1b0](https://github.com/evanharmon1/harmon-devkit/commit/e85c1b03519b11823cedbdfefe3ee49f1a1b149a))
+* **dev-flow:** stop timed out gates before releasing lane resources ([118545e](https://github.com/evanharmon1/harmon-devkit/commit/118545e738a53d198bbb6628a274703c07cc51f4))
+* **orchestrate:** bind each provisioned run to its checkout grant ([8ea4954](https://github.com/evanharmon1/harmon-devkit/commit/8ea49540942383a345322efec458351db8f838fd))
+* **orchestrate:** bind lane commands and the owner broker to one checkout ([cf384d4](https://github.com/evanharmon1/harmon-devkit/commit/cf384d4c83e77baf0fdf359afa43eea2aa12977c))
+* **orchestrate:** check standalone leased runners before launch ([230b159](https://github.com/evanharmon1/harmon-devkit/commit/230b15916ee3f11ac037245365cb0a8ba8a149aa))
+* **orchestrate:** hold lane leases for owner gates and bound dispatch ([f41003f](https://github.com/evanharmon1/harmon-devkit/commit/f41003f9b46c78efadaa640ecfdae186b5daa4ac))
+* **orchestrate:** preserve checkout bindings across lane recovery ([617cfff](https://github.com/evanharmon1/harmon-devkit/commit/617cfff79952a351f178aa27c7eeffe06060c5d9))
+* **orchestrate:** preserve checkout identity and bound activation retries ([e798172](https://github.com/evanharmon1/harmon-devkit/commit/e7981723bec9aae8946339edd57814e382bc9f64))
+* **orchestrate:** preserve the checkout lease on draft reactivation ([079e1b6](https://github.com/evanharmon1/harmon-devkit/commit/079e1b692feb9f96f8fa6910d96ce9b918eecabd))
+* **orchestrate:** protect lane rollback and verify solo gate leases ([729d175](https://github.com/evanharmon1/harmon-devkit/commit/729d1751b0b78d0168a23471cb0773a5f4d913d2))
+* **orchestrate:** retry bound lane activation and verify replacements ([5dd6db5](https://github.com/evanharmon1/harmon-devkit/commit/5dd6db590e2feff6ad99ac4e5af423f69f1ded2b))
+* **orchestrate:** stop leased tasks when their full gate runner exits ([6935b50](https://github.com/evanharmon1/harmon-devkit/commit/6935b5017323d85e1af05df0a3491a3df17b258f))
+* **orchestrate:** verify checkout leases before running lane commands ([21fafee](https://github.com/evanharmon1/harmon-devkit/commit/21fafeef4aa3e863c014398bfeb3c450beb3af54))
+* **orchestrate:** verify lane identity during rollback and gate selection ([e64e7d4](https://github.com/evanharmon1/harmon-devkit/commit/e64e7d4df93be8cd4021ef0ccfd6d9c4e43f6455))
+* **retro:** check escape ownership after authenticating the issue ([223438c](https://github.com/evanharmon1/harmon-devkit/commit/223438c21717e147ecdb89c0c5dc9203ada11d5d))
+* **retro:** compare delivery PRs only when both are bound ([895575c](https://github.com/evanharmon1/harmon-devkit/commit/895575c88508834fa6b45a83214e0fc1e23c2b6b))
+* **retro:** corroborate escape gaps and isolate discovery failures ([ae1e292](https://github.com/evanharmon1/harmon-devkit/commit/ae1e292698ddb09803e4b5dcc31b0960feb3669a))
+* **retro:** detect a missing first comment read in the regression test ([cb7721d](https://github.com/evanharmon1/harmon-devkit/commit/cb7721d974fa8fb2bdc783bfc775a3819e3a19f2))
+* **retro:** flag unpublished escape coverage without counting local records ([530f87b](https://github.com/evanharmon1/harmon-devkit/commit/530f87b30e96714e4191614d932321dffa8dd6ea))
+* **retro:** preserve uncertainty when escape evidence is unavailable ([97af677](https://github.com/evanharmon1/harmon-devkit/commit/97af677167f75b1f8f22c4f7e99f4c2c7eecaa6d))
+* **retro:** reconcile registered escape evidence with observed comments ([9797f37](https://github.com/evanharmon1/harmon-devkit/commit/9797f379ee4d1ef234cd53f314c2e8e5bccf2947))
+* **retro:** record escaped defects independently of interventions ([4c38151](https://github.com/evanharmon1/harmon-devkit/commit/4c38151dbfe8c6ccc81aea62ff3702cc13e4e4d8))
+* **retro:** resolve escape history independently of live lanes ([cbc8063](https://github.com/evanharmon1/harmon-devkit/commit/cbc80634cf70877f53f158bd2657c9031867ce6d))
+* **retro:** scope escape gaps to individual evidence bindings ([d3ab600](https://github.com/evanharmon1/harmon-devkit/commit/d3ab600bbb0c3dc1f2473e474d354ac5ee714646))
+* **retro:** validate escape history and reconcile observed destinations ([1b1eb4f](https://github.com/evanharmon1/harmon-devkit/commit/1b1eb4f7985f3e019ab47b9580ccabcc441a431e))
+* **retro:** verify escaped defect history before reporting ([ea8e90b](https://github.com/evanharmon1/harmon-devkit/commit/ea8e90bec7302e5a39d700ce9622bb3e950616cb))
+* **review:** allow a first envelope on bases without history support ([e247418](https://github.com/evanharmon1/harmon-devkit/commit/e2474184e0ed4091d097787a4ea93b2f0dfa23a2))
+* **review:** authenticate prior findings before dispatch and publication ([3a35709](https://github.com/evanharmon1/harmon-devkit/commit/3a35709a02421acedc2099afb520ed25f993f7db))
+* **review:** authorize prior history from completed rounds ([09eae00](https://github.com/evanharmon1/harmon-devkit/commit/09eae008fcd17c6df0eb5dc151f2b14e0426eee8))
+* **review:** corroborate failure cutoffs and enforce producer tiers ([7ecee27](https://github.com/evanharmon1/harmon-devkit/commit/7ecee279eb3306ac1b14834560a4008a01b45697))
+* **review:** document receipt-backed findings in envelope prompts ([b499636](https://github.com/evanharmon1/harmon-devkit/commit/b4996360fb0929ce9559316047f273782f5e02b5))
+* **review:** keep the ancestry fixture receipt consistent with its pass ([b839739](https://github.com/evanharmon1/harmon-devkit/commit/b8397394ccec05a6fe2863ba942c2183ede3bbe4))
+* **review:** pin envelope prompts and validation to captured schemas ([85326d1](https://github.com/evanharmon1/harmon-devkit/commit/85326d127c265af65666bb731b5c733f006bf2a9))
+* **review:** replay transition receipts and verify history recipients ([721b148](https://github.com/evanharmon1/harmon-devkit/commit/721b148d015f74db8ec44391e85ae1eeb3a570c0))
+* **review:** verify CLI model tiers and load history checks from the base ([a558b81](https://github.com/evanharmon1/harmon-devkit/commit/a558b81ff0dcd76d9d305a6cb446cd2fb2fdee23))
+* **skills:** capture verified escape provenance at fix run startup ([fc25e1d](https://github.com/evanharmon1/harmon-devkit/commit/fc25e1df71f3d934bea29a2120c79cccac8fc86f))
+* **worktree:** bind rollback to the checkout and prefix standalone gates ([94cd951](https://github.com/evanharmon1/harmon-devkit/commit/94cd9511db11fd9b7336b44801349b94fd6ccd6c))
+* **worktree:** reject redirected teardown and retain saved Git operations ([72108dd](https://github.com/evanharmon1/harmon-devkit/commit/72108dd172645b807af59c8b3d430890afa3af9b))
+
 ## [0.89.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.88.0...v0.89.0) (2026-12-31)
 
 
