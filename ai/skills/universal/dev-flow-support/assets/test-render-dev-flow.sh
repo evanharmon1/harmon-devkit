@@ -1222,7 +1222,11 @@ echo "==> #683: the ledger and PR budget cite only used authorizations, against 
 manual="$(sed -n '/^\*\*Maintainer-authorized rounds past the cap/,/^\*\*The integration cap charges/p' \
     "$repo_root/ai/skills/universal/integrate/SKILL.md" | tr -s '[:space:]' ' ')"
 assert_contains "$manual" 'advisory Codex charges (`gates=false` with a positive budget)'
-assert_contains "$manual" 'Keep advisory reviews out of `codex_cycle` and `finder_cycles`'
+assert_contains "$manual" 'integrator excludes advisory reviews from verdict aggregation'
+assert_contains "$manual" 'clears reservation debt or replaces an admitted receipt'
+assert_contains "$manual" 'retained advisory quota reply (exit 15) can still require a matching terminal receipt'
+assert_contains "$manual" 'report the recovery blocker'
+assert_contains "$manual" 'without inventing or skipping evidence or moving the head'
 assert_contains "$manual" 'independent checker and run evidence to bind the run, PR, head and cycle'
 assert_contains "$manual" 'latest corrected counters and the matching grant'
 assert_contains "$manual" 'report unresolved spend without guessing'
@@ -1463,10 +1467,16 @@ assert_contains "$push_rule" 'Otherwise start no cycle'
 finder_limits="$(sed -n '/Each finder uses its own checker state/,/The run owner alone drives cycle transitions/p' \
     "$repo_root/ai/skills/universal/integrate/SKILL.md" | tr -s '[:space:]' ' ')"
 assert_contains "$finder_limits" "checks only this run's charged total"
-assert_contains "$finder_limits" 'the run owner must verify the remaining explicit per-PR finder budget across all runs'
-assert_contains "$finder_limits" 'If room is exhausted or uncertain, stop and escalate before any possible charge'
-assert_contains "$finder_limits" 'A stage extension never increases the finder budget'
-assert_contains "$finder_limits" 'Exempt cycles use their own ceiling. Carries and retries add no charge'
+assert_contains "$finder_limits" "verify each finder's remaining per-PR budget across all runs"
+assert_contains "$finder_limits" 'Stop and escalate if spend is uncertain'
+assert_contains "$finder_limits" 'Count every non-Codex cycle, even if marked exempt'
+assert_contains "$finder_limits" 'default budget is the original, unextended `integration` cap'
+assert_contains "$finder_limits" 'validated same-run receipts prove the explicit budget was spent'
+assert_contains "$finder_limits" 'stop and escalate without another trigger or a waiver'
+assert_contains "$finder_limits" 'never an explicit finder budget or the separate exempt ceiling'
+assert_contains "$finder_limits" 'checker can classify it and will refuse any excess charge before reservation'
+assert_contains "$finder_limits" 'If unseen spend from prior runs could let an excess charge through, stop'
+assert_contains "$finder_limits" 'Carries and retries add no charge'
 dispatch="$(sed -n '/the resolved `integration_round` ordinal/,/the resolved `stages.integration.review_trigger`/p' \
     "$repo_root/ai/skills/universal/integrate/SKILL.md" | tr -s '[:space:]' ' ')"
 assert_contains "$dispatch" 'original `integration` cap as the disclosure denominator'

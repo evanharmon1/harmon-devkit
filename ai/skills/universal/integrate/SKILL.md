@@ -402,9 +402,8 @@ add no charge. Remediation keeps its own cap.
   budget line alongside any rigor override and refresh it when spend changes.
 - **Extra integration spend missing from generated disclosures.** This
   includes advisory Codex charges (`gates=false` with a positive budget)
-  and blocked collection. Keep advisory reviews out of `codex_cycle` and
-  `finder_cycles`. Use independent checker and run evidence to bind the
-  run, PR, head and cycle to the latest corrected counters and the matching
+  and blocked collection. Use independent checker and run evidence to bind
+  the run, PR, head and cycle to the latest corrected counters and the matching
   grant. If any link is uncertain, report unresolved spend without guessing,
   stop and escalate.
 
@@ -412,9 +411,16 @@ add no charge. Remediation keeps its own cap.
   budget, outside generated blocks. Cite each missing charge once per
   affected disclosure. Identify the run, PR and head. Show the original
   charge against the original cap and the cycle ordinal separately. A
-  citation never proves review completion. On correction, remove refunded
-  or superseded citations. When the renderer accounts for that charge,
-  remove the manual citation from that disclosure.
+  citation never proves review completion, changes gating, clears reservation
+  debt or replaces an admitted receipt. On correction, remove refunded or
+  superseded citations. When the renderer accounts for that charge, remove
+  the manual citation from that disclosure.
+
+  The integrator excludes advisory reviews from verdict aggregation. For
+  remediation, a retained advisory quota reply (exit 15) can still require
+  a matching terminal receipt. If the supported path cannot record it,
+  report the recovery blocker without inventing or skipping evidence or
+  moving the head. Catch-up and settlement keep their own rules.
 
   **Blocked collection on an unchanged head.** If thread resolution is
   unavailable and neither a pass nor a settlement can yet be recorded,
@@ -1629,20 +1635,28 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   ids-only `finders`. A cap-0 integration stage opens no review cycle. Match
   every required finder to terminal, settled current-head evidence even if the
   integrator never drove it. Use the dispatched-integrator path for required
-  additional `finder_cycles`. Each finder uses its own checker state and
-  charged/exempt counters. Codex `reserve` classifies the cycle and checks
-  only this run's charged total against the stage ceiling (including gap-free
-  authorizations) and any explicit finder budget in `policy.json`.
+  additional `finder_cycles`. Each finder uses its own checker state.
+  Before dispatch, the run owner must verify each finder's remaining per-PR
+  budget across all runs. Count each run's latest corrected spend once,
+  including advisory charges. A zero budget disables that finder. Stop
+  and escalate if spend is uncertain.
 
-  Before any dispatch that could incur a new charge, the run owner must verify
-  the remaining explicit per-PR finder budget across all runs on that PR
-  if a budget is set. Count each run's latest corrected spend once, including
-  advisory charges. A stage extension never increases the finder budget. If room is
-  exhausted or uncertain, stop and escalate before any possible charge,
-  even when a comparison is expected to prove an exemption. Exempt cycles
-  use their own ceiling. Carries and retries add no charge. Carry remains
-  Codex-only and must satisfy that finder's resolved carry rule. `fresh`
-  requires a new review.
+  Count every non-Codex cycle, even if marked exempt. The default budget
+  is the original, unextended `integration` cap. At the limit, request no
+  further cycles. A required non-Codex finder becomes optional on later
+  heads only when validated same-run receipts prove the explicit budget
+  was spent on earlier heads. If readiness still requires a new cycle at
+  the limit, stop and escalate without another trigger or a waiver.
+
+  Codex `reserve` checks only this run's charged total against the stage
+  cap and any explicit finder budget. Gap-free grants can extend a
+  positive stage cap, never an explicit finder budget or the
+  separate exempt ceiling. At the charged limit, allow an exempt cycle if
+  the checker can classify it and will refuse any excess charge before
+  reservation. If unseen spend from prior runs could let an excess charge
+  through, stop even if you expect an exemption. Carries and retries add
+  no charge. Carry remains Codex-only and must satisfy that finder's
+  resolved carry rule. `fresh` requires a new review.
 
   **The run owner alone drives cycle transitions and their capture boundaries.**
   For the owner-driven Codex path, use `assets/drive-codex-cycle.sh` rather
