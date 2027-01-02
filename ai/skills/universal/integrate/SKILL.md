@@ -400,15 +400,27 @@ add no charge. Remediation keeps its own cap.
   directive carry. Keep posting the live ledger in commentary while
   adjudication is pending. Publish the rendered attribution below the PR
   budget line alongside any rigor override and refresh it when spend changes.
-- **Blocked collection on an unchanged head.** A terminal review can spend
-  an extra charge even when thread resolution is unavailable. If neither a
-  pass nor a settlement can yet be recorded, independently verify the
-  terminal spend and its authorization for that head and cycle. Apply the
-  manual citation rules below in the live ledger and beside the PR budget,
-  outside generated blocks. Identify the head and cycle and mark the charge
-  as spent with collection blocked. Give no review credit and keep the
-  blocker in place. When the renderer accounts for that charge, remove the
-  manual citation so the charge appears only once.
+- **Extra integration spend missing from generated disclosures.** This
+  includes advisory Codex charges (`gates=false` with a positive budget)
+  and blocked collection. Keep advisory reviews out of `codex_cycle` and
+  `finder_cycles`. Use independent checker and run evidence to bind the
+  run, PR, head and cycle to the latest corrected counters and the matching
+  grant. If any link is uncertain, report unresolved spend without guessing,
+  stop and escalate.
+
+  Apply the manual citation rules below in the live ledger and beside the PR
+  budget, outside generated blocks. Cite each missing charge once per
+  affected disclosure. Identify the run, PR and head. Show the original
+  charge against the original cap and the cycle ordinal separately. A
+  citation never proves review completion. On correction, remove refunded
+  or superseded citations. When the renderer accounts for that charge,
+  remove the manual citation from that disclosure.
+
+  **Blocked collection on an unchanged head.** If thread resolution is
+  unavailable and neither a pass nor a settlement can yet be recorded,
+  independently verify the terminal spend and its authorization as above.
+  Mark the charge as spent with collection blocked. Give no review credit
+  and keep the blocker in place.
 - **Without a record**, the installed checker still governs. Its `reserve`
   reads extensions only from the supplied run record. If it cannot reserve
   an extra charged cycle, stop and escalate before triggering review.
@@ -1619,9 +1631,16 @@ timing (§2's first bullet), then begin the checks watch. Leave Project fields u
   integrator never drove it. Use the dispatched-integrator path for required
   additional `finder_cycles`. Each finder uses its own checker state and
   charged/exempt counters. Codex `reserve` classifies the cycle and checks
-  the charged total against both the stage ceiling (including gap-free
-  authorizations) and any explicit per-PR finder budget in `policy.json`.
-  On a budget refusal, stop and escalate without triggering. Carry remains
+  only this run's charged total against the stage ceiling (including gap-free
+  authorizations) and any explicit finder budget in `policy.json`.
+
+  Before any dispatch that could incur a new charge, the run owner must verify
+  the remaining explicit per-PR finder budget across all runs on that PR
+  if a budget is set. Count each run's latest corrected spend once, including
+  advisory charges. A stage extension never increases the finder budget. If room is
+  exhausted or uncertain, stop and escalate before any possible charge,
+  even when a comparison is expected to prove an exemption. Exempt cycles
+  use their own ceiling. Carries and retries add no charge. Carry remains
   Codex-only and must satisfy that finder's resolved carry rule. `fresh`
   requires a new review.
 
