@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.90.1](https://github.com/evanharmon1/harmon-devkit/compare/v0.90.0...v0.90.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* account for advisory charges and clarify integration evidence recovery ([f73ec65](https://github.com/evanharmon1/harmon-devkit/commit/f73ec65ceffbae609139670e9622a472cb9a0dc1))
+* account for corrected and settled integration spend ([e60e717](https://github.com/evanharmon1/harmon-devkit/commit/e60e717e97d1f5d46225e3560deb951162d2080d)), refs [#683](https://github.com/evanharmon1/harmon-devkit/issues/683)
+* align review dispatch limits with readiness and receipt rules ([356b3d9](https://github.com/evanharmon1/harmon-devkit/commit/356b3d991eff728cfc9e0d4422b937ffd8878beb))
+* bind integration overage disclosures to admitted evidence ([f496583](https://github.com/evanharmon1/harmon-devkit/commit/f496583203d5d54726f03fb9e83eb85cd015d228)), refs [#683](https://github.com/evanharmon1/harmon-devkit/issues/683)
+* disclose maintainer-authorized rounds past the original cap ([288dcdd](https://github.com/evanharmon1/harmon-devkit/commit/288dcdd009cd420d1278e64fa8fac9e80e637dac)), refs [#683](https://github.com/evanharmon1/harmon-devkit/issues/683)
+* disclose verified spend without inferring review completion ([f01966a](https://github.com/evanharmon1/harmon-devkit/commit/f01966adbce5b2cad77c95dd05b21e4fa0cd76d4)), refs [#683](https://github.com/evanharmon1/harmon-devkit/issues/683)
+* enforce the Codex finder budget at reservation ([f2f45da](https://github.com/evanharmon1/harmon-devkit/commit/f2f45da86411ac9bb3d4f9ad2280a19cdf334f43)), refs [#683](https://github.com/evanharmon1/harmon-devkit/issues/683)
+* honor authorized integration charges at dispatch ([84b5acd](https://github.com/evanharmon1/harmon-devkit/commit/84b5acdad89a8bc5b6c0475490875946bb8bc625)), refs [#683](https://github.com/evanharmon1/harmon-devkit/issues/683)
+* keep solo runs open for pending cap decisions ([d994690](https://github.com/evanharmon1/harmon-devkit/commit/d994690ffaf41e9aeb9b7317de4b14609d4500ca)), refs [#683](https://github.com/evanharmon1/harmon-devkit/issues/683)
+* **orchestrate:** guard draft and round evidence publication ([bc5eef6](https://github.com/evanharmon1/harmon-devkit/commit/bc5eef6611673259296f5e9e47261f51a9a4fafe))
+* **orchestrate:** narrow retro evidence exit guidance ([889b0de](https://github.com/evanharmon1/harmon-devkit/commit/889b0de1af0c20918214456ee0bda71fdde9abdd))
+* **orchestrate:** require canonical disclosure and review evidence ([b6c9f12](https://github.com/evanharmon1/harmon-devkit/commit/b6c9f12f9e678c07c3fa5ed480f72f573f305cba))
+* **orchestrate:** verify round evidence targets and routes ([2a2829d](https://github.com/evanharmon1/harmon-devkit/commit/2a2829d9a6310acf42043d9ded4fd433966ba435))
+* redact cap attribution and verify receipt-only round spend ([af22840](https://github.com/evanharmon1/harmon-devkit/commit/af228402182560221a10931436e08c5871a79f5e)), refs [#683](https://github.com/evanharmon1/harmon-devkit/issues/683)
+* respect independent reviewer budgets at dispatch ([66eec7d](https://github.com/evanharmon1/harmon-devkit/commit/66eec7d3b2ae5a607d3792bc460580b6bc46fd4d)), refs [#683](https://github.com/evanharmon1/harmon-devkit/issues/683)
+* validate cap disclosure evidence and quote attribution literally ([c94e028](https://github.com/evanharmon1/harmon-devkit/commit/c94e028e4ca9e61f07309997e286815053985f08)), refs [#683](https://github.com/evanharmon1/harmon-devkit/issues/683)
+
 ## [0.90.0](https://github.com/evanharmon1/harmon-devkit/compare/v0.89.0...v0.90.0) (2027-01-01)
 
 
